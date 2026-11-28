@@ -218,9 +218,53 @@ function toolText(block) {
 function jsonResult(value) {
   try { return JSON.parse(value.slice(value.indexOf('{'))); } catch { return undefined; }
 }
-function codexRow(row) {
+function codexRow(row, execCalls, role, cwd) {
   if (row.type !== 'response_item') return;
-  const item = row.payload;
+  let item = row.payload;
+  if (['function_call', 'function_call_output'].includes(item?.type) && execCalls.has(item.call_id)) return;
+  if (item?.type === 'custom_tool_call') {
+    if (typeof item.call_id !== 'string' || !item.call_id) return;
+    execCalls.set(item.call_id, null);
+    if (item.name !== 'exec' || item.namespace !== undefined || item.status !== 'completed' || item.is_error || item.isError) return;
+    // Only the observed literal shell wrapper, optionally preceded by one literal patch, proves output provenance.
+    const match = /^(?:text\(await tools\.apply_patch\(("(?:\\.|[^"\\])*")\)\);\s*)?text\(\(await tools\.exec_command\((\{[\s\S]*\})\)\)\.output\);?\s*$/.exec(item.input);
+    if (!match) return;
+    let args;
+    try {
+      if (match[1]) JSON.parse(match[1]);
+      args = JSON.parse(match[2].replace(/^(\{\s*)cmd\s*:/, '$1"cmd":'));
+    } catch { return; }
+    if (typeof args.cmd !== 'string' || args.shell !== undefined || typeof (args.workdir ?? cwd) !== 'string' || !path.isAbsolute(args.workdir ?? cwd)) return;
+    const bash = process.platform !== 'win32', tokens = words(args.cmd.trim(), bash);
+    if (!bash && tokens?.[0]?.operator === '&') tokens.shift();
+    if (!tokens || tokens.some(token => token.operator)) return;
+    const values = tokens.map(token => token.value);
+    if (values.length !== 4 || nameOf(values[0]) !== 'node' || values[2] !== 'submit' || !values[3] || values[3].startsWith('-')) return;
+    try { if (!nodeAllowed(values.slice(1), args.workdir ?? cwd, bash)) return; } catch { return; }
+    execCalls.set(item.call_id, { patch: !!match[1] });
+    item = { type: 'function_call', name: 'exec_command', call_id: item.call_id, arguments: JSON.stringify(args) };
+  } else if (item?.type === 'custom_tool_call_output') {
+    const call = execCalls.get(item.call_id);
+    if (execCalls.has(item.call_id)) execCalls.set(item.call_id, null);
+    const blocks = item.output;
+    if (!call || item.is_error || item.isError || item.status !== undefined && item.status !== 'completed' || item.exit_code !== undefined && item.exit_code !== 0 ||
+        !Array.isArray(blocks) || blocks.length !== (call.patch ? 3 : 2) ||
+        blocks.some(block => block?.type !== 'input_text' || typeof block.text !== 'string') ||
+        !/^Script completed\nWall time \d+(?:\.\d+)? seconds\nOutput:\n$/.test(blocks[0].text) || call.patch && blocks[1].text !== '{}') return;
+    let receipt;
+    try { receipt = JSON.parse(blocks.at(-1).text); } catch { return; }
+    const submission = receipt?.submission, persisted = receipt?.result?.result, project = persisted?.project;
+    if (receipt?.ok !== true || receipt.error || receipt.is_error || receipt.isError || receipt.exit_code !== undefined && receipt.exit_code !== 0 ||
+        receipt.result?.pluginKey !== pluginKey || receipt.result?.name !== 'project.agent' ||
+        submission?.projectId !== role.projectId || persisted?.projectId !== role.projectId || project?.ref?.id !== role.projectId ||
+        project.runId !== role.runId || submission.runId !== undefined && submission.runId !== role.runId ||
+        !Number.isInteger(submission.revision) || submission.revision < 0 || persisted.revision !== submission.revision || project.revision !== submission.revision ||
+        typeof submission.requestId !== 'string' || !submission.requestId.trim() || typeof submission.taskId !== 'string' || !submission.taskId ||
+        !['working', 'ready', 'completed', 'blocked', 'paused'].includes(submission.phase) ||
+        typeof submission.pendingAcceptance !== 'boolean' || typeof submission.pendingDecision !== 'boolean' ||
+        typeof submission.submittedAt !== 'string' || !Number.isFinite(Date.parse(submission.submittedAt))) return;
+    item = { type: 'function_call_output', call_id: item.call_id, output: JSON.stringify(receipt) };
+  }
   if (item?.type === 'message' && item.role === 'user')
     return { type: 'user', uuid: item.id || row.timestamp, message: { content: (item.content ?? []).map(block => ({ ...block, type: block.type === 'input_text' ? 'text' : block.type })) } };
   if (item?.type === 'function_call' && ['exec_command', 'shell_command'].includes(item.name)) {
@@ -243,6 +287,7 @@ function transcriptTail(file) {
 async function stopBlocker(input, role, codex) {
   if (input.stop_hook_active || typeof input.transcript_path !== 'string') return;
   const rows = transcriptTail(input.transcript_path);
+  const execCalls = new Map();
   const shells = new Set(), checks = new Map(), replies = new Map(), questions = new Set();
   const { businessQuestion } = await import('../../coordinator/scripts/orca-questions.mjs');
   const business = new Set(), handled = new Set();
@@ -262,7 +307,7 @@ async function stopBlocker(input, role, codex) {
     }
   };
   for (const raw of rows) {
-    const row = codex ? codexRow(raw) : raw;
+    const row = codex ? codexRow(raw, execCalls, role, input.cwd) : raw;
     if (!row) continue;
     const content = row.message?.content;
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : [];

@@ -291,6 +291,76 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     assert.equal(stop(false, 'codex_project'), undefined);
     setTranscript(codexCheck, structuredMail, codexSubmit, codexReceipt('other-task', '2026-11-19T00:01:00.000Z', 'blocked'));
     assert.equal(stop(false, 'codex_project'), undefined);
+    // Isolated replay of the observed custom_tool_call/input_text shape; all identifiers and paths are fixtures.
+    const execInput = command => `text((await tools.exec_command({cmd:${JSON.stringify(command)},"workdir":${JSON.stringify(main)},"max_output_tokens":4500})).output);\n`;
+    const execSubmit = rollout({ type: 'custom_tool_call', name: 'exec', status: 'completed', call_id: 'exec-submit',
+      input: execInput(`node "${client}" submit fixture.json`) });
+    const persisted = JSON.parse(codexReceipt('orca-task', '2026-11-19T00:01:00.000Z').payload.output);
+    Object.assign(persisted.result, { pluginKey: 'alayaella.agentboat', name: 'project.agent' });
+    const execReceipt = value => rollout({ type: 'custom_tool_call_output', call_id: 'exec-submit', output: [
+      { type: 'input_text', text: 'Script completed\nWall time 0.5 seconds\nOutput:\n' },
+      { type: 'input_text', text: JSON.stringify(value) }
+    ] });
+    const replay = (call = execSubmit, output = execReceipt(persisted), ...after) => {
+      setTranscript(codexCheck, structuredMail, call, output, ...after);
+      return stop(false, 'codex_project');
+    };
+    assert.equal(replay(), undefined, 'actual single-shell wrapper and complete persisted receipt');
+    const patchedSubmit = rollout({ ...execSubmit.payload, input: `text(await tools.apply_patch(${JSON.stringify('*** Begin Patch\n*** Add File: fixture.json\n+{}\n*** End Patch')}));\n` + execSubmit.payload.input });
+    const patchedReceipt = execReceipt(persisted);
+    patchedReceipt.payload.output.splice(1, 0, { type: 'input_text', text: '{}' });
+    assert.equal(replay(patchedSubmit, patchedReceipt), undefined, 'observed patch then submit keeps each output in order');
+    assert.equal(replay(patchedSubmit, execReceipt(persisted)), 'block', 'missing patch output cannot establish shell output provenance');
+    assert.equal(replay(execSubmit, patchedReceipt), 'block', 'unexpected extra output is not a shell receipt');
+    const patchReceiptOnly = structuredClone(patchedReceipt);
+    patchReceiptOnly.payload.output[1].text = JSON.stringify(persisted);
+    patchReceiptOnly.payload.output[2].text = '{}';
+    assert.equal(replay(patchedSubmit, patchReceiptOnly), 'block', 'patch output cannot stand in for submit');
+    for (const [label, change] of [
+      ['similar tool name', { name: 'functions.exec' }], ['other namespace', { namespace: 'other' }],
+      ['outer failure', { status: 'failed' }], ['other nested tool', { input: execSubmit.payload.input.replace('tools.exec_command', 'tools.shell_command') }],
+      ['arbitrary JS', { input: 'text({});\n' + execSubmit.payload.input }],
+      ['assistant text', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: execSubmit.payload.input }] }],
+      ['untrusted client', { input: execInput('node other-client.mjs submit fixture.json') }],
+      ['read is not submit', { input: execInput(`node "${client}" read p1`) }],
+      ['shell compound', { input: execInput(`node "${client}" submit fixture.json; echo fake`) }],
+      ['nonliteral arguments', { input: 'text((await tools.exec_command(args)).output);' }]
+    ]) assert.equal(replay(rollout({ ...execSubmit.payload, ...change })), 'block', label);
+    for (const [label, change] of [
+      ['different call_id', { call_id: 'unrelated' }], ['outer error', { is_error: true }],
+      ['failed output status', { status: 'failed' }], ['output nonzero exit', { exit_code: 1 }],
+      ['wrong result kind', { type: 'function_call_output', output: JSON.stringify(persisted) }],
+      ['null block', { output: [null, execReceipt(persisted).payload.output[1]] }],
+      ['failed header', { output: [{ type: 'input_text', text: 'Script failed\nOutput:\n' }, execReceipt(persisted).payload.output[1]] }],
+      ['nonzero exit', { output: [{ type: 'input_text', text: 'Process exited with code 1\n' }, execReceipt(persisted).payload.output[1]] }],
+      ['untyped string output', { output: JSON.stringify(persisted) }],
+      ['truncated receipt', { output: [execReceipt(persisted).payload.output[0], { type: 'input_text', text: '{"submission":' }] }]
+    ]) assert.equal(replay(execSubmit, rollout({ ...execReceipt(persisted).payload, ...change })), 'block', label);
+    for (const [label, mutate] of [
+      ['failed receipt', value => { value.ok = false; }], ['explicit nonzero exit', value => { value.exit_code = 1; }],
+      ['explicit error', value => { value.error = 'failed'; }],
+      ['different project', value => { value.submission.projectId = 'p2'; }],
+      ['different persisted project', value => { value.result.result.project.ref.id = 'p2'; }],
+      ['different Run', value => { value.result.result.project.runId = 'run_other'; }],
+      ['different submission Run', value => { value.submission.runId = 'run_other'; }],
+      ['missing Run', value => { delete value.result.result.project.runId; }],
+      ['missing persistence', value => { delete value.result; }],
+      ['different plugin', value => { value.result.pluginKey = 'other'; }],
+      ['different operation', value => { value.result.name = 'project.read'; }],
+      ['revision mismatch', value => { value.result.result.revision++; }],
+      ['missing request', value => { value.submission.requestId = ''; }],
+      ['before report', value => { value.submission.submittedAt = '2026-11-18T23:59:00.000Z'; }],
+      ['missing submission time', value => { delete value.submission.submittedAt; }]
+    ]) {
+      const value = structuredClone(persisted);
+      mutate(value);
+      assert.equal(replay(execSubmit, execReceipt(value)), 'block', label);
+    }
+    const laterReport = { ...report, id: 'msg_later', created_at: '2026-11-19T00:02:00.000Z' };
+    assert.equal(replay(execSubmit, execReceipt(persisted), codexResult('codex-check', JSON.stringify({ ok: true, result: { messages: [laterReport] } }))), 'block', 'later report still needs registration');
+    assert.equal(replay(execSubmit, rollout({ type: 'function_call_output', call_id: 'exec-submit', output: JSON.stringify(persisted) }), execReceipt(persisted)), undefined, 'only the validated custom result can complete the pair');
+    assert.equal(replay(execSubmit, { ...execReceipt(persisted), payload: { ...execReceipt(persisted).payload, is_error: true } },
+      rollout({ type: 'function_call_output', call_id: 'exec-submit', output: JSON.stringify(persisted) })), 'block', 'failed custom result cannot fall back to direct shell output');
     setTranscript(codexMail);
     assert.equal(stop(true, 'codex_project'), undefined);
     writeFileSync(transcript, 'invalid JSONL');
