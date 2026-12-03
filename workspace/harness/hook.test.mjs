@@ -312,6 +312,12 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       return stop(false, 'codex_project');
     };
     assert.equal(replay(), undefined, 'actual single-shell wrapper and complete persisted receipt');
+    const assignedInput = `const r=await tools.exec_command({cmd:${JSON.stringify(`node "${client}" submit fixture.json`)},max_output_tokens:1600});text(r.output);`;
+    const assignedCall = input => rollout({ ...execSubmit.payload, input });
+    assert.equal(replay(assignedCall(assignedInput)), undefined, 'literal assignment and output of the same shell result');
+    assert.equal(replay(assignedCall(assignedInput.replace('text(r.output)', 'text(other.output)'))), 'block', 'output must use the assigned variable');
+    assert.equal(replay(assignedCall(assignedInput.replace('text(r.output)', 'await tools.exec_command({cmd:"other"});text(r.output)'))), 'block', 'a second shell call leaves output provenance ambiguous');
+    assert.equal(replay(assignedCall('const r=await tools.exec_command({cmd:command});text(r.output);')), 'block', 'assigned command must be literal');
     const nativeEnvelope = rollout({ type: 'message', role: 'user', id: 'msg_envelope', content: [{ type: 'input_text',
       text: done.message.content + '\n[Payload: {"taskId":"orca-task","dispatchId":"ctx_fixture","outcome":"succeeded"}]' }] });
     setTranscript(nativeEnvelope, execSubmit, execReceipt(persisted));

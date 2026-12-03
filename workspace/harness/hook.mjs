@@ -226,13 +226,14 @@ function codexRow(row, execCalls, role, cwd) {
     if (typeof item.call_id !== 'string' || !item.call_id) return;
     execCalls.set(item.call_id, null);
     if (item.name !== 'exec' || item.namespace !== undefined || item.status !== 'completed' || item.is_error || item.isError) return;
-    // Only the observed literal shell wrapper, optionally preceded by one literal patch, proves output provenance.
+    // Only the observed literal wrappers establish which shell call produced the output.
     const match = /^(?:text\(await tools\.apply_patch\(("(?:\\.|[^"\\])*")\)\);\s*)?text\(\(await tools\.exec_command\((\{[\s\S]*\})\)\)\.output\);?\s*$/.exec(item.input);
-    if (!match) return;
+    const assigned = match ? null : /^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+tools\.exec_command\(\{\s*cmd\s*:\s*("(?:\\.|[^"\\])*")\s*(?:,\s*max_output_tokens\s*:\s*\d+\s*)?\}\);\s*text\(\1\.output\);?\s*$/.exec(item.input);
+    if (!match && !assigned) return;
     let args;
     try {
-      if (match[1]) JSON.parse(match[1]);
-      args = JSON.parse(match[2].replace(/^(\{\s*)cmd\s*:/, '$1"cmd":'));
+      if (match?.[1]) JSON.parse(match[1]);
+      args = assigned ? { cmd: JSON.parse(assigned[2]) } : JSON.parse(match[2].replace(/^(\{\s*)cmd\s*:/, '$1"cmd":'));
     } catch { return; }
     if (typeof args.cmd !== 'string' || args.shell !== undefined || typeof (args.workdir ?? cwd) !== 'string' || !path.isAbsolute(args.workdir ?? cwd)) return;
     const bash = process.platform !== 'win32', tokens = words(args.cmd.trim(), bash);
@@ -241,7 +242,7 @@ function codexRow(row, execCalls, role, cwd) {
     const values = tokens.map(token => token.value);
     if (values.length !== 4 || nameOf(values[0]) !== 'node' || values[2] !== 'submit' || !values[3] || values[3].startsWith('-')) return;
     try { if (!nodeAllowed(values.slice(1), args.workdir ?? cwd, bash)) return; } catch { return; }
-    execCalls.set(item.call_id, { patch: !!match[1] });
+    execCalls.set(item.call_id, { patch: !!match?.[1] });
     item = { type: 'function_call', name: 'exec_command', call_id: item.call_id, arguments: JSON.stringify(args) };
   } else if (item?.type === 'custom_tool_call_output') {
     const call = execCalls.get(item.call_id);
