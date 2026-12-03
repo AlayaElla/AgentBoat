@@ -175,7 +175,7 @@ export class ProjectArchive {
   }
 
   async restoreArtifacts(p: Project, task: Task, ids = task.artifactOrder ?? []) {
-    if (!task.artifactOrder) return
+    if (!task.artifactOrder || !ids.length) return
     const present = new Set(task.artifacts.map(a => a.id))
     const wanted = new Set(ids.filter(id => task.artifactOrder!.includes(id) && !present.has(id)))
     if (!wanted.size) return

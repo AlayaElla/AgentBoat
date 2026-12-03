@@ -1273,7 +1273,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         const previous = p.tasks.find(t => t.id === taskId)
         progressOnly = !!previous && previous.phase === task.phase && Object.keys(task).every(key => ['id', 'phase', 'progress'].includes(key))
         const before = progressOnly ? undefined : structuredClone(p)
-        await submitArtifactTask(p, input.task, ref)
+        await submitArtifactTask(p, task, ref, previous)
         const taskAfter = p.tasks.find(t => t.id === taskId)!
         activityChanged = !!previous?.executions.length || !!taskAfter.executions.length
           ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
@@ -1357,9 +1357,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     changed(ref.id)
     return { projects: refs, project: projectView(project) }
   })
-  async function submitArtifactTask(p: Project, raw: unknown, ref: ProjectRef) {
-    const task = object(raw), id = text(task.id, '任务编号', 200), roots = new Set([ref.path])
-    const existing = p.tasks.find(t => t.id === id)
+  async function submitArtifactTask(p: Project, task: ReturnType<typeof object>, ref: ProjectRef, existing: Project['tasks'][number] | undefined) {
+    const roots = new Set([ref.path])
     if (existing?.artifactOrder) {
       const items = [...(Array.isArray(task.acceptance) ? task.acceptance : []), ...(Array.isArray(task.decisions) ? task.decisions : [])]
       const ids = [...(Array.isArray(task.artifacts) ? task.artifacts : []).map(a => a?.id),
@@ -1374,7 +1373,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     for (const artifact of Array.isArray(task.artifacts) ? task.artifacts : []) {
       if (!artifact?.expired) roots.add((await projectArtifactLocation(orca.host, ref, artifact?.url)).root)
     }
-    submitTask(p, raw, [...roots])
+    submitTask(p, task, [...roots])
   }
   async function registeredArtifact(input: ProjectArtifactRef) {
     const ref = await requireProject(input.projectId)
