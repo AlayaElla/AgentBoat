@@ -23,7 +23,7 @@ node workspace/workspace.mjs templates
 
 工作间管理员应逐条运行获准的管理和只读命令。需要 stdin 时可用 Bash 的输入重定向或 PowerShell 的 `Get-Content -Raw … | node …`。项目主会话用 `client.mjs submit` 登记成果，并在对应任务的 `executions` 里保留 Orca Run、任务和派工编号。
 
-插件只处理仍在执行、最近 24 小时内的回报和问题。回报超过 30 分钟仍未提交，或问题超过 10 分钟仍未回复，先提醒项目主会话一次。首次投递后过 2 小时仍待处理，再提醒工作间主 agent，由它判断是否告知主人。项目主会话实际登记的待决定、受阻和待验收事项进入「等你处理」。
+插件核对最近 24 小时内的 Orca 问题和已完成执行回报。回报超过 30 分钟仍未登记，先提醒项目主会话一次；首次提醒后过 2 小时仍待处理，再提醒工作间主 agent。原生问题直接送项目主会话，仍待回复时按现有时限升级。命令行总览可核对这些邮件。项目主会话登记的待决定、受阻和待验收事项进入「等你处理」。
 
 `AGENTBOAT_HOME` 默认 `~/.agentboat`；init 保留已有模板和记忆，不覆盖定制。目录有 templates、memory、projects（立项阶段日志）。记忆有独立 Git 仓库，脚本只暂存不提交；主人的明确内容和推断分开，外部工作间单独目录。旧 assignments、requests、projects/auto 和项目内 `.agentboat/assignments/` 的原文、回执及成果引用原样保留。所有来源与日志可能含用户原话，按本机私有资料保管，不放凭据。
 

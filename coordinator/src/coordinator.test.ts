@@ -109,7 +109,7 @@ test('native Run questions skip the project reminder and escalate once unless an
   const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => refs,
     mail: async run => { runs.push(run); if (failure) throw Error('fixture failure'); return openRunMail(rows, run, async () => ({ workers: [status], tasks: [task] })) },
     send: async (run, { body }) => { assert.equal(run, 'run_main'); sent.push(body); return {} } }) } }, { host })
-  const pending = async () => (await worker.request('workspace.overview')).questions
+  const pending = async () => (await worker.request('workspace.overview.brief')).questions
   try {
     await c.refreshQuestions()
     assert.deepEqual(await pending(), []); assert.equal(sent.length, 0)
@@ -275,10 +275,11 @@ test('Run mail first reminds the project and escalates once after two hours unle
   }
   try {
     await coordinator.refreshQuestions()
-    assert.deepEqual((await worker.request('workspace.overview')).reports, [])
+    assert.deepEqual((await worker.request('workspace.overview.brief')).reports, [])
     raw.created_at = new Date(now - reportWait - 1000).toISOString()
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
-    const raised = (await worker.request('workspace.overview')).reports
+    assert.equal((await worker.request('workspace.overview')).reports, undefined)
+    const raised = (await worker.request('workspace.overview.brief')).reports
     assert.equal(raised?.length, 1)
     assert.equal(raised?.[0].from, 'structworker_fixture')
     assert.ok(runs.some(args => args.join(' ') === 'orchestration worker-show --dispatch ctx_task'))
@@ -292,14 +293,14 @@ test('Run mail first reminds the project and escalates once after two hours unle
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
     assert.equal(sent.length, 2)
     await submit(0, 'other-task', 'other-orca-task')
-    assert.equal((await worker.request('workspace.overview')).reports?.length, 1)
+    assert.equal((await worker.request('workspace.overview.brief')).reports?.length, 1)
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
-    assert.equal((await worker.request('workspace.overview')).reports?.length, 1)
+    assert.equal((await worker.request('workspace.overview.brief')).reports?.length, 1)
     await submit(1, 'worker-task', 'orca-task')
-    assert.deepEqual((await worker.request('workspace.overview')).reports, [])
+    assert.deepEqual((await worker.request('workspace.overview.brief')).reports, [])
     raw.id = 'msg_already_submitted'
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
-    assert.deepEqual((await worker.request('workspace.overview')).reports, [])
+    assert.deepEqual((await worker.request('workspace.overview.brief')).reports, [])
     assert.equal(sent.length, 2)
     const saved = await coordinator.store.get('p1')
     const task = saved.tasks.find(t => t.id === 'worker-task')!, report = workerReport(raw)!
@@ -326,7 +327,7 @@ test('Run mail first reminds the project and escalates once after two hours unle
     raw.id = 'msg_archived_submission'
     const before = runs.length
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
-    assert.deepEqual((await worker.request('workspace.overview')).reports, [])
+    assert.deepEqual((await worker.request('workspace.overview.brief')).reports, [])
     assert.equal(sent.length, 2)
     assert.deepEqual(runs.slice(before).map(args => args[1]), ['inbox'])
   } finally { await coordinator.flush('p1'); coordinator.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
