@@ -8,7 +8,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { pathToFileURL } from 'node:url'
 import type { AgentSession, Delivery, InstalledAgent, ProjectRef } from './model'
-import { fail, fingerprint, projectKey } from './store'
+import { fail, projectKey } from './store'
 import { readAgents, type AgentsSnapshot } from './agents'
 import type { Project } from './model'
 import type { HostApi } from 'orca/host'
@@ -95,14 +95,14 @@ export function projectLeadQuotaReceipt(result: any, sessionId: string, runId: s
   const messages = mail.messages.filter((message: any) => message?.runId === runId && typeof message.messageId === 'string')
   if (!messages.length) return
   const promptText = prompt.blocks?.length === 1 && prompt.blocks[0]?.type === 'text' && prompt.blocks[0].text
-  const sourceBodyHashes: string[] = typeof promptText === 'string' ? messages.flatMap((message: any) => {
+  const sourceBodies: string[] = typeof promptText === 'string' ? messages.flatMap((message: any) => {
     const span = message.content?.body
     if (message.from !== `plugin:${pluginKey}` || !Array.isArray(span) || span.length !== 2) return []
     const [start, end] = span
     return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start && end <= promptText.length
-      ? [fingerprint(promptText.slice(start, end))] : []
+      ? [promptText.slice(start, end)] : []
   }) : []
-  return { completedAt: turn.completedAt as number, sourceBodyHashes }
+  return { completedAt: turn.completedAt as number, sourceBodies }
 }
 
 export class OrcaRuntime implements CoordinatorRuntime {

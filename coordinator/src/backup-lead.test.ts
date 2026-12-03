@@ -464,7 +464,8 @@ test('无任务的历史来源不算积压，主用只对当前 Run 的未处理
   } finally { Date.now = realNow; await close() }
 })
 
-for (const native of [false, true]) test('在线 Antigravity 额度失败从原 Run 一次接管，保留已读但未登记的来源：' + (native ? '原生' : '旧队列'), async () => {
+for (const kind of ['原生', '旧队列', '旧提示词队列'] as const) test('在线 Antigravity 额度失败从原 Run 一次接管，保留已读但未登记的来源：' + kind, async () => {
+  const native = kind === '原生'
   const main = { ...primary, agent: 'antigravity', handle: 'orca_session_id:antigravity_lead' }
   const standby = { ...primary, agent: 'codex', handle: 'orca_session_id:codex_backup' }
   const p: Project = { ...bound(), mainAgentHandle: main.handle, mainSession: main,
@@ -488,10 +489,11 @@ for (const native of [false, true]) test('在线 Antigravity 额度失败从原 
       assert.equal(delivery!.state, 'sent')
       assert.ok(sent.body.startsWith(delivery!.body + '\n\n') && sent.body.length > delivery!.body.length + 2)
     }
+    const body = kind === '旧提示词队列' ? delivery!.body + '\n\n升级前的项目角色说明' : sent.body
     const sessionId = 'antigravity_lead'
-    const mail = { kind: 'message', role: 'user', blocks: [{ type: 'text', text: `Orca mail\n${sent.body}` }],
+    const mail = { kind: 'message', role: 'user', blocks: [{ type: 'text', text: `Orca mail\n${body}` }],
       from: { kind: 'agent', orchestration: { message: 'mail-notice', mailbox: `run:${p.runId}`, messages: [{ messageId: 'msg_first', runId: p.runId,
-        from: 'plugin:alayaella.agentboat', content: { body: [10, 10 + sent.body.length] } }] } } }
+        from: 'plugin:alayaella.agentboat', content: { body: [10, 10 + body.length] } }] } } }
     const scope = { kind: 'turn', turnItemId: 'latest-turn' }
     const failure = { kind: 'status', tone: 'error', text: 'Individual quota reached' }
     const turn = { state: 'completed', outcome: 'failure', completedAt: now, userItemId: 'orca:prompt' }
@@ -510,7 +512,7 @@ for (const native of [false, true]) test('在线 Antigravity 额度失败从原 
     assert.equal(projectLeadQuotaReceipt(reply, sessionId, 'run_other'), undefined)
     assert.deepEqual(projectLeadQuotaReceipt({ ...reply, page: { ...reply.page,
       items: [reply.page.items[0], { turnScope: scope, body: { kind: 'status', failure: { kind: 'usageLimitReached' } } }] } }, sessionId, p.runId),
-    { completedAt: now, sourceBodyHashes: [fingerprint(sent.body)] })
+    { completedAt: now, sourceBodies: [body] })
     env.quotaHistory = reply
     env.generation = 2
     await poll()
