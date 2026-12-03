@@ -519,7 +519,7 @@ export class LinkFiles {
       const file = path.join(directory, names[i])
       if (f.size === 0 && !await stat(file)) await writeFile(file, '', { flag: 'wx', mode: 0o600, flush: true })
       if (await sha256(file) !== f.sha256) {
-        await rm(directory, { recursive: true, force: true })
+        await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
         return { error: 'checksum' }
       }
     }
