@@ -1458,7 +1458,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
 
   let refreshMain: ReturnType<typeof setTimeout> | undefined
   async function refreshLeads(records?: ProjectRecords) {
-    agentsDirty = true
     const inspected = checkBackups(records), observed = checking!.sample
     await Promise.all([inspected, refreshAgents(false, observed)])
     await publishActivity()
