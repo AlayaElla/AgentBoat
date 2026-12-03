@@ -340,6 +340,34 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     const patchedReceipt = execReceipt(persisted);
     patchedReceipt.payload.output.splice(1, 0, { type: 'input_text', text: '{}' });
     assert.equal(replay(patchedSubmit, patchedReceipt), undefined, 'observed patch then submit keeps each output in order');
+    const fullResultCall = call => rollout({ ...call.payload,
+      input: call.payload.input.replace('text((await tools.exec_command(', 'text(await tools.exec_command(').replace(')).output)', '))') });
+    const shellResult = value => ({ chunk_id: 'fixture', wall_time_seconds: 1.03, exit_code: 0, original_token_count: 267, output: JSON.stringify(value) + '\n' });
+    const fullResultReceipt = value => execReceipt(shellResult(value));
+    assert.equal(replay(fullResultCall(execSubmit), fullResultReceipt(persisted)), undefined, 'literal full exec result is unwrapped after shell completion');
+    const patchedFullResult = structuredClone(patchedReceipt);
+    patchedFullResult.payload.output.at(-1).text = JSON.stringify(shellResult(upgraded));
+    assert.equal(replay(fullResultCall(patchedSubmit), patchedFullResult), undefined, 'literal patch followed by full exec result');
+    assert.equal(replay(fullResultCall(execSubmit), fullResultReceipt(progressOnly)), 'block', 'full result progress without executions retains the report');
+    assert.equal(replay(execSubmit, fullResultReceipt(persisted)), 'block', 'output-only wrapper cannot claim a full result');
+    assert.equal(replay(fullResultCall(execSubmit), execReceipt(persisted)), 'block', 'full result wrapper requires a shell completion proof');
+    for (const [label, mutate] of [
+      ['missing exit code', value => { delete value.exit_code; }],
+      ['nonzero exit code', value => { value.exit_code = 1; }],
+      ['string exit code', value => { value.exit_code = '0'; }],
+      ['running session', value => { value.session_id = 42; }],
+      ['session field', value => { value.session_id = null; }],
+      ['explicit shell error', value => { value.error = 'failed'; }],
+      ['shell is_error', value => { value.is_error = true; }],
+      ['shell isError', value => { value.isError = true; }],
+      ['missing output', value => { delete value.output; }],
+      ['nonstring output', value => { value.output = persisted; }],
+      ['truncated output', value => { value.output = '{"submission":'; }]
+    ]) {
+      const value = shellResult(persisted);
+      mutate(value);
+      assert.equal(replay(fullResultCall(execSubmit), execReceipt(value)), 'block', label);
+    }
     assert.equal(replay(patchedSubmit, execReceipt(persisted)), 'block', 'missing patch output cannot establish shell output provenance');
     assert.equal(replay(execSubmit, patchedReceipt), 'block', 'unexpected extra output is not a shell receipt');
     const patchReceiptOnly = structuredClone(patchedReceipt);
@@ -355,7 +383,11 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       ['read is not submit', { input: execInput(`node "${client}" read p1`) }],
       ['shell compound', { input: execInput(`node "${client}" submit fixture.json; echo fake`) }],
       ['nonliteral arguments', { input: 'text((await tools.exec_command(args)).output);' }]
-    ]) assert.equal(replay(rollout({ ...execSubmit.payload, ...change })), 'block', label);
+    ]) {
+      const call = rollout({ ...execSubmit.payload, ...change });
+      assert.equal(replay(call), 'block', label);
+      assert.equal(replay(fullResultCall(call), fullResultReceipt(persisted)), 'block', label + ' with full result');
+    }
     for (const [label, change] of [
       ['different call_id', { call_id: 'unrelated' }], ['outer error', { is_error: true }],
       ['failed output status', { status: 'failed' }], ['output nonzero exit', { exit_code: 1 }],
@@ -365,7 +397,10 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       ['nonzero exit', { output: [{ type: 'input_text', text: 'Process exited with code 1\n' }, execReceipt(persisted).payload.output[1]] }],
       ['untyped string output', { output: JSON.stringify(persisted) }],
       ['truncated receipt', { output: [execReceipt(persisted).payload.output[0], { type: 'input_text', text: '{"submission":' }] }]
-    ]) assert.equal(replay(execSubmit, rollout({ ...execReceipt(persisted).payload, ...change })), 'block', label);
+    ]) {
+      assert.equal(replay(execSubmit, rollout({ ...execReceipt(persisted).payload, ...change })), 'block', label);
+      assert.equal(replay(fullResultCall(execSubmit), rollout({ ...fullResultReceipt(persisted).payload, ...change })), 'block', label + ' with full result');
+    }
     for (const [label, mutate] of [
       ['failed receipt', value => { value.ok = false; }], ['explicit nonzero exit', value => { value.exit_code = 1; }],
       ['explicit error', value => { value.error = 'failed'; }],
@@ -390,6 +425,7 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       const value = structuredClone(persisted);
       mutate(value);
       assert.equal(replay(execSubmit, execReceipt(value)), 'block', label);
+      assert.equal(replay(fullResultCall(execSubmit), fullResultReceipt(value)), 'block', label + ' with full result');
     }
     const laterReport = { ...report, id: 'msg_later', created_at: '2026-11-19T00:02:00.000Z' };
     assert.equal(replay(execSubmit, execReceipt(persisted), codexResult('codex-check', JSON.stringify({ ok: true, result: { messages: [laterReport] } }))), 'block', 'later report still needs registration');

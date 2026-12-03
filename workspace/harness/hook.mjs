@@ -227,13 +227,13 @@ function codexRow(row, execCalls, role, cwd) {
     execCalls.set(item.call_id, null);
     if (item.name !== 'exec' || item.namespace !== undefined || item.status !== 'completed' || item.is_error || item.isError) return;
     // Only the observed literal wrappers establish which shell call produced the output.
-    const match = /^(?:text\(await tools\.apply_patch\(("(?:\\.|[^"\\])*")\)\);\s*)?text\(\(await tools\.exec_command\((\{[\s\S]*\})\)\)\.output\);?\s*$/.exec(item.input);
+    const match = /^(?:text\(await tools\.apply_patch\(("(?:\\.|[^"\\])*")\)\);\s*)?text\((?:\(await tools\.exec_command\((\{[\s\S]*\})\)\)\.output|await tools\.exec_command\((\{[\s\S]*\})\))\);?\s*$/.exec(item.input);
     const assigned = match ? null : /^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+tools\.exec_command\(\{\s*cmd\s*:\s*("(?:\\.|[^"\\])*")\s*(?:,\s*max_output_tokens\s*:\s*\d+\s*)?\}\);\s*text\(\1\.output\);?\s*$/.exec(item.input);
     if (!match && !assigned) return;
     let args;
     try {
       if (match?.[1]) JSON.parse(match[1]);
-      args = assigned ? { cmd: JSON.parse(assigned[2]) } : JSON.parse(match[2].replace(/^(\{\s*)cmd\s*:/, '$1"cmd":'));
+      args = assigned ? { cmd: JSON.parse(assigned[2]) } : JSON.parse((match[2] ?? match[3]).replace(/^(\{\s*)cmd\s*:/, '$1"cmd":'));
     } catch { return; }
     if (typeof args.cmd !== 'string' || args.shell !== undefined || typeof (args.workdir ?? cwd) !== 'string' || !path.isAbsolute(args.workdir ?? cwd)) return;
     const bash = process.platform !== 'win32', tokens = words(args.cmd.trim(), bash);
@@ -242,7 +242,7 @@ function codexRow(row, execCalls, role, cwd) {
     const values = tokens.map(token => token.value);
     if (values.length !== 4 || nameOf(values[0]) !== 'node' || values[2] !== 'submit' || !values[3] || values[3].startsWith('-')) return;
     try { if (!nodeAllowed(values.slice(1), args.workdir ?? cwd, bash)) return; } catch { return; }
-    execCalls.set(item.call_id, { patch: !!match?.[1] });
+    execCalls.set(item.call_id, { patch: !!match?.[1], result: !!match?.[3] });
     item = { type: 'function_call', name: 'exec_command', call_id: item.call_id, arguments: JSON.stringify(args) };
   } else if (item?.type === 'custom_tool_call_output') {
     const call = execCalls.get(item.call_id);
@@ -253,7 +253,13 @@ function codexRow(row, execCalls, role, cwd) {
         blocks.some(block => block?.type !== 'input_text' || typeof block.text !== 'string') ||
         !/^Script completed\nWall time \d+(?:\.\d+)? seconds\nOutput:\n$/.test(blocks[0].text) || call.patch && blocks[1].text !== '{}') return;
     let receipt;
-    try { receipt = JSON.parse(blocks.at(-1).text); } catch { return; }
+    try {
+      receipt = JSON.parse(blocks.at(-1).text);
+      if (call.result) {
+        if (receipt?.exit_code !== 0 || Object.hasOwn(receipt, 'session_id') || receipt.error || receipt.is_error || receipt.isError || typeof receipt.output !== 'string') return;
+        receipt = JSON.parse(receipt.output);
+      }
+    } catch { return; }
     const submission = receipt?.submission, persisted = receipt?.result?.result, project = persisted?.project;
     if (receipt?.ok !== true || receipt.error || receipt.is_error || receipt.isError || receipt.exit_code !== undefined && receipt.exit_code !== 0 ||
         receipt.result?.pluginKey !== pluginKey || !['project.agent', 'project.agent.submit'].includes(receipt.result?.name) ||
