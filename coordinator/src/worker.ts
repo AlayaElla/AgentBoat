@@ -802,15 +802,17 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       return { links: await links.snapshot() }
     } catch (error) { return { linksError: connectionRecovery('工作间连接', error) } }
   }
-  async function overviewData() {
+  async function overviewData(includeRunMail: boolean) {
     const { list, error } = await availableProjectRecords()
     // Orca registration defines membership. A project can be registered without a workspace.
+    const view = overview(list, await store.workspace(), error)
+    if (!includeRunMail) return { list, view }
     const inbox = await unsubmitted(questions, list)
-    return { list, view: { ...overview(list, await store.workspace(), error), questions: inbox.filter(item => !item.report), reports: inbox.filter(item => item.report) } }
+    return { list, view: { ...view, questions: inbox.filter(item => !item.report), reports: inbox.filter(item => item.report) } }
   }
-  orca.panels.handle('workspace.overview.brief', async () => briefOverview((await overviewData()).view))
-  orca.panels.handle('workspace.overview', async () => {
-    const { list, view } = await overviewData()
+  orca.panels.handle('workspace.overview.brief', async () => briefOverview((await overviewData(true)).view))
+  orca.panels.handle('workspace.overview', async (_, context) => {
+    const { list, view } = await overviewData(context.panel.id === 'orca-cli')
     const [linkSection, connectionSection] = await Promise.all([overviewLinks(), connections.list().then(
       connections => ({ connections }), error => ({ connectionsError: connectionRecovery('外部连接', error) }))])
     return { ...view, versionLabel, workspace: await main.read(live, list), ...linkSection, ...connectionSection, machines: [{ id: 'local', name: os.hostname(), role: 'host' as const, online: true }] }
