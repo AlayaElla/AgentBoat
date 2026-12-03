@@ -699,6 +699,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       try {
         while (true) {
           const p = await store.get(id)
+          if (!p.deliveries.some(d => d.state === 'pending')) break
           const f = (await store.messaging()).feishu
           const allowed = (d: Delivery, p: Project) => backups.canSend(p, d) &&
             (!p.hidden || !d.control && !d.external && (!d.targetRunId || d.id.startsWith('retired:'))) &&
@@ -819,8 +820,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     while (busy.has(id)) await busy.get(id)
     const work = recordMessageOne(input, id), held = work.then(() => {}, () => {})
     busy.set(id, held)
-    try { return await work }
-    finally { busy.delete(id); defer(id) }
+    let written: Project | undefined
+    try { return written = await work }
+    finally {
+      busy.delete(id)
+      if (!written || written.deliveries.some(d => d.state === 'pending')) defer(id)
+    }
   }
   async function recordMessageOne(input: import('orca').PluginRequests['workspace.message']['input'], id: string) {
     await ensure(id)
@@ -870,7 +875,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       }, undefined, { deliveryOnly: true })
     }
     if (!written.events.some(e => e.id === eventId)) await store.archive.restore(written, '', [eventId])
-    changed(id)
+    projectChanged(id)
     return written
   }
   orca.panels.handle('workspace.message.receipt', async input => messageReceipt(await recordMessage(input), `workspace-agent:${fingerprint([input.projectId.trim(), input.requestId.trim()])}`))

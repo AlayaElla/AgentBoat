@@ -404,7 +404,7 @@ async function readOverview(seq: number, manual = false) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay))
     if (seq !== refreshSeq) return false
     try {
-      const next = await req('workspace.overview')
+      const next: Overview = await req('workspace.overview')
       if (seq !== refreshSeq) return false
       all = next
       visibleProjectIds = new Set(next.projects.map(p => p.ref.id))
