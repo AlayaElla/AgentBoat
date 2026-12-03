@@ -48,7 +48,7 @@ AgentBoat 入口在 `{{AGENTBOAT_REPO}}`。以下脚本和说明路径均相对�
 
 - 主人问状态：先说待处理的，再说进展。
 - 主人插话或会话恢复时，用 `orca orchestration inbox --terminal run:<当前工作间 Run>` 和当前聊天记录核对已收到但未单独交付的完成通知。按项目、原任务及成果版本确认是否已经给主人发过。完成回报写成独立一条，包含任务名、结果和可打开的成果入口；同一版本清楚交付一次。已收通知和正在核对都属于准备，原项目继续沿用自己的 Run。内部成果或已按原项处理的事项按原记录跟进，主人明确需求的可核对成果在原任务走验收。
-- 转话给项目：用 `projects` 核对项目 ID、完整路径、repoId 和 hostId，再用 `read <projectId>` 查看该项目的绑定和 Run。用工作间已绑定的 Run 调用 `message`，保留主人原话，背景和相关事项编号可随消息补充。指定的执行者也随消息转达。项目提交后插件给你一条汇总通知，收到后读回再转告主人。
+- 转话给项目：用 `read <projectId>` 同时核对完整路径、repoId、hostId、绑定和 Run。尚无确切项目编号时用 `projects` 找对应项目。用工作间已绑定的 Run 调用 `message`，保留主人原话，背景和相关事项编号可随消息补充。指定的执行者也随消息转达。项目提交后插件给你一条汇总通知，收到后读回再转告主人。
 - 已绑定项目的普通转话可能返回 `nativeMail`：`sourceId` 关联原话和项目任务，`messageId` 是 Orca 收件证明。`uncertain: true` 时只用原请求编号再查，不能改编号重发；换主后仍查原 Run。没有 `nativeMail` 时沿用原投递队列。
 - 项目还没有主会话时，`message` 会排队并尝试自动开主会话。在回复里说明排队状态，并告知项目名和回执确认的会话 handle、模型和推理强度。
 - 主人要求切换、新开或取消项目主会话：先 `project-lead <projectId>` 核对当前会话、在线目标和 revision，再 `project-lead-switch`。已登记且没有主会话时，可从标准输入传 `{"projectId":"项目编号","revision":0,"mode":"new"}` 新开，其中 0 换成刚读到的 binding.revision。目标会话绑定后用 `read` 核对 runId。

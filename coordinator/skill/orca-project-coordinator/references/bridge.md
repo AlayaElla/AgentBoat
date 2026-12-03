@@ -18,7 +18,7 @@
 - `projects`：项目列表，不含工作间主 agent 自己所在的目录。
 - `overview`：读取绑定、待处理、项目和连接全量。attention 是待决定、待验收、受阻、返修；questions 是仍在执行的 Orca 执行者在最近 24 小时发出、超过 10 分钟未回复的问题。执行记录不代表 agent 在线。
 - `overview --brief`：日常核对待办，返回 `{attention,questions,reports,projects:[{id,name,counts,revision,bound}]}`。questions 和 reports 是供管理员核对的项目 Run 邮件，插件先提醒项目主会话，再按超时情况提醒工作间主 agent。全量总览另有项目目录、执行记录数（agents）和连接设置。
-- `read <projectId>` 返回项目摘要。project 含 ref（编号、名称、路径）、revision、runId、roles、每项任务的状态和待验收／待决定编号，以及未关联消息的前 120 个字符。lead 给出主备绑定，history 取最近 3 条，historyTotal 是保留的总条数。加 `--full` 读取完整项目，接管历史仍取最近 3 条，省略归档游标。
+- `read <projectId>` 返回项目摘要。project 含 Orca 当前 ref（项目编号、repoId、hostId、名称、路径和工作区）、revision、runId、roles、每项任务的状态和待验收／待决定编号，以及未关联消息的前 120 个字符。lead 给出主备绑定，history 取最近 3 条，historyTotal 是保留的总条数。加 `--full` 读取完整项目，接管历史仍取最近 3 条，省略归档游标。
 - `read <projectId> --task <taskId>` 返回 `{projectId,revision,task}`，保留完整反馈历史、未丢弃的验收项和决定项引用的未过期成果，以及最近更新的 3 个不同名称成果的最新版本和最近 3 条执行记录。omittedArtifacts 和 omittedExecutions 分别是省略条数。加 `--full` 返回完整任务。归档任务另带 `archiveStatus: "已归档"`，再次 submit 同一编号会恢复并合并原任务。任务不存在时返回错误。
 - `lead-history [projectId] [--end <previousEnd>]`：按角色查接管记录，省略项目编号查工作间；用返回的 previousEnd 翻到更早一批。
 - `project-lead <projectId>`：项目的主会话（`binding`）、主备启动偏好（`leadAgents`）、待接管状态和在线目标会话。
