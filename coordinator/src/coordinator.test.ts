@@ -1778,7 +1778,7 @@ test('an original business ask has one attention card and card or chat answers r
     await submit('same', 'card', first.id)
     await assert.rejects(() => submit('duplicate', 'copy', first.id), /已关联其他任务或决定/)
     await c.refreshQuestions()
-    const pending = await worker.request('workspace.overview')
+    const pending = await worker.request('workspace.overview.brief')
     assert.deepEqual(pending.attention.filter(row => row.taskId === 'work').map(row => row.itemId), ['card'])
     assert.deepEqual(pending.questions?.map(row => row.id), [next.id, permission.id])
     await worker.request('project.feedback', { projectId: 'p1', requestId: 'card-answer', items: items('card') })

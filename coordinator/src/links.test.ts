@@ -814,7 +814,7 @@ test('details sync shares current main and scoped live agents without local iden
     const posts = worker.posts.length
     await worker.emit('agent.status.changed', { workspaceId: 'fake', paneKey: 'fake', state: 'waiting', receivedAt: Date.now() })
     const deadline = Date.now() + 2000
-    while (!worker.posts.slice(posts).some(p => p.event === 'project.changed')) {
+    while (!worker.posts.slice(posts).some(p => p.event === 'workspace.agentsChanged')) {
       assert.ok(Date.now() < deadline, 'agent activity was not published')
       await delay(10)
     }

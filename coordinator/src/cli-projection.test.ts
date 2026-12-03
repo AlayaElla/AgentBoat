@@ -70,10 +70,11 @@ test('compact worker reads cross the real bridge for live and archived tasks ove
     assert.ok(bytes(summary) < 15000)
     console.log('project summary bridge bytes', JSON.stringify({ after: bytes(summary) }))
     assert.match((await installedRequest('project.agent.read', { projectId: 'p1', full: true })).error.message, /回执超过 1 MiB/)
-    const legacy = await worker.request('workspace.overview')
+    const overview = await installedRequest('workspace.overview', null)
+    assert.equal(overview.ok, true)
+    const legacy = overview.result.result
     assert.equal(legacy.projects[0].agents, 45)
     assert.ok(bytes(legacy) < 15000)
-    assert.equal((await installedRequest('workspace.overview', null)).ok, true)
     const short = await installedRequest('workspace.overview.brief', null)
     assert.equal(short.ok, true)
     assert.deepEqual(short.result.result, briefOverview(legacy))
