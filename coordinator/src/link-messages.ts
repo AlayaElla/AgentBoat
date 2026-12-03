@@ -100,12 +100,12 @@ export class LinkMessages {
     } finally { if (staged && !saved) await this.files.discard(peerId, staged.spool) }
   }
 
-  async pending(peerId: string): Promise<WireMessage[]> {
-    return (await this.data()).filter(m => m.peerId === peerId && m.state === 'pending').map(m => ({ requestId: m.requestId, text: m.text!, ...(m.files ? { files: m.files } : {}) }))
+  async pending(peerId: string, records?: Message[]): Promise<WireMessage[]> {
+    return (records ?? await this.data()).filter(m => m.peerId === peerId && m.state === 'pending').map(m => ({ requestId: m.requestId, text: m.text!, ...(m.files ? { files: m.files } : {}) }))
   }
 
-  async chunk(peerId: string, message: WireMessage) {
-    const row = (await this.data()).find(m => m.peerId === peerId && m.requestId === message.requestId && m.state === 'pending')
+  async chunk(peerId: string, message: WireMessage, records?: Message[]) {
+    const row = (records ?? await this.data()).find(m => m.peerId === peerId && m.requestId === message.requestId && m.state === 'pending')
     if (row?.files && row.spool) return this.files.chunk(peerId, row.spool, row.files, this.progress.get(peerId)?.get(row.requestId) ?? row.files.map(() => 0))
   }
 

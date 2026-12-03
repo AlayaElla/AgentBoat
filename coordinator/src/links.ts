@@ -280,8 +280,8 @@ function syncPacket(report: SharedReport | undefined, pending: WireMessage[], re
   if (hasReceipts(receipts) && !fits()) packet.report = undefined
   return packet
 }
-function panelChanged(packet: ReturnType<typeof syncPacket>) {
-  return !packet.artifact || packet.report || packet.feedback || packet.exchange.messages.length || hasReceipts(packet.exchange)
+function panelChanged(packet: ReturnType<typeof syncPacket>, reportChanged: boolean) {
+  return reportChanged || packet.feedback || packet.exchange.messages.length || hasReceipts(packet.exchange)
 }
 async function jsonBody(stream: AsyncIterable<Buffer>): Promise<any> {
   const chunks: Buffer[] = []; let size = 0
@@ -326,7 +326,7 @@ export class WorkspaceLinks {
   private originVersion = randomUUID()
   private versions = new Map<string, string>()
   private waiters = new Map<string, (status?: number) => void>()
-  private watchers = new Map<string, AbortController>()
+  private watchers = new Map<string, { controller: AbortController; waitedAt: number }>()
   private running = false
   private stopGeneration = 0
   private signaling = false
@@ -344,7 +344,7 @@ export class WorkspaceLinks {
   private feedbackPending = new Map<string, { request: DelegatedFeedback; attachmentData?: AttachmentData; sent: boolean; finish: (result: FeedbackReply) => void }>()
   private feedbackReplies = new Map<string, FeedbackReply>()
   private chain: Promise<unknown> = Promise.resolve()
-  private syncing = new Map<string, Promise<string | undefined>>()
+  private syncing = new Map<string, { work: Promise<string | undefined>; version: string }>()
   private listening = ''
   private error = ''
   constructor(private orca: Pick<OrcaWorkerApi, 'storage' | 'secrets'> & Partial<Pick<OrcaWorkerApi, 'log' | 'panels'>>, private projects: () => Promise<Project[]>, private changed: () => void, private chooseHost = invitationHost, private enqueue?: (peer: Peer, messages: IncomingMessage[]) => Promise<void>, private activity?: () => Promise<LocalActivity>, files = new LinkFiles(), private checkCatalog?: () => Promise<unknown>, private applyFeedback?: (peer: Peer, input: DelegatedFeedback, attachmentData?: unknown) => Promise<string | undefined>) {
@@ -366,11 +366,21 @@ export class WorkspaceLinks {
   }
   private async save(d: LinkData) { if (Buffer.byteLength(JSON.stringify(d)) > 100_000) fail('连接记录已达上限'); await this.orca.storage.set('workspace.links', d as any) }
   private async recordIncoming(d: LinkData, peer: Peer, report: SharedReport, order = ++this.reportOrder) {
+    const previous = this.incoming.get(peer.id)
+    const changed = !previous || previous.offline || Date.now() - Date.parse(previous.receivedAt) >= 35_000 ||
+      JSON.stringify({ ...previous.report, updatedAt: '' }) !== JSON.stringify({ ...report, updatedAt: '' })
     const receivedAt = new Date().toISOString()
     if (!peer.lastSyncAt || peer.name !== report.name) {
       peer.name = report.name; peer.lastSyncAt = receivedAt; await this.save(d)
     }
-    this.incoming.set(peer.id, { report, receivedAt, order })
+    this.incoming.set(peer.id, { report: changed ? report : previous!.report, receivedAt, order })
+    return changed
+  }
+  private heartbeat(peerId: string) {
+    const incoming = this.incoming.get(peerId)
+    if (!incoming || incoming.offline || Date.now() - Date.parse(incoming.receivedAt) >= 35_000) return false
+    incoming.receivedAt = new Date().toISOString()
+    return true
   }
   async snapshot(includeMessages = false): Promise<LinksSnapshot> {
     const { d, summaries } = await this.serial(async () => {
@@ -432,7 +442,7 @@ export class WorkspaceLinks {
       if (generation !== this.stopGeneration) { this.closeListener(); return }
       this.running = true
       for (const p of d.peers) this.watch(p)
-      this.timer = setInterval(() => { void this.refresh().catch(() => {}) }, 10_000); this.timer.unref()
+      this.timer = setInterval(() => { void this.refreshPeers(true).catch(() => {}) }, 10_000); this.timer.unref()
       this.catalogDelay = catalogPollMin
       this.scheduleCatalog()
     })
@@ -489,7 +499,7 @@ export class WorkspaceLinks {
     this.artifacts.stop()
     clearInterval(this.timer)
     clearTimeout(this.catalogTimer)
-    for (const watcher of this.watchers.values()) watcher.abort()
+    for (const watcher of this.watchers.values()) watcher.controller.abort()
     this.watchers.clear()
     for (const { request, finish } of this.feedbackPending.values()) finish({ requestId: request.requestId, state: 'uncertain', reason: '连接已停止，请重试核对' })
     this.feedbackReplies.clear()
@@ -710,7 +720,7 @@ export class WorkspaceLinks {
     await this.artifacts.stop(connectionId)
     await this.messages.revoke(connectionId)
     this.waiters.get(connectionId)?.(401)
-    this.watchers.get(connectionId)?.abort()
+    this.watchers.get(connectionId)?.controller.abort()
     this.lastReport.delete(connectionId)
     this.versions.delete(connectionId)
     this.receipts.delete(connectionId)
@@ -735,7 +745,7 @@ export class WorkspaceLinks {
         this.recentActivity = { at: Date.now(), result: this.activity() }
       activity = await this.recentActivity.result
     }
-    return report(await this.projects(), p, d.workspaceId, d.name, activity)
+    return report(p.scope === 'none' ? [] : await this.projects(), p, d.workspaceId, d.name, activity)
   }
   private version(peerId: string) { return this.versions.get(peerId) ?? this.originVersion }
   private unsentFeedback(peerId: string) {
@@ -765,7 +775,8 @@ export class WorkspaceLinks {
   private watch(p: Pick<Peer, 'id' | 'endpoint'>) {
     if (!this.running || !p.endpoint || this.watchers.has(p.id)) return
     const state = new AbortController(), signal = state.signal
-    this.watchers.set(p.id, state)
+    const watcher = { controller: state, waitedAt: 0 }
+    this.watchers.set(p.id, watcher)
     void (async () => {
       let backoff = 250, pushCount = 0
       let version: string | undefined = this.originVersion, refresh = false
@@ -792,7 +803,7 @@ export class WorkspaceLinks {
           if (refresh && !reporting) {
             refresh = false
             reporting = true
-            void this.sync(p.id, signal).then(synced => post({ synced }), () => post({ synced: undefined }))
+            void this.sync(p.id, signal, false, version).then(synced => post({ synced }), () => post({ synced: undefined }))
           }
           if (version && !waiting) {
             waiting = true
@@ -812,8 +823,9 @@ export class WorkspaceLinks {
           const { token, update: waited } = next
           if (!token) return
           const announced = waited.version === undefined ? undefined : id(waited.version)
+          watcher.waitedAt = announced ? Date.now() : 0
           // Advancing the long poll only queues a report. It never completes one in flight.
-          if (announced !== version || waited.feedback !== true) refresh = true
+          if (!announced || announced !== version || !this.heartbeat(p.id)) refresh = true
           version = announced
           if (waited.offer && pushCount < 2) {
             // The next open can arrive before the previous push's HTTP acknowledgement.
@@ -828,26 +840,34 @@ export class WorkspaceLinks {
           else backoff = 250
         } catch (e) {
           if (signal.aborted) return
+          watcher.waitedAt = 0
           refresh = true
-          await this.syncFailed(p.id, e)
-          this.changed()
+          if ((e as { status?: number }).status === 404) return
+          if (await this.syncFailed(p.id, e)) this.changed()
           await retry()
         }
       }
-    })().catch(() => {}).finally(() => { if (this.watchers.get(p.id) === state) this.watchers.delete(p.id) })
+    })().catch(() => {}).finally(() => { if (this.watchers.get(p.id) === watcher) this.watchers.delete(p.id) })
   }
-  async refresh() { const d = await this.serial(() => this.data()); const peers = d.peers.filter(p => p.endpoint); await Promise.all(peers.map(p => this.sync(p.id))); if (peers.length) this.changed(); return this.snapshot() }
+  private async refreshPeers(background = false) {
+    const d = await this.serial(() => this.data())
+    const peers = d.peers.filter(p => p.endpoint && (!background || this.incoming.get(p.id)?.offline ||
+      !this.incoming.has(p.id) || Date.now() - (this.watchers.get(p.id)?.waitedAt ?? 0) >= 35_000))
+    await Promise.all(peers.map(p => this.sync(p.id)))
+  }
+  async refresh() { await this.refreshPeers(); return this.snapshot() }
   private async packet(p: Peer, outgoing: SharedReport | undefined, receipts: Receipts, version?: string, reply?: FeedbackReply, feedbackOnly = false) {
     const sending = this.unsentFeedback(p.id)
     const artifact = feedbackOnly ? undefined : await this.artifacts.packet(p.id, ref => this.artifactSource(p, ref))
     // Older receivers only process request. They must never record the text from an attachment request.
     const feedback = sending?.attachmentData ? { attachmentRequest: { request: sending.request, data: sending.attachmentData }, reply }
       : { request: sending?.request, reply }
-    const packet = { ...syncPacket(outgoing, feedbackOnly ? [] : await this.messages.pending(p.id), receipts,
+    const records = feedbackOnly ? [] : await this.messages.data()
+    const packet = { ...syncPacket(outgoing, feedbackOnly ? [] : await this.messages.pending(p.id, records), receipts,
       feedback, version === undefined ? p.id : undefined, version), ...(feedbackOnly && { feedbackOnly: true }) }
     const m = packet.exchange.messages.find(m => m.files)
     if (m) {
-      const chunk = await this.messages.chunk(p.id, m)
+      const chunk = await this.messages.chunk(p.id, m, records)
       if (chunk) {
         m.chunk = chunk
         const tooLarge = () => Buffer.byteLength(JSON.stringify(packet)) > LIMIT
@@ -868,15 +888,15 @@ export class WorkspaceLinks {
     if (sending) sending.sent = true
     return packet
   }
-  private async sync(connectionId: string, signal?: AbortSignal, feedbackOnly = false): Promise<string | undefined> {
-    signal ??= this.watchers.get(connectionId)?.signal
+  private async sync(connectionId: string, signal?: AbortSignal, feedbackOnly = false, expectedVersion?: string): Promise<string | undefined> {
+    signal ??= this.watchers.get(connectionId)?.controller.signal
     if (signal?.aborted) return
     const key = feedbackOnly ? `${connectionId}:feedback` : connectionId
     const running = this.syncing.get(key)
     if (running) {
-      if (feedbackOnly) return running
-      await running
-      return this.sync(connectionId, signal)
+      const synced = await running.work
+      if (feedbackOnly || running.version === this.version(connectionId) && (!expectedVersion || synced === expectedVersion)) return synced
+      return this.sync(connectionId, signal, feedbackOnly, expectedVersion)
     }
     const work = (async () => {
       while (!signal?.aborted) {
@@ -885,8 +905,8 @@ export class WorkspaceLinks {
         if (!result || !result.more && !(feedbackOnly && this.feedbackReplies.has(connectionId))) return result?.version
       }
     })()
-    this.syncing.set(key, work)
-    try { return await work } finally { if (this.syncing.get(key) === work) this.syncing.delete(key) }
+    this.syncing.set(key, { work, version: this.version(connectionId) })
+    try { return await work } finally { if (this.syncing.get(key)?.work === work) this.syncing.delete(key) }
   }
   private async syncOne(connectionId: string, signal: AbortSignal | undefined, feedbackOnly: boolean) {
     const generation = this.stopGeneration
@@ -905,6 +925,7 @@ export class WorkspaceLinks {
       const order = ++this.reportOrder
       const result = await call(p.endpoint, '/sync', packet, token, signal)
       const version = id(result.version)
+      let reportChanged = false
       const more = await this.serial(async () => {
         const now = await this.data(), current = now.peers.find(x => x.id === p.id)
         if (!current || signal?.aborted || generation !== this.stopGeneration) return false
@@ -915,7 +936,7 @@ export class WorkspaceLinks {
         if (hasReceipts(acknowledgements)) this.receipts.set(p.id, acknowledgements)
         else if (!feedbackOnly && !lightweight) this.receipts.delete(p.id)
         if (current.state === 'pending') { current.state = 'active'; now.revision++; await this.save(now) }
-        if (incoming) await this.recordIncoming(now, current, incoming, order)
+        if (incoming) reportChanged = await this.recordIncoming(now, current, incoming, order)
         if (this.feedbackReplies.get(p.id) === packet.feedback?.reply) this.feedbackReplies.delete(p.id)
         this.artifacts.sent(p.id, packet.artifact)
         const reply = await this.receiveFeedback(current, result.feedback)
@@ -926,21 +947,23 @@ export class WorkspaceLinks {
         if (result.exchange.messages.length || result.feedback || result.artifact) this.activeCatalog()
         return !!reply || !feedbackOnly && (lightweight || nextArtifact || more || nextReceipt && (this.running || !!acknowledgements.progress?.length))
       })
-      if (this.running && (result.feedbackOnly === true ? result.feedback : panelChanged(result))) this.changed()
+      if (result.feedbackOnly === true ? result.feedback : panelChanged(result, reportChanged)) this.changed()
       return { version, more }
     } catch (e) {
-      if (!signal?.aborted && (!feedbackOnly || (e as { status?: number }).status === 401)) await this.syncFailed(connectionId, e)
+      if (!signal?.aborted && (!feedbackOnly || (e as { status?: number }).status === 401) && await this.syncFailed(connectionId, e)) this.changed()
     }
   }
   private exchangeReceipts({ messages, ...receipts }: MessageExchange): Receipts { return receipts }
   private async syncFailed(connectionId: string, e: unknown) {
-    await this.serial(async () => {
+    return this.serial(async () => {
       const last = this.incoming.get(connectionId)?.receivedAt, d = await this.data(), p = d.peers.find(p => p.id === connectionId)
       if (!p) return
-      if ((e as { status?: number }).status === 401) return this.removePeer(d, connectionId)
+      if ((e as { status?: number }).status === 401) { await this.removePeer(d, connectionId); return true }
       if (last && p.lastSyncAt !== last) { p.lastSyncAt = last; await this.save(d) }
       const incoming = this.incoming.get(connectionId)
+      const changed = incoming && !incoming.offline
       if (incoming) incoming.offline = true
+      return changed
     })
   }
   private async authenticated(d: LinkData, peerId: unknown, authorization: string | undefined) {
@@ -987,7 +1010,7 @@ export class WorkspaceLinks {
             clearTimeout(timer)
             if (this.waiters.get(p.id) === finish) this.waiters.delete(p.id)
           }
-          const finish = (status = 200) => { cleanup(); if (!res.destroyed) reply(status, status === 200 ? update() : {}) }
+          const finish = (status = 200) => { cleanup(); if (!res.destroyed) { if (status === 200) this.heartbeat(p.id); reply(status, status === 200 ? update() : {}) } }
           const timer = setTimeout(finish, waitTime)
           res.once('close', cleanup)
           this.waiters.set(p.id, finish)
@@ -1002,16 +1025,16 @@ export class WorkspaceLinks {
           : await this.receiveMessages(incoming ? { ...p, name: incoming.name } : p, body.exchange)
         if (!lightweight) await this.artifacts.receive(p.id, p.workspaceId, body.artifact)
         const feedback = await this.receiveFeedback(p, body.feedback)
-        if (incoming) await this.recordIncoming(d, p, incoming)
+        const reportChanged = incoming ? await this.recordIncoming(d, p, incoming) : false
         if (body.exchange?.messages?.length || body.feedback || body.artifact) this.activeCatalog()
         const version = this.version(p.id)
         if (lightweight || this.unsentFeedback(p.id)) {
           const response = await this.packet(p, undefined, noReceipts, version, feedback, true)
           reply(200, response)
-          if (lightweight ? body.feedback : panelChanged(body)) this.changed()
+          if (lightweight ? body.feedback : panelChanged(body, reportChanged)) this.changed()
           return
         }
-        return { p, d, acknowledgements, feedback, version }
+        return { p, d, acknowledgements, feedback, version, reportChanged }
       })
       if (!sync) return
       const outgoing = await this.localReport(sync.p, sync.d)
@@ -1021,7 +1044,7 @@ export class WorkspaceLinks {
         if (Buffer.byteLength(JSON.stringify(response)) > LIMIT) fail('工作间上报过大')
         reply(200, response)
         this.artifacts.sent(sync.p.id, response.artifact)
-        if (panelChanged(body)) this.changed()
+        if (panelChanged(body, sync.reportChanged)) this.changed()
       })
     } catch { if (!res.headersSent) reply(400, { error: 'Invalid workspace request' }); req.resume() }
   }

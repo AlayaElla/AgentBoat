@@ -25,13 +25,18 @@ async function instance(name: string, configured = true, chooseHost = () => '127
     secrets: { get: async (k: string) => secrets.get(k) ?? null, set: async (k: string, v: string) => { secrets.set(k, v) }, delete: async (k: string) => { secrets.delete(k) } } }
   const projects = structuredClone([sample().project!, fresh(refs[1])])
   projects[0].ref.name = name + ' private project'
-  const create = () => new WorkspaceLinks(api as unknown as OrcaWorkerApi, async () => projects, () => {}, chooseHost, undefined, undefined, files)
+  const counts = { projects: 0, changes: 0 }
+  const create = () => new WorkspaceLinks(api as unknown as OrcaWorkerApi, async () => { counts.projects++; return projects }, () => { counts.changes++ }, chooseHost, undefined, undefined, files)
   const links = create()
   if (configured) {
     const initial = await links.snapshot()
     await links.configure({ revision: initial.revision, name, enabled: true, host: '127.0.0.1', port: 0, publicUrl: '', tls: false })
   }
-  return { links, storage, secrets, projects, create, logs, progress }
+  return { links, storage, secrets, projects, create, logs, progress, counts }
+}
+async function until(check: () => boolean | Promise<boolean>) {
+  const end = performance.now() + 4000
+  while (!await check()) { assert.ok(performance.now() < end, 'timed out waiting for link'); await delay(10) }
 }
 async function post(url: string, route: string, body: any, token = '') {
   const r = await fetch(url + route, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify(body) })
@@ -1010,6 +1015,159 @@ test('refresh does not broadcast changes when there is no outbound peer to sync'
   const api = { storage: { get: async (key: string) => key !== 'workspace.links' ? null : ({ version: 1, revision: 0, workspaceId: 'own', name: 'own', enabled: false, host: '127.0.0.1', port: 0, publicUrl: '', tls: false, peers: [] }) } }
   const links = new WorkspaceLinks(api as unknown as OrcaWorkerApi, async () => [], () => { changed++ }, undefined, undefined, undefined, testFiles())
   await links.refresh(); assert.equal(changed, 0); links.stop()
+})
+
+timedTest('healthy waits skip fallback reports and unchanged heartbeats, then carry changes and cold-start reports', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
+  const a = await instance('listener'), b = await instance('dialer', false)
+  let restarted: WorkspaceLinks | undefined
+  try {
+    const id = (await b.links.join((await a.links.invite()).invitation!.code)).peers[0].id
+    for (const side of [a, b]) await side.links.share({ id, revision: (await side.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+    await a.links.start(); await b.links.start()
+    const settled = () => until(() => (a.links as any).waiters.has(id) && !(b.links as any).syncing.size)
+    await settled()
+    const before = [structuredClone(a.counts), structuredClone(b.counts)]
+    const tick = async (ms: number) => { t.mock.timers.tick(ms); await new Promise<void>(resolve => setImmediate(resolve)) }
+    for (let i = 0; i < 2; i++) {
+      await tick(10_000); await tick(10_000); await tick(5000)
+      ;(a.links as any).waiters.get(id)()
+      await settled()
+      assert.equal((await a.links.snapshot()).peers[0].status, 'connected')
+      assert.equal((await b.links.snapshot()).peers[0].status, 'connected')
+    }
+    assert.deepEqual([a.counts, b.counts], before)
+    await b.links.refresh()
+    assert.deepEqual([a.counts.changes, b.counts.changes], before.map(c => c.changes))
+
+    a.projects[0].ref.name = 'changed while waiting'
+    a.links.localChanged()
+    await until(async () => (await b.links.snapshot()).peers[0].report?.projects[0]?.name === 'changed while waiting')
+    assert.ok(b.counts.changes > before[1].changes)
+    b.links.stop()
+    restarted = b.create()
+    assert.equal((await restarted.snapshot()).peers[0].report, undefined)
+    await restarted.start()
+    await until(async () => (await restarted!.snapshot()).peers[0].report?.projects[0]?.name === 'changed while waiting')
+    assert.equal((await restarted.snapshot()).peers[0].scope, 'summary')
+  } finally { restarted?.stop(); a.links.stop(); b.links.stop() }
+})
+
+timedTest('an endpoint without wait keeps fallback repair, offline transitions and revocation', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const a = await instance('old listener'), b = await instance('dialer', false)
+  let target = ''
+  const proxy = http.createServer((req, res) => {
+    if (req.url === '/wait') { req.resume(); res.writeHead(404); res.end('{}'); return }
+    const hop = http.request(target + req.url, { method: req.method, headers: req.headers }, incoming => { res.writeHead(incoming.statusCode!, incoming.headers); incoming.pipe(res) })
+    hop.on('error', () => res.destroy()); res.on('close', () => hop.destroy()); req.pipe(hop)
+  })
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  try {
+    const invite = await a.links.invite()
+    target = invite.listening
+    const code = JSON.parse(Buffer.from(invite.invitation!.code.slice(4), 'base64url').toString())
+    code.url = 'http://127.0.0.1:' + (proxy.address() as AddressInfo).port
+    const id = (await b.links.join('AB1.' + Buffer.from(JSON.stringify(code)).toString('base64url'))).peers[0].id
+    await a.links.share({ id, revision: (await a.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+    await b.links.refresh(); await b.links.start()
+    await until(() => !(b.links as any).watchers.size)
+    a.projects[0].ref.name = 'old peer changed'
+    t.mock.timers.tick(10_000)
+    await until(async () => (await b.links.snapshot()).peers[0].report?.projects[0]?.name === 'old peer changed')
+    a.links.stop(); t.mock.timers.tick(10_000)
+    await until(async () => (await b.links.snapshot()).peers[0].status === 'offline')
+    const changes = b.counts.changes
+    await b.links.refresh(); assert.equal(b.counts.changes, changes)
+    await a.links.start(); t.mock.timers.tick(10_000)
+    await until(async () => (await b.links.snapshot()).peers[0].status === 'connected')
+    assert.deepEqual((await b.links.snapshot()).peers[0].report?.projects.map(p => p.id), ['p1'])
+    await a.links.revoke(id); t.mock.timers.tick(10_000)
+    await until(async () => (await b.links.snapshot()).peers.length === 0)
+    assert.equal(b.secrets.has('workspace-link:' + id), false)
+  } finally { a.links.stop(); b.links.stop(); proxy.closeAllConnections(); proxy.close() }
+})
+
+test('concurrent refreshes share a report read and sync while unchanged reports do not broadcast', async () => {
+  const a = await instance('listener'), b = await instance('dialer')
+  let release!: () => void
+  try {
+    const id = (await b.links.join((await a.links.invite()).invitation!.code)).peers[0].id
+    await b.links.share({ id, revision: (await b.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+    const before = structuredClone(b.counts), aChanges = a.counts.changes
+    const gate = new Promise<void>(resolve => { release = resolve })
+    ;(b.links as any).projects = async () => { b.counts.projects++; await gate; return b.projects }
+    const first = b.links.refresh()
+    await until(() => b.counts.projects > before.projects)
+    const second = b.links.refresh()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    release(); await Promise.all([first, second])
+    assert.equal(b.counts.projects, before.projects + 1)
+    assert.equal(b.counts.changes, before.changes)
+    assert.equal(a.counts.changes, aChanges)
+  } finally { release?.(); a.links.stop(); b.links.stop() }
+})
+
+test('a new remote version during a shared sync is repaired before the watcher returns to idle', async () => {
+  const a = await instance('listener'), b = await instance('dialer', false)
+  let release!: () => void
+  try {
+    const id = (await b.links.join((await a.links.invite()).invitation!.code)).peers[0].id
+    await a.links.share({ id, revision: (await a.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+    await b.links.refresh(); await a.links.start(); await b.links.start()
+    await until(() => (a.links as any).waiters.has(id) && !(b.links as any).syncing.size)
+    const original = (a.links as any).localReport.bind(a.links)
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let entered = false
+    ;(a.links as any).localReport = async (...args: unknown[]) => {
+      const report = await original(...args)
+      if (!entered) { entered = true; await gate }
+      return report
+    }
+    const refresh = b.links.refresh()
+    await until(() => entered)
+    a.projects[0].ref.name = 'updated after report was collected'
+    a.links.localChanged()
+    await until(() => !(a.links as any).signaling)
+    release(); await refresh
+    await until(async () => (await b.links.snapshot()).peers[0].report?.projects[0]?.name === 'updated after report was collected')
+  } finally { release?.(); a.links.stop(); b.links.stop() }
+})
+
+test('a local message queued during a shared sync still gets its own delivery round', async () => {
+  const a = await instance('listener'), b = await instance('dialer')
+  let release!: () => void
+  try {
+    const id = (await b.links.join((await a.links.invite()).invitation!.code)).peers[0].id
+    const original = (a.links as any).localReport.bind(a.links)
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let entered = false
+    ;(a.links as any).localReport = async (...args: unknown[]) => { entered = true; await gate; return original(...args) }
+    const refresh = b.links.refresh()
+    await until(() => entered)
+    const send = b.links.send({ id, requestId: 'in-flight', text: 'queued after the first packet' })
+    await until(async () => (await b.links.snapshot(true)).peers[0].pendingMessages === 1)
+    release(); await Promise.all([refresh, send])
+    assert.equal((await b.links.snapshot(true)).peers[0].pendingMessages, 0)
+    assert.deepEqual((await a.links.snapshot(true)).peers[0].recentMessages?.map(m => [m.requestId, m.state]), [['in-flight', 'received']])
+  } finally { release?.(); a.links.stop(); b.links.stop() }
+})
+
+test('an attachment packet reads its pending journal once for metadata and its chunk', async () => {
+  const files = testFiles(), side = await instance('dialer', false, undefined, files)
+  const root = await mkdtemp(path.join(os.tmpdir(), 'link-journal-read-'))
+  try {
+    const file = path.join(root, 'note.txt'), contents = Buffer.from('one shared journal read')
+    await writeFile(file, contents)
+    await (side.links as any).messages.send('peer', { requestId: 'file', text: '', files: [file] })
+    let reads = 0
+    const journal = files.messageJournal.bind(files)
+    files.messageJournal = async () => { reads++; return journal() }
+    const packet = await (side.links as any).packet({ id: 'peer' }, undefined, { received: [] })
+    assert.equal(reads, 1)
+    assert.deepEqual(Buffer.from(packet.exchange.messages[0].chunk.data, 'base64'), contents)
+    assert.equal(side.counts.projects, 0)
+  } finally { side.links.stop(); await rm(root, { recursive: true, force: true }) }
 })
 
 timedTest('catalog polling backs off on an idle reverse link and resumes faster after activity', async t => {
