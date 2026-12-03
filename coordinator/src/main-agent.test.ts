@@ -475,6 +475,9 @@ test('status count follows submissions, feedback, hide and restore; command open
   const count = async () => { await c.updateStatus(); return (host.callsOf('statusBar.update').at(-1) as any).text }
   try {
     assert.equal(await count(), '工作间 · 待处理 0')
+    const initialUpdates = host.callsOf('statusBar.update').length
+    await c.updateStatus()
+    assert.equal(host.callsOf('statusBar.update').length, initialUpdates)
     let p = (await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'status', task: { id: 't', title: '测试数量', goal: '测试', phase: 'working', decisions: [{ id: 'd', question: '测试问题', options: ['是'] }] } })).project!
     assert.equal(await count(), '工作间 · 待处理 1')
     p = (await worker.request('project.visibility', { projectId: 'p1', revision: p.revision, hidden: true })).project!

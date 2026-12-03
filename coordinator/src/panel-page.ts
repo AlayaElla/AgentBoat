@@ -422,13 +422,32 @@ async function refreshOverview() {
   if (seq === refreshSeq) { refreshing = false; render(); if (updated) void reconcileFeedback() }
 }
 let readingAgents: Promise<void> | undefined
+let agentsChangedWhileReading = false
 function loadAgents(force: boolean) {
   if (readingAgents) return
   readingAgents = req('workspace.agents', { refresh: force }, 15_000)
     .then(agents => { live = agents }, () => { live = { ok: false, at: Date.now(), agents: [] } })
-    .finally(() => { readingAgents = undefined; if (all) render() })
+    .finally(() => {
+      readingAgents = undefined
+      if (all) render()
+      if (agentsChangedWhileReading) { agentsChangedWhileReading = false; loadAgents(false) }
+    })
 }
-async function refresh(forceAgents = false) {
+let queuedProjects: Set<string> | undefined, readingChanges = false
+function refreshChanged(projectIds: Iterable<string> = []) {
+  queuedProjects ??= new Set()
+  for (const id of projectIds) queuedProjects.add(id)
+  if (readingChanges) return
+  readingChanges = true
+  void Promise.resolve().then(async () => {
+    while (queuedProjects) {
+      const ids = queuedProjects
+      queuedProjects = undefined
+      await refresh(false, ids)
+    }
+  }).finally(() => { readingChanges = false })
+}
+async function refresh(forceAgents = false, projectIds?: ReadonlySet<string>) {
   const n = ++refreshSeq
   if (forceAgents) {
     refreshing = true
@@ -437,7 +456,7 @@ async function refresh(forceAgents = false) {
   }
   try {
     if (forceAgents && !pendingEdits && !busy) { await readSheets(); draftFailure = '' }
-    loadAgents(forceAgents)
+    if (!projectIds) loadAgents(forceAgents)
     if (!await readOverview(n, forceAgents) || n !== refreshSeq) return
     opened = Object.fromEntries(Object.entries(opened).filter(([id]) => id === 'self' || peers().some(p => p.id === id)))
     if (settingsDetail(page)) render()
@@ -448,7 +467,8 @@ async function refresh(forceAgents = false) {
     const visible = active === homeFrame && !wideInbox
     const read = new Map<string, Promise<FeedbackTask | null>>()
     const details = visible ? [...inlineRows].filter(([id, f]) => id.startsWith(active.key + '[') && expandedRows.has(id) && f.page.projectId && !isRemote(f.page.projectId)) : []
-    await Promise.all([loadPage(active, read), ...details.map(([, f]) => loadPage(f, read))])
+    const reload = (f: Frame) => !projectIds || projectIds.has('') || (f.page.projectId && projectIds.has(f.page.projectId))
+    await Promise.all([active, ...details.map(([, f]) => f)].filter(reload).map(f => loadPage(f, read)))
   } catch (e) { if (n === refreshSeq) error = `读取失败：${(e as Error).message}` }
   finally {
     if (n === refreshSeq) { refreshing = false; render(); void reconcileFeedback() }
@@ -1296,7 +1316,7 @@ async function actOnFeedback(work: () => Promise<void>, needsOverview: () => boo
   const changes = changesDuringFeedback = new Map<string, number>()
   await act(work, false)
   changesDuringFeedback = undefined
-  if (changes.size) void refresh()
+  if (changes.size) refreshChanged(changes.keys())
   else if (needsOverview()) void refreshOverview()
   void readSheets().then(render).catch(() => {})
 }
@@ -1933,7 +1953,13 @@ async function start() {
     orca.plugin.on('panel.draftsChanged', () => { if (!busy && !pendingEdits) void readSheets().then(render).catch(e => { error = e.message; render() }) })
     orca.plugin.on('project.changed', ({ projectId }) => {
       if (changesDuringFeedback) changesDuringFeedback.set(projectId, (changesDuringFeedback.get(projectId) ?? 0) + 1)
-      else void refresh()
+      else refreshChanged([projectId])
+    })
+    orca.plugin.on('workspace.inboxChanged', () => refreshChanged())
+    orca.plugin.on('workspace.agentsChanged', () => {
+      if (readingAgents) agentsChangedWhileReading = true
+      else loadAgents(false)
+      if (page.kind === 'project' || page.kind === 'project-settings') void loadPage().then(render)
     })
     orca.plugin.on('workspace.open', () => {
       if (stack.some(f => f.page.inboxRow)) { void refresh(); return }

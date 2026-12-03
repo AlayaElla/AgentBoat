@@ -3,7 +3,9 @@ import path from 'node:path'
 import { feedbackClientPath, pluginDataPath } from '../scripts/orca-cli.mjs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import type { StorageApi } from 'orca'
+import { isDeepStrictEqual } from 'node:util'
 import { ProjectArchive } from './project-archive'
+import { projectRoleEntries, workspaceRoleEntries } from './role-registry'
 import type { FeedbackAttachment } from './feedback-drafts'
 import { takeoverActive, blockedRevision, attention, projectSummary, taskState, workspaceBackupInFlight, type Acceptance, type Artifact, type Project, type ProjectRef, type SourceEvent, type Task, type Workspace, type Overview, type Messaging, type AgentSession, type StoredTakeover } from './model'
 
@@ -135,7 +137,6 @@ export class ProjectStore {
       m.deliveries = retainRecent(m.deliveries, sent, 100, d => pinned.has(d.id))
       if (Buffer.byteLength(JSON.stringify(m)) > 200_000) fail('工作间消息记录已达容量上限；原记录已保留')
       await this.storage.set('workspace.messaging', m as any)
-      await this.updateRoles?.()
       return m
     })
   }
@@ -150,10 +151,11 @@ export class ProjectStore {
     return this.serial(async () => {
       const w = await this.workspace()
       if (expected !== undefined && w.revision !== expected) fail('工作间已更新，请刷新后再提交')
+      const roles = this.updateRoles && workspaceRoleEntries(w), directory = w.runId && w.session?.path
       await fn(w); w.revision++
       await this.archive.compactLead(w)
       await this.storage.set('workspace', w as any)
-      await this.updateRoles?.()
+      if (this.updateRoles && (directory !== (w.runId && w.session?.path) || !isDeepStrictEqual(roles, workspaceRoleEntries(w)))) await this.updateRoles()
       return w
     })
   }
@@ -225,7 +227,7 @@ export class ProjectStore {
   }
   async mutate(id: string, expected: number | undefined, fn: (project: Project) => void | Promise<void>,
     request?: { id: string; input: unknown; authorize?: (project: Project) => void },
-    options: { backgroundRoles?: boolean; deliveryOnly?: boolean } = {}): Promise<Project> {
+    options: { deliveryOnly?: boolean } = {}): Promise<Project> {
     return this.serial(async () => {
       const project = await this.get(id)
       request?.authorize?.(project)
@@ -239,6 +241,7 @@ export class ProjectStore {
       }
       if (expected !== undefined && expected !== project.revision) fail('项目已更新，请刷新后再提交')
       const previous = new Set(project.deliveries.map(d => d.id))
+      const roles = this.updateRoles && projectRoleEntries(project)
       await fn(project)
       for (const d of project.deliveries) if (d.state === 'pending' && !previous.has(d.id)) d.createdAt ??= Date.now()
       // Delivery bookkeeping must not invalidate a version read for a content write.
@@ -250,8 +253,7 @@ export class ProjectStore {
       await this.archive.compactLead(project)
       await this.archive.compact(project)
       await this.storage.set(`project:${id}`, project as any)
-      if (options.backgroundRoles) setImmediate(() => { void this.updateRoles?.().catch(() => {}) })
-      else if (!options.deliveryOnly) await this.updateRoles?.()
+      if (this.updateRoles && !isDeepStrictEqual(roles, projectRoleEntries(project))) await this.updateRoles()
       return project
     })
   }

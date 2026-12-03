@@ -15,7 +15,10 @@ test('role registry mirrors active bindings, replaces old roles and drops delete
   let main: AgentSession = { handle: 'orca_session_id:claude_main', workspace: 'main', workspaceName: '主会话', path: dir, online: 'online', agent: 'claude', title: '主会话' }
   const host = mockHost({ storage: { 'project:p1': project as any } })
   let c!: ReturnType<typeof createCoordinator>
-  const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
+  let catalogReads = 0
+  const worker = await mountWorker({ default: api => { c = createCoordinator({ ...api, storage: {
+    ...api.storage, keys: (...args) => { catalogReads++; return api.storage.keys(...args) }
+  } }, {
     projects: async () => available, identify: async () => main,
     removeProject: async ref => { available = available.filter(p => p.id !== ref.id) }
   }, undefined, path.join(dir, 'exports'), undefined, file) } }, { host })
@@ -25,17 +28,19 @@ test('role registry mirrors active bindings, replaces old roles and drops delete
   let watcher: ReturnType<typeof setInterval> | undefined
   try {
     await c.start()
-    assert.match(read()['orca_session_id:claude_previous'].summary, /待决定 1 项，待验收 1 项/)
+    assert.equal(read()['orca_session_id:claude_previous'].runId, project.runId)
     watcher = setInterval(() => { try { read(); samples++ } catch (e) { errors.push(e) } }, 1)
     await worker.request('workspace.agent', { operation: 'bind', revision: 0, runId: 'run_workroom', currentRunId: 'run_workroom', caller: main.handle, requestId: 'workspace-bind' })
     assert.equal(read()[main.handle].role, 'workspace-main')
     assert.equal(read()[main.handle].directory, dir)
-    assert.match(read()[main.handle].summary, /工作间待处理/)
+    await c.checkBackups(); await c.flush('p1')
+    const before = catalogReads
+    await c.store.mutate('p1', undefined, p => { p.tasks[0].progress = '只更新进度' })
     await c.store.mutateMessaging(m => { m.inbox.push({ appId: 'demo', state: 'pending',
       event: { id: 'demo', source: 'feishu', sourceId: 'demo', senderId: 'demo', threadId: 'demo', chatId: 'demo', receivedAt: '', text: 'secret text never projected' } }) })
-    assert.match(read()[main.handle].summary, /待交付 1 条/)
+    assert.equal(catalogReads, before)
+    assert.equal(read()[main.handle].summary, undefined)
     assert.ok(!readFileSync(file, 'utf8').includes('secret text'))
-    await c.checkBackups(); await c.flush('p1')
     await c.store.mutate('p1', undefined, p => { p.runId = 'run_next'; p.mainAgentHandle = 'orca_session_id:claude_next' })
     assert.equal(read()['orca_session_id:claude_previous'], undefined)
     assert.equal(read()['orca_session_id:claude_next'].projectId, 'p1')

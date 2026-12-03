@@ -16,7 +16,7 @@ import { ProjectStore, artifactUrl, expireArtifact, fail, feedback, fingerprint,
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash, linkMessageHistory } from './link-messages'
 import { feedbackAttachment, feedbackBytes, fileType, LinkFiles } from './link-files'
-import { groupedAttention, isProjectShared, type OwnerQuestion } from './model'
+import { attention, groupedAttention, isProjectShared, type OwnerQuestion } from './model'
 import { mainAgent, switchLead, takeoverView, recoverTakeover, type WorkspaceSetup } from './main-agent'
 import { applySetup, previewSetup, validateCodexHome } from '../../workspace/install.mjs'
 import { projectAgentLaunch, projectLeadAgents, projectTemplate, templateLeadPreferences, type ProjectLeadAgents } from '../../workspace/agent-launch.mjs'
@@ -37,9 +37,8 @@ const activityDebounce = 150
 export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntime, transport?: MessageTransport, exportDirectory?: string, linkFiles = new LinkFiles(), roleFile?: string, setup?: WorkspaceSetup) {
   const orca = { ...api, panels: checkedPanels(api) }
   const refreshRoles: (() => Promise<void>) | undefined = roleFile ? roleRegistry(roleFile, async () => {
-    const [workspace, projects, mailbox] = await Promise.all([store.workspace(), store.all(), store.messaging().catch(() => undefined)])
-    const registered = catalog && mergeProjects(projects, projectRefs(catalog, workspace))
-    return { workspace, projects: registered ?? projects, mailbox, current: catalogUnavailable ? undefined : registered }
+    const [workspace, projects] = await Promise.all([store.workspace(), store.all()])
+    return { workspace, projects: catalog ? mergeProjects(projects, projectRefs(catalog, workspace)) : projects }
   }) : undefined
   const store: ProjectStore = new ProjectStore(orca.storage, exportDirectory, refreshRoles)
   let draftWrites = Promise.resolve()
@@ -72,7 +71,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   let catalogUnavailable = false
   let readingCatalog: Promise<{ refs?: ProjectRef[]; error?: string }> | undefined
   const busy = new Map<string, Promise<void>>()
-  const changed = (projectId = '') => { agentsDirty = true; links.localChanged(); orca.panels.post('project.changed', { projectId }); void updateStatus().catch(() => {}) }
+  const changed = (projectId = '', activity = true) => {
+    if (activity) { agentsDirty = true; void scheduleActivity() }
+    links.localChanged()
+    orca.panels.post('project.changed', { projectId })
+    void updateStatus().catch(() => {})
+  }
   const backups = new BackupLeads(store, runtime, requireProject, id => {
     changed(id)
     if (id) defer(id)
@@ -138,7 +142,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     return { opened, focusedTerminal: false }
   })
   let publishedActivity: unknown
-  async function publishActivity(panelChanged = false) {
+  async function publishActivity() {
     if (stoppedChecks) return
     const { at, agents, ...status } = live
     const visible = agents.map(({ id, projectId, agent, role, state, title, taskId, taskTitle, since }) =>
@@ -147,10 +151,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (!isDeepStrictEqual(next, publishedActivity)) {
       publishedActivity = next
       links.localChanged()
-      panelChanged = true
-    }
-    if (panelChanged) {
-      orca.panels.post('project.changed', { projectId: '' })
+      orca.panels.post('workspace.agentsChanged', {})
       await updateStatus()
     }
   }
@@ -166,7 +167,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     }).finally(() => {
       publishingActivity = undefined
     }).then(() => {
-      if (sampledSequence !== activitySequence) void scheduleActivity()
+      if (agentsDirty || sampledSequence !== activitySequence) void scheduleActivity()
     }).catch(() => {})
   }
   const activityEvent = orca.events.on('agent.status.changed', () => {
@@ -251,15 +252,19 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     })().finally(() => { pollingQuestions = undefined })
     return pollingQuestions
   }
+  let statusLabel: string | undefined
   function updateStatus() {
     statusDirty = true
     return statusUpdates ??= (async () => {
       do {
         statusDirty = false
-        const { list } = await availableProjectRecords(), all = overview(list, await store.workspace())
-        const visible = new Set(all.projects.map(p => p.ref.id))
-        const count = groupedAttention(all.attention).length + (live.ok ? live.agents.filter(a => a.state === 'need' && visible.has(a.projectId)).length : 0)
+        const { list } = await availableProjectRecords()
+        const visible = new Set(list.filter(p => !p.hidden).map(p => p.ref.id))
+        const count = groupedAttention(list.flatMap(attention)).length + (live.ok ? live.agents.filter(a => a.state === 'need' && visible.has(a.projectId)).length : 0)
+        const key = JSON.stringify([count, live.ok, !!live.truncated])
+        if (key === statusLabel) continue
         await orca.host.call('statusBar.update', { id: 'coordinator', text: `工作间 · 待处理 ${count}${live.truncated ? '+' : ''}`, tooltip: `${!live.ok ? 'agent 状态读不到 · ' : live.truncated ? 'agent 状态未全部读取 · ' : ''}打开工作间总览 · Mod+Alt+Shift+J` }, { signal: AbortSignal.timeout(readTimeout) })
+        statusLabel = key
       } while (statusDirty && !stoppedChecks)
     })().finally(() => { statusUpdates = undefined })
   }
@@ -366,7 +371,10 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         }
         catalog = refs
         catalogUnavailable = false
-        if (refreshRegistry) void refreshRoles?.()
+        if (refreshRegistry) {
+          void refreshRoles?.()
+          orca.panels.post('project.changed', { projectId: '' })
+        }
         return { refs }
       } catch (e) {
         if (!catalogUnavailable) { catalogUnavailable = true; void refreshRoles?.() }
@@ -1101,8 +1109,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         }
       }
     }, request ? { id: remote ? `link-feedback:${fingerprint([remote.connectionId, request])}` : request,
-      input: owner ? ownerInput : input, authorize: owner ? authorizeLead : remote?.authorize } : undefined, { backgroundRoles: !input.caller })
-    changed(input.projectId); defer(input.projectId)
+      input: owner ? ownerInput : input, authorize: owner ? authorizeLead : remote?.authorize } : undefined)
+    changed(input.projectId, false); defer(input.projectId)
     return project
   }
   orca.panels.handle('project.feedback', async (input, context) => {
@@ -1177,6 +1185,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const authorize = links.length ? await projectLeadAuthorization(text(input.runId, 'Run 编号', 200), text(input.caller, '项目主会话', 500)) : undefined
     const request = { id: text(input.requestId, '请求编号', 200), input, authorize }
     let takeoverSession: AgentSession | undefined
+    let activityChanged = input.operation === 'bind'
     if (input.operation === 'bind') {
       const runId = text(input.runId, 'Run 编号', 200)
       const caller = input.caller === undefined && input.token === undefined ? undefined : text(input.caller, '调用会话', 500)
@@ -1218,13 +1227,17 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         await store.archive.restore(p, taskId, [...strings(task.sourceIds ?? [], '来源编号'), ...links.map(q => questionSourceId(p.runId, q.messageId))])
         const before = structuredClone(p)
         submitTask(p, input.task)
+        const previous = before.tasks.find(t => t.id === taskId), taskAfter = p.tasks.find(t => t.id === taskId)!
+        activityChanged = !!previous?.executions.length || !!taskAfter.executions.length
+          ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
+          : false
         if (links.length) await linkWorkerQuestions(p, taskId, links)
         await notify(before, p)
       }
       rememberProjectCaller(p, input)
     }, request)
     for (const q of links) actionableRunMail.delete(fingerprint([written.runId, q.messageId]))
-    changed(id)
+    changed(id, activityChanged)
     defer(id)
     const result = input.operation === 'submit' && context.panel.id === 'orca-cli'
       ? { projects: refs, project: projectView(written) } : await snapshot(id, written)
@@ -1448,15 +1461,18 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     agentsDirty = true
     const inspected = checkBackups(records), observed = checking!.sample
     await Promise.all([inspected, refreshAgents(false, observed)])
-    // Inbox and peer expiry also rely on the periodic refresh.
-    await publishActivity(true)
+    await publishActivity()
   }
   function schedulePoll(delay: number) {
     refreshMain = setTimeout(async () => {
       const started = Date.now()
       try {
+        const previousQuestions = questions
         const records = await refreshQuestions()
-        if (!stoppedChecks) await refreshLeads(records)
+        if (!stoppedChecks) {
+          await refreshLeads(records)
+          if (!isDeepStrictEqual(previousQuestions, questions)) orca.panels.post('workspace.inboxChanged', {})
+        }
       } catch { /* Retry on the next poll. */ }
       const elapsed = Date.now() - started
       if (!stoppedChecks) schedulePoll(elapsed < readTimeout ? activityInterval : Math.min(5 * activityInterval, activityInterval + 4 * elapsed))

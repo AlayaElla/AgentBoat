@@ -166,6 +166,7 @@ async function setup(options = {}, hub) {
     const calls = [];
     const feedbackFiles = options.feedbackFiles ?? {};
     window.fixture = { project, projects, links, live, workspace, calls, hostCalls: [], stored, workspaceTarget: { workspaceId: 'identity:project-workspace', multipleConversations: true }, emit: (projectId = '') => events['project.changed']?.({ projectId }), openWorkspace: () => events['workspace.open']?.({}), race: false, prune: () => { task.acceptance[0].revision++; task.acceptance[0].fingerprint = 'new-version'; project.revision++; } };
+    window.fixture.emitAgents = () => events['workspace.agentsChanged']?.({});
     window.fixture.feedbackFiles = feedbackFiles;
     if (options.firstSetup) window.fixture.setup = {
       paths: ['/fixture/.agents/skills/agentboat-workspace', '/fixture/custom-codex/hooks.json'],
@@ -579,6 +580,23 @@ try {
   const oldSheet = () => ({ entries: { [oldKey]: oldDraft }, versions: { [oldKey]: 1 }, floor: 0 });
   const oldFiles = { [oldDraft.attachments[0].id]: { 0: 'b2xk' } };
   const rejected = { signature: 'old', input: { projectId: 'p1', requestId: 'old-rejected', revision: 1, items: [oldDraft] }, rejected: true, reason: '项目已更新' };
+  await setup({ inboxBatch: true, width: 1040 });
+  await test('background refresh skips unrelated details and agent activity skips the overview', async () => {
+    const detail = await openReview('页面交付');
+    await page.evaluate(() => {
+      fixture.calls.length = 0;
+      const mobile = fixture.projects[1];
+      mobile.revision++;
+      mobile.tasks[0].title = '新标题仅用于隔离刷新验证';
+      fixture.emit('p2'); fixture.emit('p2');
+    });
+    await page.getByText('新标题仅用于隔离刷新验证', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c.name)), ['workspace.overview']);
+    assert.equal(await detail.getByRole('heading', { name: '成果 a1', exact: true }).count(), 1);
+    await page.evaluate(() => { fixture.calls.length = 0; fixture.live.ok = false; fixture.emitAgents(); });
+    await page.waitForFunction(() => fixture.calls.some(c => c.name === 'workspace.agents'));
+    assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c.name)), ['workspace.agents']);
+  });
   await setup({ width: 1040, inboxBatch: true, feedbackFiles: oldFiles,
     stored: { 'panel.feedbackState': { p1: { ...oldSheet(), attempt: rejected } } } });
   await test('a rejected stale batch does not block explicit same-project and cross-project selections', async () => {
@@ -943,6 +961,7 @@ try {
     const longTitle = '工作间首页导航、项目进度卡片和移动端界面的布局统一方案';
     await page.evaluate(title => {
       fixture.live.agents = [];
+      fixture.emitAgents();
       fixture.removedProjects = ['p2'];
       fixture.links.name = '本机工作间';
       fixture.links.peers[0].name = '海边工作间';
@@ -1151,7 +1170,7 @@ try {
   await setup({width:1040});
   await test('home and settings share the bound main status, time and color',async()=>{
     for(const [state,label,tone] of [['work','工作中 · 5 分钟前开始','work'],['need','等你 · 5 分钟前开始','need'],['idle','待命',''],['offline','离线','bad'],['unknown','在线','']]) {
-      await page.evaluate(state=>{fixture.live.main={handle:fixture.workspace.session.handle,status:{state,since:Date.now()-300000}};fixture.emit();},state);
+      await page.evaluate(state=>{fixture.live.main={handle:fixture.workspace.session.handle,status:{state,since:Date.now()-300000}};fixture.emitAgents();},state);
       const lead=page.locator('[data-workspace=self] .lead');
       await lead.getByText(new RegExp(label.replace(' · ',' . '))).waitFor();
       assert.equal((await lead.locator('.dot').getAttribute('class')).trim(),('dot '+tone).trim());
@@ -1367,7 +1386,7 @@ try {
     await input.fill('要保留正在写的意见');
     await input.evaluate(e => { e.setSelectionRange(3, 6); window.originalEditor = e; window.originalRow = e.closest('.irow'); });
     await page.evaluate(() => {
-      const a = fixture.live.agents[0]; fixture.live.agents.unshift({ ...a, id: 'new', title: '新到一件' }); fixture.emit();
+      const a = fixture.live.agents[0]; fixture.live.agents.unshift({ ...a, id: 'new', title: '新到一件' }); fixture.emitAgents();
     });
     await row('新到一件').waitFor();
     assert.equal(await fold.getAttribute('aria-expanded'), 'true');
@@ -2635,7 +2654,7 @@ try {
     assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.input?.operation === 'share').map(c => [c.input.allProjects, c.input.projectIds])), [[true, ['p1']], [false, ['p1']]]);
   });
   await setup();
-  await test('host agents distinguish need/work and show one unreadable notice', async () => { await page.getByRole('button', { name: '全部 agent', exact: true }).click(); assert.equal(await page.locator('[data-st=need]').count(), 1); assert.equal(await page.locator('[data-st=work]').count(), 1); assert.ok(!(await page.locator('[data-st=work]').innerText()).includes('未核实')); await page.evaluate(() => { fixture.live.ok = false; fixture.live.agents = []; fixture.emit(); }); await page.getByText(/agent 状态暂时读不到/).waitFor(); assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 1); });
+  await test('host agents distinguish need/work and show one unreadable notice', async () => { await page.getByRole('button', { name: '全部 agent', exact: true }).click(); assert.equal(await page.locator('[data-st=need]').count(), 1); assert.equal(await page.locator('[data-st=work]').count(), 1); assert.ok(!(await page.locator('[data-st=work]').innerText()).includes('未核实')); await page.evaluate(() => { fixture.live.ok = false; fixture.live.agents = []; fixture.emitAgents(); }); await page.getByText(/agent 状态暂时读不到/).waitFor(); assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 1); });
   await setup({ inboxBatch: true });
   await test('home drops removed projects and stale details while showing registered projects without workspaces', async () => {
     const local = page.locator('[data-workspace=self]');
@@ -2686,7 +2705,7 @@ try {
   });
   await setup({ manyProjects: true });
   await test('agent failure and truncation each render once across home, project and task pages', async () => {
-    await page.evaluate(() => { fixture.live.ok = false; fixture.emit(); });
+    await page.evaluate(() => { fixture.live.ok = false; fixture.emitAgents(); });
     await page.getByText(/agent 状态暂时读不到/).waitFor();
     await project();
     assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 1);
@@ -2695,7 +2714,7 @@ try {
     await page.getByRole('tab', { name: '任务', exact: true }).click();
     await page.getByRole('button', { name: '页面交付', exact: true }).click();
     assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 1);
-    await page.evaluate(() => { fixture.live.ok = true; fixture.live.truncated = true; fixture.emit(); });
+    await page.evaluate(() => { fixture.live.ok = true; fixture.live.truncated = true; fixture.emitAgents(); });
     await currentLayer().getByText('agent 状态未全部读取', { exact: true }).waitFor();
     assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 0);
   });
@@ -2723,7 +2742,7 @@ try {
     await search.fill('项目 3'); await page.waitForFunction(() => document.querySelectorAll('[data-project]').length === 1);
     assert.equal(await page.locator('[data-project=p3] .arow').count(), 1);
     await search.fill(''); await page.waitForFunction(() => document.querySelectorAll('[data-project]').length === 14);
-    await page.evaluate(() => { fixture.live.ok = false; fixture.emit(); });
+    await page.evaluate(() => { fixture.live.ok = false; fixture.emitAgents(); });
     await page.getByText(/agent 状态暂时读不到/).waitFor();
     assert.equal(await rail().locator('.pill').innerText(), '1');
     assert.equal(await page.locator('[data-project] .pcard-b').count(), 0);
@@ -2733,7 +2752,7 @@ try {
     await page.evaluate(() => {
       const a = fixture.live.agents[0];
       fixture.live.agents = [{ ...a, id: 'work-p2', projectId: 'p2', state: 'work' }, { ...a, id: 'need-p3', projectId: 'p3', state: 'need' }, { ...a, id: 'done-p4', projectId: 'p4', state: 'done' }];
-      fixture.emit();
+      fixture.emitAgents();
     });
     await page.locator('[data-project=p2] .arow').waitFor();
     for (const id of ['p1', 'p2', 'p3']) assert.equal(await page.locator(`[data-project=${id}]`).isVisible(), true);
@@ -2741,10 +2760,10 @@ try {
     const idle = page.getByRole('button', { name: /^还没有任务的项目/ });
     await idle.click();
     for (const id of ['p4', 'p5']) assert.equal(await page.locator(`.fold-b [data-project=${id}]`).isVisible(), true);
-    await page.evaluate(() => { fixture.live.agents.find(a => a.projectId === 'p2').state = 'done'; fixture.emit(); });
+    await page.evaluate(() => { fixture.live.agents.find(a => a.projectId === 'p2').state = 'done'; fixture.emitAgents(); });
     await page.locator('.fold-b [data-project=p2]').waitFor();
     assert.equal(await page.locator('[data-project=p3]').isVisible(), true);
-    await page.evaluate(() => { fixture.live.ok = false; fixture.emit(); });
+    await page.evaluate(() => { fixture.live.ok = false; fixture.emitAgents(); });
     await page.getByText(/agent 状态暂时读不到/).waitFor();
     assert.equal(await page.locator('.fold-b [data-project=p3]').count(), 1);
     assert.equal(await page.locator('[data-project=p1]').isVisible(), true);
@@ -2766,7 +2785,7 @@ try {
     await home(); await page.getByRole('button', { name: '设置', exact: true }).click();
     for (const name of ['主 agent', '外部连接', '工作间连接', '机器', '隐藏的项目']) await currentLayer().getByRole('heading', { name, exact: true }).waitFor();
     await home();
-    await page.evaluate(() => { for (let i = 0; i < 25; i++) fixture.live.agents.push({ ...fixture.live.agents[0], id: 'done' + i, state: 'done', rawState: 'done' }); fixture.emit(); });
+    await page.evaluate(() => { for (let i = 0; i < 25; i++) fixture.live.agents.push({ ...fixture.live.agents[0], id: 'done' + i, state: 'done', rawState: 'done' }); fixture.emitAgents(); });
     await page.getByRole('button', { name: '全部 agent', exact: true }).click(); await page.waitForFunction(() => document.querySelectorAll('[data-st=done]').length === 20);
   });
   for (const [dataset, fixture] of [['daily', { inboxBatch: true }], ['busy', { manyProjects: true, longInbox: true }], ['empty', { empty: true, unbound: true }]]) {

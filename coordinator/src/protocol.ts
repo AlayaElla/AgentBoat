@@ -57,5 +57,5 @@ declare module 'orca' {
     'project.agent': { input: { operation: 'read' | 'bind' | 'submit'; projectId: string; revision?: number; requestId?: string; runId?: string; caller?: string; currentRunId?: string; token?: string; task?: unknown; taskId?: string }; output: Snapshot & { task?: import('./model').Task; submitted?: Pick<import('./model').Task, 'id' | 'phase' | 'submittedAt'> & { pendingAcceptance: boolean; pendingDecision: boolean; decisionQuestionIds?: string[] }; archiveStatus?: '已归档' } }
     'project.agent.task': { input: { projectId: string; taskId: string; full?: boolean }; output: import('./cli-projection.mjs').TaskRead }
   }
-  interface PluginPanelEvents { 'workspace.artifactProgress': import('./link-artifacts').ArtifactProgress; 'project.changed': { projectId: string }; 'panel.draftsChanged': {}; 'workspace.open': {} }
+  interface PluginPanelEvents { 'workspace.artifactProgress': import('./link-artifacts').ArtifactProgress; 'project.changed': { projectId: string }; 'workspace.agentsChanged': {}; 'workspace.inboxChanged': {}; 'panel.draftsChanged': {}; 'workspace.open': {} }
 }
