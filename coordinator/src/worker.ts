@@ -71,10 +71,13 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   let catalogUnavailable = false
   let readingCatalog: Promise<{ refs?: ProjectRef[]; error?: string }> | undefined
   const busy = new Map<string, Promise<void>>()
-  const changed = (projectId = '', activity = true) => {
-    if (activity) { agentsDirty = true; void scheduleActivity() }
+  function projectChanged(projectId: string) {
     links.localChanged()
     orca.panels.post('project.changed', { projectId })
+  }
+  const changed = (projectId = '', activity = true) => {
+    if (activity) { agentsDirty = true; void scheduleActivity() }
+    projectChanged(projectId)
     void updateStatus().catch(() => {})
   }
   const backups = new BackupLeads(store, runtime, requireProject, id => {
@@ -1185,7 +1188,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const authorize = links.length ? await projectLeadAuthorization(text(input.runId, 'Run 编号', 200), text(input.caller, '项目主会话', 500)) : undefined
     const request = { id: text(input.requestId, '请求编号', 200), input, authorize }
     let takeoverSession: AgentSession | undefined
-    let activityChanged = input.operation === 'bind'
+    let activityChanged = input.operation === 'bind', progressOnly = false
     if (input.operation === 'bind') {
       const runId = text(input.runId, 'Run 编号', 200)
       const caller = input.caller === undefined && input.token === undefined ? undefined : text(input.caller, '调用会话', 500)
@@ -1225,20 +1228,23 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       } else {
         const task = rawTask!, taskId = text(task.id, '任务编号', 200)
         await store.archive.restore(p, taskId, [...strings(task.sourceIds ?? [], '来源编号'), ...links.map(q => questionSourceId(p.runId, q.messageId))])
-        const before = structuredClone(p)
+        const previous = p.tasks.find(t => t.id === taskId)
+        progressOnly = !!previous && previous.phase === task.phase && Object.keys(task).every(key => ['id', 'phase', 'progress'].includes(key))
+        const before = progressOnly ? undefined : structuredClone(p)
         submitTask(p, input.task)
-        const previous = before.tasks.find(t => t.id === taskId), taskAfter = p.tasks.find(t => t.id === taskId)!
+        const taskAfter = p.tasks.find(t => t.id === taskId)!
         activityChanged = !!previous?.executions.length || !!taskAfter.executions.length
           ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
           : false
         if (links.length) await linkWorkerQuestions(p, taskId, links)
-        await notify(before, p)
+        if (before) await notify(before, p)
       }
       rememberProjectCaller(p, input)
     }, request)
     for (const q of links) actionableRunMail.delete(fingerprint([written.runId, q.messageId]))
-    changed(id, activityChanged)
-    defer(id)
+    if (progressOnly) projectChanged(id)
+    else changed(id, activityChanged)
+    if (written.deliveries.some(d => d.state === 'pending')) defer(id)
     const result = input.operation === 'submit' && context.panel.id === 'orca-cli'
       ? { projects: refs, project: projectView(written) } : await snapshot(id, written)
     if (input.operation === 'bind') deferBackupCheck()

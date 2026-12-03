@@ -480,6 +480,8 @@ test('status count follows submissions, feedback, hide and restore; command open
     assert.equal(host.callsOf('statusBar.update').length, initialUpdates)
     let p = (await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'status', task: { id: 't', title: '测试数量', goal: '测试', phase: 'working', decisions: [{ id: 'd', question: '测试问题', options: ['是'] }] } })).project!
     assert.equal(await count(), '工作间 · 待处理 1')
+    p = (await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: p.revision, requestId: 'plain-progress', task: { id: 't', phase: 'working', progress: '更新进度' } })).project!
+    assert.equal(p.tasks[0].decisions[0].answer, undefined)
     p = (await worker.request('project.visibility', { projectId: 'p1', revision: p.revision, hidden: true })).project!
     assert.equal(await count(), '工作间 · 待处理 0')
     p = (await worker.request('project.visibility', { projectId: 'p1', revision: p.revision, hidden: false })).project!
