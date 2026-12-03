@@ -27,6 +27,7 @@ import { projectDeliveryBody, roleRegistry, type roleReminder } from './role-reg
 import { escalationWait } from '../scripts/worker-reports.mjs'
 import { businessQuestion, questionSourceId } from '../scripts/orca-questions.mjs'
 import type { ProjectArtifactRef } from './protocol'
+import { briefOverview, messageReceipt, taskRead } from './cli-projection.mjs'
 import { kindFromFilename } from './artifact-kind'
 import { artifactMarkdownPage, isMarkdownArtifact } from './artifact-markdown'
 
@@ -398,11 +399,15 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   function projectView({ takeover, backup, ...project }: Project): Project {
     return backup ? { ...project, backup: backupView(backup) } : project
   }
-  async function snapshot(id: string, written?: Project): Promise<Snapshot> {
+  async function projectRecord(id: string, written?: Project) {
     const { refs, error: runtimeError } = await availableProjects(), ref = refs.find(p => p.id === id)
     if (!ref) fail(runtimeError ?? '项目已从 Orca 移除或不在工作间项目列表')
     const project = written ?? (!runtimeError ? await store.register(ref)
       : (await store.all()).find(p => p.ref.id === id) ?? fresh(ref))
+    return { ref, refs, project, runtimeError }
+  }
+  async function snapshot(id: string, written?: Project): Promise<Snapshot> {
+    const { ref, refs, project, runtimeError } = await projectRecord(id, written)
     const inventory = !runtimeError && lastInventory && Date.now() - lastInventory.at < activityInterval * 2 ? lastInventory.inventory : undefined
     const lead = await projectLeadView(project, inventory), agent = lead.session?.agent || projectAgentKind(project)
     return { projects: refs, project: projectView(project), lead,
@@ -783,15 +788,20 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       return { links: await links.snapshot() }
     } catch (error) { return { linksError: connectionRecovery('工作间连接', error) } }
   }
-  orca.panels.handle('workspace.overview', async () => {
+  async function overviewData(includeAgents = true) {
     const { list, error } = await availableProjectRecords()
     // Orca registration defines membership. A project can be registered without a workspace.
     const inbox = await unsubmitted(questions, list)
+    return { list, view: { ...overview(list, await store.workspace(), error, includeAgents), questions: inbox.filter(item => !item.report), reports: inbox.filter(item => item.report) } }
+  }
+  orca.panels.handle('workspace.overview.brief', async () => briefOverview((await overviewData(false)).view))
+  orca.panels.handle('workspace.overview', async () => {
+    const { list, view } = await overviewData()
     const [linkSection, connectionSection] = await Promise.all([overviewLinks(), connections.list().then(
       connections => ({ connections }), error => ({ connectionsError: connectionRecovery('外部连接', error) }))])
-    return { ...overview(list, await store.workspace(), error), versionLabel, questions: inbox.filter(item => !item.report), reports: inbox.filter(item => item.report), workspace: await main.read(live, list), ...linkSection, ...connectionSection, machines: [{ id: 'local', name: os.hostname(), role: 'host' as const, online: true }] }
+    return { ...view, versionLabel, workspace: await main.read(live, list), ...linkSection, ...connectionSection, machines: [{ id: 'local', name: os.hostname(), role: 'host' as const, online: true }] }
   })
-  orca.panels.handle('workspace.message', async input => {
+  async function recordMessage(input: import('orca').PluginRequests['workspace.message']['input']) {
     const id = text(input.projectId, '项目编号', 200)
     await ensure(id)
     const requestId = text(input.requestId, '请求编号', 200), message = text(input.text, '消息', maxMessageLength)
@@ -815,7 +825,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         ...(ownerDecision && { ownerDecision }) })
     }, { id: requestId, input })
     changed(id); defer(id)
-    const result = await snapshot(id, written)
+    return written
+  }
+  orca.panels.handle('workspace.message.receipt', async input => messageReceipt(await recordMessage(input)))
+  orca.panels.handle('workspace.message', async input => {
+    const written = await recordMessage(input)
+    const result = await snapshot(written.ref.id, written)
     return { ...result, ...(!result.project?.runId ? { queued: '项目还没有主会话，已排队' } : {}) }
   })
   orca.panels.handle('project.workerFeedback', async input => {
@@ -1133,6 +1148,13 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       decision.orcaQuestions.push({ id: q.id, runId: p.runId, from: q.from })
     }
   }
+  orca.panels.handle('project.agent.task', async input => {
+    const id = text(input.projectId, '项目编号', 200), taskId = text(input.taskId, '任务编号', 200)
+    const { project } = await projectRecord(id)
+    const task = await store.archive.task(project, taskId)
+    if (!task) fail(`项目 ${id} 中找不到任务 ${taskId}。`)
+    return taskRead(project, task, input.full === true, project.tasks.some(t => t.id === taskId) ? undefined : '已归档')
+  })
   orca.panels.handle('project.agent', async (input, context) => {
     const id = text(input.projectId, '项目编号', 200)
     if (input.operation === 'read') {

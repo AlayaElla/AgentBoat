@@ -1759,8 +1759,8 @@ test('an original business ask has one attention card and card or chat answers r
     await submit('relay', 'relay', relayed.id)
     const relay = { projectId: 'p1', runId: workspace.runId, caller: workspace.session.handle, requestId: 'relay-source', text: '未被采用的转述',
       ownerDecision: { messageId: 'orca:workroom', taskId: 'work', itemId: 'relay' } }
-    await assert.rejects(() => worker.request('workspace.message', { ...relay, caller }), /当前绑定的工作间主会话/)
-    await worker.request('workspace.message', relay)
+    await assert.rejects(() => worker.request('workspace.message.receipt', { ...relay, caller }), /当前绑定的工作间主会话/)
+    await worker.request('workspace.message.receipt', relay)
     const source = (await state()).events.find(e => e.sourceId === relay.requestId)!
     assert.equal(source.text, ownerText)
     await worker.request('project.feedback', { projectId: 'p1', caller, runId, revision: (await state()).revision,

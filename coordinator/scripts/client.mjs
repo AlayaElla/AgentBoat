@@ -88,7 +88,19 @@ const maintenance = ['hide', 'restore', 'delete'].includes(operation);
 const handler = operation === 'main-targets' ? 'workspace.agent.targets' : maintenance ? operation === 'delete' ? 'project.delete' : 'project.visibility' : name;
 if (maintenance) { delete input.operation; if (operation !== 'delete') input.hidden = operation === 'hide'; }
 try {
-  const request = () => installedRequest(handler, input);
+  const projection = brief ? 'workspace.overview.brief' : readOptions.task ? 'project.agent.task' : operation === 'message' ? 'workspace.message.receipt' : undefined;
+  const projectionInput = readOptions.task ? { projectId: argument, taskId: readOptions.task, full: !!readOptions.full } : input;
+  const request = async () => {
+    if (projection) {
+      const reply = await installedRequest(projection, projectionInput);
+      // Only an unknown handler proves a write never ran on an older worker.
+      if (reply.ok || reply.error?.code !== 'plugin_request_failed' || reply.error.message !== '未知的 AgentBoat 请求') {
+        if (reply.result?.name === projection) reply.result.name = handler;
+        return reply;
+      }
+    }
+    return installedRequest(handler, input);
+  };
   let reply = sourceList ? { ok: true, result: { messages: (await ownerMessages(caller, executable)).slice(-10) } } : await request();
   if (leadAction) {
     const first = reply;
@@ -211,29 +223,20 @@ try {
       reply.result.result = { requestId: input.requestId, revision: view.a2a.revision, taskId: entry?.task.id, contextId: entry?.task.contextId,
         state: entry?.task.status.state ?? 'uncertain', error: entry?.error };
     } else if (brief) {
-      const { attention, questions, reports, projects, error } = view;
-      reply.result.result = { attention: attention.map(({ fingerprint, ...item }) => item), questions, reports,
-        projects: projects.map(({ ref, counts, revision, bound }) => ({ id: ref.id, name: ref.name, counts, revision, bound })), error };
+      if (view.workspace) {
+        const { briefOverview } = await import(release ? '../../src/cli-projection.mjs' : '../src/cli-projection.mjs');
+        reply.result.result = briefOverview(view);
+      }
     } else if (readOptions.task) {
       const task = view.task ?? project?.tasks.find(task => task.id === input.taskId);
       if (!task) {
         process.stderr.write(`项目 ${argument} 中找不到任务 ${input.taskId}。\n`);
         process.exit(1);
       }
-      for (const item of task.decisions) item.fingerprint = createHash('sha256').update(JSON.stringify([item.question, item.options])).digest('hex');
-      if (!readOptions.full) {
-        const recent = 3;
-        const { latestArtifacts } = await import(release ? '../../src/artifact-versions.mjs' : '../src/artifact-versions.mjs');
-        const keep = new Set(task.acceptance.filter(a => a.status !== 'discarded').flatMap(a => a.artifactIds));
-        for (const decision of task.decisions) if (decision.answer !== null) for (const id of decision.artifactIds ?? []) keep.add(id);
-        for (const { artifact } of latestArtifacts([task]).slice(0, recent)) keep.add(artifact.id);
-        const artifacts = task.artifacts.filter(a => !a.expired && keep.has(a.id));
-        task.omittedArtifacts = task.artifacts.length - artifacts.length;
-        task.artifacts = artifacts;
-        task.omittedExecutions = Math.max(0, task.executions.length - recent);
-        task.executions = task.executions.slice(-recent);
+      if (project) {
+        const { taskRead } = await import(release ? '../../src/cli-projection.mjs' : '../src/cli-projection.mjs');
+        reply.result.result = taskRead(project, task, readOptions.full, view.archiveStatus);
       }
-      reply.result.result = { projectId: project.ref.id, revision: project.revision, task, ...(view.archiveStatus ? { archiveStatus: view.archiveStatus } : {}) };
     } else {
       if (operation === 'overview') for (const p of view.projects) p.agents = p.agents.length;
       for (const binding of [view, view.binding, view.workspace, view.lead, project]) {

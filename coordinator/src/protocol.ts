@@ -29,6 +29,7 @@ declare module 'orca' {
     'workspace.linkFeedback': { input: DelegatedFeedback & { id: string }; output: FeedbackReply }
     'workspace.reply': { input: { runId: string; eventId: string; requestId: string; text: string }; output: MessagingSnapshot }
     'workspace.overview': { output: Overview }
+    'workspace.overview.brief': { output: import('./cli-projection.mjs').BriefOverview }
     'workspace.agent': { input: { operation: 'read' | 'bind'; revision?: number; requestId?: string; runId?: string; caller?: string; currentRunId?: string; token?: string; checkOnly?: boolean }; output: WorkspaceBinding }
     'lead.history': { input: { projectId?: string; end?: number }; output: { history: import('./model').BackupLead['history']; previousEnd?: number } }
     'lead.retry': { input: { projectId?: string; revision: number; confirm: boolean }; output: { accepted: boolean } }
@@ -39,6 +40,7 @@ declare module 'orca' {
     'workspace.setup.codexHome': { input: { path: string }; output: { path: string } }
     'workspace.projectLead': { input: ProjectLeadSwitch & { projectId: string; runId: string }; output: ProjectLead }
     'workspace.message': { input: { projectId: string; revision?: number; requestId: string; runId: string; text: string; caller?: string; ownerDecision?: NonNullable<import('./model').SourceEvent['ownerDecision']> }; output: Snapshot & { queued?: string } }
+    'workspace.message.receipt': { input: PluginRequests['workspace.message']['input']; output: import('./cli-projection.mjs').MessageReceipt }
     'projects.list': { output: { projects: ProjectRef[]; error?: string } }
     'project.read': { input: { projectId: string }; output: Snapshot }
     'project.task': { input: { projectId: string; taskId: string; history?: true }; output: Project['tasks'][number] | null }
@@ -53,6 +55,7 @@ declare module 'orca' {
     'project.openArtifact': { input: ProjectArtifactRef & { connectionId?: string }; output: { opened: boolean } }
     'project.openArtifactFolder': { input: ProjectArtifactRef; output: { opened: boolean } }
     'project.agent': { input: { operation: 'read' | 'bind' | 'submit'; projectId: string; revision?: number; requestId?: string; runId?: string; caller?: string; currentRunId?: string; token?: string; task?: unknown; taskId?: string }; output: Snapshot & { task?: import('./model').Task; submitted?: Pick<import('./model').Task, 'id' | 'phase' | 'submittedAt'> & { pendingAcceptance: boolean; pendingDecision: boolean; decisionQuestionIds?: string[] }; archiveStatus?: '已归档' } }
+    'project.agent.task': { input: { projectId: string; taskId: string; full?: boolean }; output: import('./cli-projection.mjs').TaskRead }
   }
   interface PluginPanelEvents { 'workspace.artifactProgress': import('./link-artifacts').ArtifactProgress; 'project.changed': { projectId: string }; 'panel.draftsChanged': {}; 'workspace.open': {} }
 }

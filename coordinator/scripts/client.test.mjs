@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -264,6 +264,7 @@ const project={ref, revision:3, archive:{id:hidden}, backup, requests:[], delive
   events:[{id:'unlinked',text:'x'.repeat(200)},{id:'linked',taskId:'t1',text:'linked text'}]};
 const overview={workspace:{runId:'main',backup},links:['private'],attention:[{title:'待决定',fingerprint:'digest'}],questions:[{id:'msg_1'}],projects:[{ref,counts,revision:3,bound:false,agents:[{runId:'r'}]}]};
 const reply = (name, input) => {
+if (['workspace.overview.brief','project.agent.task','workspace.message.receipt'].includes(name)) return {ok:false,error:{code:'plugin_request_failed',message:'未知的 AgentBoat 请求'}};
 const archived=input?.taskId==='old';
 return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview:name==='lead.history'?{history:[hidden]}:name==='workspace.agent'?overview.workspace:name==='project.lead'?{binding:{backup}}:{project,lead:{backup},...(archived?{task:{...project.tasks[0],id:'old',goal:'archived-body'},archiveStatus:'已归档'}:{})}}};};
 `);
@@ -378,4 +379,55 @@ test('the bridge explains approval and reload errors while keeping unrelated val
     ]) assert.throws(() => run(error), /插件正在重载或等待批准/);
     assert.throws(() => run({code:'invalid_argument',message:'the caller used malformed JSON'}), /the caller used malformed JSON/);
   } finally { rmSync(dir, {recursive:true,force:true}); }
+});
+
+test('release-layout CLI loads projections, keeps receipt fields and only falls back for an unknown handler', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'compact-release-')), fixture = path.join(dir, 'host.mjs');
+  const packaged = path.join(dir, 'package'), scripts = path.join(packaged, 'coordinator/scripts'), src = path.join(packaged, 'src');
+  mkdirSync(scripts, { recursive: true }); mkdirSync(src);
+  const releaseSource = readFileSync(new URL('./release.mjs', import.meta.url), 'utf8');
+  assert.match(releaseSource, /'cli-projection\.mjs'/);
+  for (const name of ['client', 'cli-bridge', 'orca-cli', 'main-role-card']) cpSync(new URL(`./${name}.mjs`, import.meta.url), path.join(scripts, `${name}.mjs`));
+  for (const name of ['cli-projection', 'artifact-versions']) cpSync(new URL(`../src/${name}.mjs`, import.meta.url), path.join(src, `${name}.mjs`));
+  writeFileSync(path.join(packaged, 'setup.mjs'), '');
+  writeFileSync(path.join(packaged, 'orca-plugin.json'), '{"version":"0.0.0"}');
+  const log = path.join(dir, 'calls.json'), file = path.join(dir, 'message.json');
+  const request = { projectId: 'p1', requestId: 'same-payload', runId: 'run_main', text: '原话' };
+  writeFileSync(file, JSON.stringify(request));
+  writeFixture(fixture, `import assert from 'node:assert/strict';
+import {writeFileSync} from 'node:fs';
+import {taskRead, briefOverview, messageReceipt} from ${JSON.stringify(pathToFileURL(path.join(src, 'cli-projection.mjs')).href)};
+const calls=[], project={ref:{id:'p1',name:'示例'},revision:3,runId:'run_project',tasks:[{id:'t1',decisions:[],acceptance:[],artifacts:[],executions:[]} ]};
+const overview={workspace:{},attention:[{title:'决定',fingerprint:'digest'}],projects:[{ref:project.ref,counts:{working:1},revision:3,bound:true}]};
+const reply=(name,input)=>{
+calls.push({name,input}); writeFileSync(${JSON.stringify(log)},JSON.stringify(calls));
+if (name.startsWith('workspace.message')) assert.deepEqual(input, ${JSON.stringify(request)});
+if (process.env.TEST_MODE==='legacy' && ['workspace.overview.brief','project.agent.task','workspace.message.receipt'].includes(name)) return {ok:false,error:{code:'plugin_request_failed',message:'未知的 AgentBoat 请求'}};
+if (process.env.TEST_MODE==='uncertain') return {ok:false,error:{code:'plugin_request_failed',message:'通知结果待核对'}};
+if (process.env.TEST_MODE==='rejected') return {ok:false,error:{code:'invalid_request',message:'未知的 AgentBoat 请求'}};
+const result=name==='workspace.overview.brief'?briefOverview(overview):name==='workspace.overview'?overview:
+name==='project.agent.task'?taskRead(project,project.tasks[0],input.full):name==='workspace.message.receipt'?messageReceipt(project):{project};
+return {ok:true,id:'receipt',result:{pluginKey:'alayaella.agentboat',name,result}};
+};`);
+  const call = (mode, ...args) => {
+    const raw = execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, path.join(scripts, 'client.mjs'), ...args],
+      { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TEST_MODE: mode } });
+    return JSON.parse(raw);
+  };
+  try {
+    for (const args of [['read','p1','--task','t1'], ['read','p1','--task','t1','--full'], ['overview','--brief'], ['message',file]]) {
+      const compact = call('compact', ...args), compactCalls = JSON.parse(readFileSync(log));
+      assert.equal(compactCalls.length, 1);
+      const legacy = call('legacy', ...args), legacyCalls = JSON.parse(readFileSync(log));
+      assert.equal(legacyCalls.length, 2);
+      assert.deepEqual(compact, legacy);
+      assert.equal(compact.id, 'receipt');
+      assert.equal(compact.result.pluginKey, 'alayaella.agentboat');
+      if (args[0] === 'message') assert.deepEqual(legacyCalls.map(c => c.input), [request,request]);
+    }
+    assert.throws(() => call('uncertain', 'message', file), /通知结果待核对/);
+    assert.equal(JSON.parse(readFileSync(log)).length, 1);
+    assert.throws(() => call('rejected', 'message', file), /未知的 AgentBoat 请求/);
+    assert.equal(JSON.parse(readFileSync(log)).length, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

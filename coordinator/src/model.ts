@@ -212,9 +212,9 @@ export function projectCounts(p: Project) {
   return counts
 }
 
-export function projectSummary(p: Project): Overview['projects'][number] {
+export function projectSummary(p: Project, includeAgents = true): Overview['projects'][number] {
   return { ref: p.ref, revision: p.revision, counts: projectCounts(p), bound: !!p.runId, updatedAt: p.updatedAt || '',
-    agents: p.tasks.flatMap(t => t.executions.map(e => ({ ...e, projectTaskId: t.id, state: taskState(t) }))) }
+    agents: includeAgents ? p.tasks.flatMap(t => t.executions.map(e => ({ ...e, projectTaskId: t.id, state: taskState(t) }))) : [] }
 }
 
 export function groupedAttention(items: Attention[]) {
