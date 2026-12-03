@@ -97,10 +97,11 @@ export class BackupLeads {
     return id ? this.store.mutate(id, revision, update) : this.store.mutateWorkspace(update, revision)
   }
 
-  private async updateBinding(r: Binding, update: (row: Binding) => void) {
+  private async updateBinding(r: Binding, update: (row: Binding) => void, options?: { deliveryOnly: true }) {
     const id = key(r)
-    if (id) await this.visible(id)
-    return this.mutate(id, update, r.revision)
+    if (!id) return this.store.mutateWorkspace(update, r.revision)
+    await this.visible(id)
+    return this.store.mutate(id, r.revision, update, undefined, options)
   }
 
   private controlTarget(b: BackupLead | undefined, c: NonNullable<Delivery['control']>) {
@@ -356,9 +357,11 @@ export class BackupLeads {
         await this.updateBinding(r, row => { row.backup!.lastProbe = now; control(row, 'ready', '额度已恢复请确认。') })
       } else if (problem !== b.problem) {
         await this.updateBinding(r, row => {
-          if (problem) { row.backup!.problem = problem; record(row, problem, ownerRun) }
-          else delete row.backup!.problem
-        })
+          const backup = row.backup
+          if (!backup || backup.problem !== b.problem) return
+          if (problem) { backup.problem = problem; record(row, problem, ownerRun) }
+          else delete backup.problem
+        }, { deliveryOnly: true })
       } else return
     }
     this.changed(id)

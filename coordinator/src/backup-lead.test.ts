@@ -838,16 +838,19 @@ test('备用漏报和不可核实不会重复记录或发送同一次主备告�
   } finally { await close() }
 })
 
-test('收件箱单次超时不会清除仍有积压的主备告警', async () => {
+test('积压告警及清除不影响项目提交版本，单次收件失败保留告警', async () => {
   const p = bound()
   const { c, env, poll, close } = await fixture(p, { version: 1, revision: 0, runId: 'run_owner', requests: [] })
   try {
     await poll()
+    const before = await c.store.get(p.ref.id)
     env.sessions[1] = { ...env.sessions[1], online: 'offline' }
     env.reports.push({ at: now - 16 * minute, title: '同一条未读消息' })
     await c.refreshQuestions(); await poll()
     const alerted = await c.store.get(p.ref.id)
     assert.match(alerted.backup!.problem!, /均停住/)
+    assert.equal(alerted.revision, before.revision)
+    assert.equal(alerted.updatedAt, before.updatedAt)
     assert.equal(alerted.backup!.history.length, 1)
     assert.equal(env.deliveries.length, 1)
 
@@ -860,7 +863,16 @@ test('收件箱单次超时不会清除仍有积压的主备告警', async () =>
 
     env.reports.length = 0
     await c.refreshQuestions(); await poll()
-    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    const cleared = await c.store.get(p.ref.id)
+    assert.equal(cleared.backup?.problem, undefined)
+    assert.equal(cleared.revision, before.revision)
+    assert.equal(cleared.updatedAt, before.updatedAt)
+    const saved = await c.store.mutate(p.ref.id, before.revision, row => {
+      submitTask(row, { id: 'progress', title: '原任务进展', goal: '继续执行', phase: 'working' })
+    })
+    assert.equal(saved.revision, before.revision + 1)
+    assert.equal(saved.tasks.find(task => task.id === 'progress')?.phase, 'working')
+    await assert.rejects(() => c.store.mutate(p.ref.id, before.revision, () => {}), /项目已更新/)
   } finally { await close() }
 })
 
