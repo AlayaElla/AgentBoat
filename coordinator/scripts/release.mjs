@@ -38,7 +38,9 @@ for (const [source, destination] of [
   cpSync(path.join(root, source), path.join(out, destination), { recursive: true });
 }
 const manifest = JSON.parse(readFileSync(path.join(coordinator, 'plugin/orca-plugin.json'), 'utf8'));
-if (manifest.id !== pluginKey.split('.')[1]) throw new Error('发布身份与清单 ID 不一致');
+const [publisher, id] = pluginKey.split('.');
+if (manifest.id !== id || (manifest.publisher && manifest.publisher !== publisher)) throw new Error('发布身份与清单 ID 不一致');
+manifest.publisher = publisher;
 manifest.version = tag.slice(1);
 writeFileSync(path.join(out, 'orca-plugin.json'), JSON.stringify(manifest, null, 2) + '\n');
 node('scripts/setup.test.mjs', out);
