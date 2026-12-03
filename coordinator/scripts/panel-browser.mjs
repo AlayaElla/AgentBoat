@@ -851,6 +851,31 @@ try {
     await dialog.getByRole('status').filter({ hasText: '已保存' }).waitFor();
     assert.deepEqual(await page.evaluate(() => fixture.calls.find(c => c.name === 'files.saveAs').input), { suggestedName: '决定记录.txt', data: '文本附件内容' });
   });
+  await setup({ width: 1040, delegatedFeedback: true, peerProjectPage: true });
+  await test('shared PDF opens the common read-only preview and saves only on a click', async () => {
+    const data = (await fs.readFile(new URL('./panel-jpeg2000-fixture.pdf', import.meta.url))).toString('base64');
+    await page.evaluate(data => {
+      const tasks = fixture.links.peers[0].report.projects[0].feedback.tasks;
+      for (const task of tasks) for (const artifact of task.artifacts) if (artifact.id === 'local') artifact.kind = 'pdf';
+      fixture.peerFile = { name: 'design.pdf', type: 'application/pdf', data };
+      fixture.emit();
+    }, data);
+    const up = page.locator('[data-workspace=up]');
+    await up.locator('.wsr-h').click();
+    await up.getByRole('button', { name: '对方示例项目', exact: true }).click();
+    await currentLayer().getByRole('tab', { name: '成果', exact: true }).click();
+    await currentLayer().getByRole('button', { name: '设计原稿 · v1', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '设计原稿 · v1' });
+    await page.waitForFunction(() => {
+      const pixel = document.querySelector('dialog canvas')?.getContext('2d').getImageData(30, 30, 1, 1).data;
+      return pixel && pixel[0] === 31 && pixel[1] === 211 && pixel[2] === 94;
+    });
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact' || c.name === 'files.saveAs').length), 0);
+    await dialog.getByRole('button', { name: '保存到本机' }).click();
+    await dialog.getByRole('status').filter({ hasText: '已保存' }).waitFor();
+    assert.equal(await page.evaluate(() => fixture.calls.find(c => c.name === 'files.saveAs').input.suggestedName), 'design.pdf');
+    await dialog.getByRole('button', { name: '关闭' }).click();
+  });
   if (!process.env.PANEL_ATTACHMENTS_ONLY) {
   await setup({ inboxBatch: true, width: 400 });
   await test('background overview retries silently, retains content on failure and clears the notice after recovery', async () => {

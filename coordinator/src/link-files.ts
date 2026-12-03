@@ -275,7 +275,7 @@ export class LinkFiles {
     } finally { await rm(temporary, { force: true }) }
   }
 
-  async stage(peer: string, raw: unknown, pendingBytes: number) {
+  async prepare(peer: string, raw: unknown, pendingBytes: number, copy: boolean) {
     if (!Array.isArray(raw) || !raw.length || raw.length > maxLinkFiles) fail('一条消息须包含 1 到 10 个文件')
     const sources = []
     let total = 0
@@ -287,17 +287,20 @@ export class LinkFiles {
       if (info.size > maxLinkFileBytes) fail(reasonText('too_large'))
       total += info.size
       if (total > this.limits.outgoing || total + pendingBytes > this.limits.outgoing) fail('此连接待发附件已达 100 MB 上限，原记录已保留')
-      sources.push({ source, size: info.size, name: path.basename(value) })
+      sources.push({ source, value, info, name: path.basename(value) })
     }
-    const spool = randomUUID(), folder = await this.folder('outgoing', segment(peer), spool)
+    const spool = copy ? randomUUID() : undefined
+    const folder = spool && await this.folder('outgoing', segment(peer), spool)
     try {
       const files: LinkFile[] = [], names = safeNames(sources.map(f => f.name))
-      for (const [index, { source, size }] of sources.entries()) {
-        const input = await open(source, 'r')
+      for (const [index, { source, value, info: before }] of sources.entries()) {
+        const size = before.size
+        const input = await open(source, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
         try {
           const info = await input.stat()
-          if (!info.isFile() || info.size !== size) fail('读取过程中附件已变化，请重新选择')
-          const output = await open(path.join(folder, String(index)), 'wx', 0o600)
+          if (!info.isFile() || info.ino !== before.ino || info.dev !== before.dev || info.size !== size || info.ctimeMs !== before.ctimeMs)
+            fail('读取过程中附件已变化，请重新选择')
+          const output = folder ? await open(path.join(folder, String(index)), 'wx', 0o600) : undefined
           const buffer = Buffer.alloc(Math.min(65_536, size)), hash = createHash('sha256')
           try {
             let offset = 0
@@ -306,17 +309,21 @@ export class LinkFiles {
               if (!bytesRead) fail('读取过程中附件已变化，请重新选择')
               const bytes = buffer.subarray(0, bytesRead)
               hash.update(bytes)
-              await output.writeFile(bytes)
+              await output?.writeFile(bytes)
               offset += bytesRead
             }
-            if ((await input.stat()).mtimeMs !== info.mtimeMs) fail('读取过程中附件已变化，请重新选择')
-            await output.sync()
-          } finally { await output.close() }
+            const after = await input.stat(), current = await lstat(source)
+            if (after.size !== size || after.ctimeMs !== info.ctimeMs || after.mtimeMs !== info.mtimeMs ||
+                !current.isFile() || current.ino !== info.ino || current.dev !== info.dev || current.size !== size || current.ctimeMs !== info.ctimeMs ||
+                await realpath(value) !== source)
+              fail('读取过程中附件已变化，请重新选择')
+            await output?.sync()
+          } finally { await output?.close() }
           files.push({ name: names[index], size, sha256: hash.digest('hex'), type: fileType(names[index]) })
         } finally { await input.close() }
       }
-      return { spool, files }
-    } catch (e) { await this.discard(peer, spool); throw e }
+      return { ...(spool ? { spool } : {}), files }
+    } catch (e) { if (spool) await this.discard(peer, spool); throw e }
   }
 
   async chunk(peer: string, spool: string, files: LinkFile[], offsets: number[]) {

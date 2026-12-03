@@ -196,7 +196,12 @@ test('files stream through sync in both directions and verified local paths reac
     await assert.rejects(() => a.send(id, 'wrong-run-file', '', 'wrong_run', [path.join(root, 'does-not-exist')]), /已绑定的工作间主 agent Run/)
     for (const [from, to, fromName, toName] of [[a, b, 'a', 'b'], [b, a, 'b', 'a']] as const) {
       const received = path.join(root, toName, 'received', (await from.read()).workspaceId)
-      await from.send(id, 'image', '', fromName + '_run', [source])
+      const prepare = from.files.prepare.bind(from.files)
+      let copies = 0
+      from.files.prepare = (...args) => { if (args[3]) copies++; return prepare(...args) }
+      await Promise.all(Array.from({ length: 3 }, () => from.send(id, 'image', '', fromName + '_run', [source])))
+      assert.equal(copies, 1)
+      await assert.rejects(() => from.send(id, 'image', '', 'wrong_run', [source]), /已绑定的工作间主 agent Run/)
       const delivery = (await until(() => to.sends[0], 6000)).delivery
       const [directory] = await readdir(received)
       const destination = path.join(received, directory, 'image.png')
@@ -218,6 +223,48 @@ test('files stream through sync in both directions and verified local paths reac
   } finally { await b.close(); await a.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) }
 })
 
+test('attachment retries validate pending, delivered and failed receipts without copying or rewriting them', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agentboat-retry-'))
+  const files = new LinkFiles(root), messages = new LinkMessages(files)
+  const source = path.join(root, 'original.txt'), renamed = path.join(root, 'renamed.txt')
+  const data = Buffer.from('original contents'), input = { requestId: 'retry', text: '附件', files: [source] }
+  const copies: boolean[] = [], prepare = files.prepare.bind(files)
+  files.prepare = (...args) => { copies.push(args[3]); return prepare(...args) }
+  try {
+    await writeFile(source, data); await writeFile(renamed, data)
+    await messages.send('peer', input)
+    const [original] = await messages.data()
+    const spool = path.join(root, 'outgoing', 'peer', original.spool!)
+    for (const state of ['pending', 'delivered', 'failed'] as const) {
+      if (state !== 'pending') await messages.receive('peer', { messages: [], received: state === 'delivered' ? [input.requestId] : [],
+        rejected: state === 'failed' ? [{ requestId: input.requestId, reason: 'capacity' }] : [] }, async () => {})
+      const receipt = await readFile(path.join(root, 'link-messages.json'), 'utf8')
+      await new LinkMessages(files).send('peer', input)
+      await assert.rejects(() => messages.send('peer', { ...input, text: '变更正文' }), /消息编号已用于其他内容/)
+      await assert.rejects(() => messages.send('other-peer', input), /消息编号已用于其他内容/)
+      await assert.rejects(() => messages.send('peer', { ...input, files: [renamed] }), /消息编号已用于其他内容/)
+      await writeFile(source, Buffer.from('modified contents'))
+      await assert.rejects(() => messages.send('peer', input), /消息编号已用于其他内容/)
+      await writeFile(source, data)
+      await rm(source)
+      await assert.rejects(() => messages.send('peer', input), /ENOENT/)
+      await writeFile(source, data)
+      assert.equal(await readFile(path.join(root, 'link-messages.json'), 'utf8'), receipt)
+      if (state === 'pending') assert.deepEqual(await readFile(path.join(spool, '0')), data)
+      else await assert.rejects(() => stat(spool), /ENOENT/)
+      if (state === 'delivered') {
+        // Exercise the failed receipt through the same pending-message transition.
+        const [row] = await messages.data()
+        await files.saveMessageJournal([{ ...row, state: 'pending' }])
+      }
+    }
+    assert.equal((await messages.data())[0].state, 'failed')
+    assert.equal(copies.filter(Boolean).length, 1)
+    assert.deepEqual(await readdir(path.join(root, 'outgoing', 'peer')), [])
+    await assert.rejects(() => messages.send('peer', { ...input, files: ['relative.txt'] }), /绝对路径/)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('attachment disk offsets survive restarts, unsafe names are cleaned and revocation keeps finalized files', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'agentboat-t38-'))
   try {
@@ -228,9 +275,10 @@ test('attachment disk offsets survive restarts, unsafe names are cleaned and rev
     await writeFile(source, data)
     await writeFile(large, '')
     await truncate(large, maxLinkFileBytes + 1)
-    const staged = await files.stage('peer', [source], 0)
-    await assert.rejects(() => files.stage('peer', [large], 0), /25 MB/)
-    await assert.rejects(() => files.stage('peer', [source], data.length), /100 MB/)
+    const staged = await files.prepare('peer', [source], 0, true)
+    assert.ok(staged.spool)
+    await assert.rejects(() => files.prepare('peer', [large], 0, true), /25 MB/)
+    await assert.rejects(() => files.prepare('peer', [source], data.length, true), /100 MB/)
     assert.equal((await stat(path.join(root, 'outgoing', 'peer', staged.spool, '0'))).size, data.length)
     assert.deepEqual(safeNames(['../CON.txt', '..\\bad\u0001.png', 'A.txt', 'a.txt', '..']), ['_CON.txt', 'bad_.png', 'A.txt', 'a-2.txt', '附件'])
     assert.deepEqual(await files.receive('peer', 'work', 'resume', 'hash-r', [file], part(0, data.subarray(0, 7))), { offsets: [7] })

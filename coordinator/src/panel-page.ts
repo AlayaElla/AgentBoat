@@ -861,6 +861,7 @@ function organization() {
     el('div', { class: `org-in ${up.length || side.length ? 'l1' : ''} ${up.length ? 'up' : ''}` }, el('div', { class: `org-self ${side.length ? 'sib' : ''}` }, workspaceNode(), down.length ? el('div', { class: 'org-kids', role: 'group', 'aria-label': '下级' }, down.length > 8 ? el('div', { class: 'org-tools' }, input('找工作间', '', 'search', () => render(), undefined, homeFrame.form)) : null, down.filter(p => !homeFrame.form['找工作间'] || p.name.includes(homeFrame.form['找工作间'])).map(p => workspaceNode(p))) : null), side.length ? el('div', { class: 'org-side', role: 'group', 'aria-label': '平级' }, side.map(p => workspaceNode(p))) : null), free.length ? el('div', { class: 'org-free', role: 'group', 'aria-label': '还没标关系' }, free.map(p => workspaceNode(p))) : null))
 }
 function openArtifact(projectId: string, taskId: string, artifact: Artifact, archiveEnd?: number) {
+  if (isRemote(projectId) && !artifact.url && artifactKind(artifact) === 'pdf') return previewSharedArtifact(projectId, taskId, artifact)
   return act(async () => {
     try {
       const [connectionId, sourceProject] = isRemote(projectId) ? JSON.parse(projectId) : [undefined, projectId]

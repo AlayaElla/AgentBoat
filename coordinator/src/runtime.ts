@@ -58,7 +58,6 @@ export interface CoordinatorRuntime {
   launchMain(workspace: string, agent: string, prompt: string, options?: Omit<AgentLaunch, 'agent'>): Promise<string>
   openOverview(): Promise<void>
   openArtifactPage(workspace: string, file: string): Promise<void>
-  openArtifactFile(workspace: string, file: string): Promise<void>
   revealArtifact(file: string, directory: boolean): Promise<void>
   removeProject(ref: ProjectRef, host: HostApi<'worker'>): Promise<void>
   agents(projects: Project[], host: HostApi<'worker'>, main?: AgentSession, targets?: Promise<TargetInventory | undefined>): Promise<AgentsSnapshot>
@@ -111,18 +110,12 @@ export class OrcaRuntime implements CoordinatorRuntime {
   async openArtifactPage(workspace: string, file: string) {
     const url = /^https?:\/\//i.test(file) ? new URL(file) : pathToFileURL(file)
     if (url.protocol === 'file:' && url.hostname) fail('仅可预览本机磁盘上的成果')
-    let client
-    try { client = this.artifactClient(await this.executable(), readTimeout) }
-    catch { /* The packaged client could not be loaded. No request has been sent. */ }
     let result
     try {
-      if (client) {
-        const reply = await client.call('browser.tabCreate', { worktree: workspace, url: url.href, activate: true, navigation: 'all' }, { timeoutMs: readTimeout })
-        if (!reply.ok) fail(reply.error?.message ?? 'Orca 未打开成果标签')
-        result = reply.result as { browserPageId?: string } | undefined
-      } else {
-        result = await this.call(['tab', 'create', '--worktree', workspace, '--url', url.href, '--focus'], readTimeout)
-      }
+      const client = this.artifactClient(await this.executable(), readTimeout)
+      const reply = await client.call('browser.tabCreate', { worktree: workspace, url: url.href, activate: true, navigation: 'all' }, { timeoutMs: readTimeout })
+      if (!reply.ok) fail(reply.error?.message ?? 'Orca 未打开成果标签')
+      result = reply.result as { browserPageId?: string } | undefined
     } catch (e) {
       const error = e as { code?: string; killed?: boolean } | null
       if (error?.killed || error?.code === 'runtime_timeout' || error?.code === 'runtime_unavailable')
@@ -130,9 +123,6 @@ export class OrcaRuntime implements CoordinatorRuntime {
       throw e
     }
     if (!result?.browserPageId) fail('Orca 未确认成果标签，请查看当前工作区的标签')
-  }
-  async openArtifactFile(workspace: string, file: string) {
-    await this.call(['file', 'open', file, '--worktree', workspace, '--focus'], readTimeout)
   }
   revealArtifact(file: string, directory: boolean) { return revealArtifact(file, directory) }
   bots = new LocalBots(args => this.call(args, readTimeout))

@@ -471,6 +471,13 @@ test('peer artifacts use authenticated loopback in both directions, cache comple
     const cachedImage = await b.links.browserArtifact(id, ref)
     assert.notEqual(cachedImage, local.url)
     assert.deepEqual(await readFile(cachedImage), png)
+    const pdf = Buffer.from('%PDF-1.7\nfixture')
+    local.url = path.join(dir, 'review.pdf'); await writeFile(local.url, pdf)
+    await b.links.refresh()
+    await assert.rejects(() => b.links.browserArtifact(id, ref), /预览或保存共享文件/)
+    const preview = await get()
+    assert.equal(preview.type, 'application/pdf')
+    assert.deepEqual(Buffer.from(await b.links.readArtifact(id, preview.key, 0), 'base64'), pdf)
     a.links.stop(); await b.links.refresh(); await assert.rejects(get, /离线/)
   } finally { a.links.stop(); b.links.stop(); await rm(root, { recursive: true, force: true }) }
 })

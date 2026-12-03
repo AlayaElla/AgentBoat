@@ -745,8 +745,8 @@ test('local artifact actions validate registered paths and archived tasks before
   const files = ['设计稿.md', '样稿 v9.HTML', 'missing.md', '图片.png', '评审.pdf', '包.zip', '网页.htm']
   const docs = path.join(dir, '设计 design files')
   const link = path.join(dir, 'outside-link'), revealed: [string, boolean][] = [], browsed: [string, string][] = []
-  const presentation = 'folder:bot-current', editors: [string, string][] = []
-  let c!: ReturnType<typeof createCoordinator>, workspace = ref.workspace, active: string | undefined = presentation
+  const presentation = 'folder:bot-current'
+  let c!: ReturnType<typeof createCoordinator>, workspace = ref.workspace, active: string | undefined = presentation, editorDenied = false
   try {
     await mkdir(docs, { recursive: true })
     await mkdir(outside)
@@ -773,12 +773,12 @@ test('local artifact actions validate registered paths and archived tasks before
     ], acceptance: [] })
     p.tasks[0].artifacts.push(artifact('outside', `${dir}${path.sep}..${path.sep}outside`))
     const host = mockHost({ storage: { 'project:p2': p as any }, results: {
-      'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Current', branch: '', terminals: [] } : null
+      'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Current', branch: '', terminals: [] } : null,
+      'editor.open': async () => { if (editorDenied) throw Error('编辑器权限不足'); return { opened: true } }
     } })
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
       projects: async () => [refs[0], { ...ref, workspace }, remote],
       openArtifactPage: async (workspaceId, file) => { browsed.push([workspaceId, file]) },
-      openArtifactFile: async (workspaceId, file) => { editors.push([workspaceId, file]) },
       revealArtifact: async (file, directory) => { revealed.push([file, directory]) }
     }, undefined, path.join(dir, 'exports')) } }, { host })
     try {
@@ -801,7 +801,10 @@ test('local artifact actions validate registered paths and archived tasks before
       await assert.rejects(() => open('a5'), /无法跨工作区打开/)
       active = ref.workspace.slice(3)
       assert.deepEqual(await open('a5'), { opened: true })
-      assert.deepEqual(editors, [[ref.workspace, path.join(docs, files[5])]])
+      assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: ref.workspace.slice(3), path: '设计 design files/包.zip' }])
+      editorDenied = true
+      await assert.rejects(() => open('a5'), /编辑器权限不足/)
+      editorDenied = false
       active = undefined
       await assert.rejects(() => open('a1'), /当前没有可打开成果的工作区/)
       active = presentation
@@ -831,7 +834,8 @@ test('local artifact actions validate registered paths and archived tasks before
       await assert.rejects(() => worker.request('project.openArtifact', { ...archived, archiveEnd: 1 }), /归档批次不存在/)
       const file = await realpath(path.join(docs, files[1]))
       assert.deepEqual(browsed, [...await Promise.all([1, 3, 4, 6].map(i => realpath(path.join(docs, files[i])))), 'https://example.com/preview', file, file].map(source => [presentation, source]))
-      assert.equal(host.calls.some(c => c.method === 'workspace.open' || c.method === 'editor.open'), false)
+      assert.equal(host.calls.some(c => c.method === 'workspace.open'), false)
+      assert.equal(host.callsOf('editor.open').length, 2)
       assert.deepEqual(revealed, [[file, false], [await realpath(docs), true], [file, false]])
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
@@ -848,7 +852,7 @@ test('artifact categories prefer trusted metadata, then recognized filenames', (
 
 test('artifact page asks Orca to display an encoded local file URL in the target worktree', async () => {
   const file = path.resolve('设计资料 space', '页面 #1.htm'), url = pathToFileURL(file).href
-  let loads = 0, legacy = 0, requests = 0, missing = false, timeout = false, unavailable = false
+  let loads = 0, requests = 0, missing = false, timeout = false, unavailable = false
   const runtime = new OrcaRuntime(async () => 'unused', cli => {
     assert.equal(cli, 'unused')
     loads++
@@ -861,21 +865,16 @@ test('artifact page asks Orca to display an encoded local file URL in the target
       return { ok: true, result: missing ? {} : { browserPageId: 'browser-tab' } }
     } }
   })
-  ;(runtime as any).call = async (args: string[]) => {
-    legacy++
-    assert.deepEqual(args, ['tab', 'create', '--worktree', 'id:target', '--url', url, '--focus'])
-    return { browserPageId: 'browser-tab' }
-  }
   assert.ok(url.endsWith('/%E8%AE%BE%E8%AE%A1%E8%B5%84%E6%96%99%20space/%E9%A1%B5%E9%9D%A2%20%231.htm'))
   await runtime.openArtifactPage('id:target', file)
   missing = true
   await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Orca 未确认成果标签/)
   timeout = true
   await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Orca 未确认成果标签/)
-  assert.deepEqual([loads, requests, legacy], [3, 3, 0])
+  assert.deepEqual([loads, requests], [3, 3])
   unavailable = true
-  await runtime.openArtifactPage('id:target', file)
-  assert.deepEqual([loads, requests, legacy], [4, 3, 1])
+  await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Client missing on this host/)
+  assert.deepEqual([loads, requests], [4, 3])
 })
 
 test('artifact reveal passes native paths as arguments and accepts Explorer exit code 1', async () => {

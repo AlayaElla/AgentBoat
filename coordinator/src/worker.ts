@@ -1399,7 +1399,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       await runtime.openArtifactPage(target, file)
     } else {
       if (workspaceId(ref.workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')
-      await runtime.openArtifactFile(target, url)
+      await orca.host.call('editor.open', { workspaceId: workspaceId(active), path: path.relative(root, file).split(path.sep).join('/') }, { signal: AbortSignal.timeout(readTimeout) })
     }
     return { opened: true }
   })

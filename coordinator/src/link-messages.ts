@@ -85,8 +85,8 @@ export class LinkMessages {
     if (!prior && own.length >= maxPending) fail('此连接待送达的消息已达上限，原记录已保留')
     const body = raw.files !== undefined && (raw.text === undefined || raw.text === '') ? '' : text(raw.text, '消息正文', maxMessageLength)
     if (!prior && pending.reduce((bytes, r) => bytes + bodyBytes(r.text!), bodyBytes(body)) > maxPendingBytes) fail('工作间待送达的消息已达容量上限，原记录已保留')
-    const staged = raw.files === undefined ? undefined : await this.files.stage(peerId, raw.files,
-      prior ? 0 : own.reduce((n, r) => n + (r.files?.reduce((size, f) => size + f.size, 0) ?? 0), 0))
+    const staged = raw.files === undefined ? undefined : await this.files.prepare(peerId, raw.files,
+      prior ? 0 : own.reduce((n, r) => n + (r.files?.reduce((size, f) => size + f.size, 0) ?? 0), 0), !prior)
     let saved = false
     try {
       const hash = fingerprint(staged ? [peerId, body, staged.files] : [peerId, body])
@@ -97,7 +97,7 @@ export class LinkMessages {
       records.push({ requestId: key, text: body, peerId, hash, at: new Date().toISOString(), state: 'pending', ...staged })
       await this.save(records)
       saved = true
-    } finally { if (staged && !saved) await this.files.discard(peerId, staged.spool) }
+    } finally { if (staged?.spool && !saved) await this.files.discard(peerId, staged.spool) }
   }
 
   async pending(peerId: string, records?: Message[]): Promise<WireMessage[]> {
