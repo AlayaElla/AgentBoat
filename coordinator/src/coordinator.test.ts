@@ -21,6 +21,7 @@ import { attention, groupedAttention, taskState } from './model'
 import { inboxLimit, openRunMail, questionWait, questionMaxAge } from '../scripts/orca-questions.mjs'
 import { escalationWait, projectSubmissions, reportSubmitted, reportWait, workerReport } from '../scripts/worker-reports.mjs'
 import { cliBridge } from '../scripts/cli-bridge.mjs'
+import { latestArtifacts } from './artifact-versions.mjs'
 const mainSession = { handle: 'orca_session_id:test-main', title: '测试主会话', workspace: 'id:test', workspaceName: '测试工作区', path: '/test', agent: 'claude', online: 'online' as const }
 
 test('panel results reject invalid nested fields and log the request and path before transport', async () => {
@@ -2179,4 +2180,273 @@ test('empty connection reads do not create a directory', async () => {
   const worker = await mountWorker({ default: (api: OrcaWorkerApi) => { createCoordinator(api, {}) } }, { host })
   try { assert.deepEqual(await worker.request('workspace.connections', { operation: 'read' }), []); assert.deepEqual(host.data().storage, before) }
   finally { await worker.deactivate() }
+})
+
+const recordBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+// Same unresolved sources, live deliveries and 75 artifacts as T62's original budget.ts.
+function capacityFixture(target = 200248) {
+  const p = fresh(refs[0]), at = '2026-12-01T00:00:00.000Z'
+  p.runId = 'run_fixture_project'
+  for (let i = 0; i < 15; i++) {
+    for (let version = 1; version <= 5; version++) {
+      const artifact = { ...deliverable.artifacts[0], id: `art-${i}-v${version}`, label: `代表成果 ${i}`,
+        version: `v${version}`, url: `https://example.com/fixture/${i}/v${version}` }
+      submitTask(p, { ...deliverable, id: `active-${i}`, title: `活动任务 ${i}`, progress: '', artifacts: [artifact],
+        acceptance: [{ ...deliverable.acceptance[0], artifactIds: [artifact.id], details: `核对代表成果 v${version}` }] })
+    }
+    const t = p.tasks.at(-1)!
+    t.updatedAt = at; t.submittedAt = at; t.acceptance[0].submittedAt = at
+    for (const artifact of t.artifacts) artifact.registeredAt = at
+    p.events.push({ id: `source-${i}`, taskId: t.id, source: 'workspace-agent', sourceId: `seed-${i}`, threadId: `thread-${i}`,
+      chatId: '', senderId: 'run_fixture_workspace', text: '来源原文 ', receivedAt: at })
+    t.sourceIds = [`source-${i}`]
+    p.deliveries.push({ id: `notice-${i}`, subject: `完整通知 ${i}`, body: '通知原文 ',
+      state: (['pending', 'sending', 'uncertain'] as const)[i % 3], targetRunId: 'run_fixture_retained', createdAt: 1 })
+  }
+  let sources = 62000 - recordBytes(p.events), notices = 21000 - recordBytes(p.deliveries)
+  for (let i = 0; i < 15; i++) {
+    const source = Math.ceil(sources / (15 - i)), notice = Math.ceil(notices / (15 - i))
+    p.events[i].text += 's'.repeat(source); sources -= source
+    p.deliveries[i].body += 'd'.repeat(notice); notices -= notice
+  }
+  p.requests = [{ id: 'seed-request', fingerprint: fingerprint('seed-proof') }]
+  let padding = target - recordBytes(p)
+  assert.ok(padding >= 0)
+  for (const t of p.tasks) { const added = Math.min(padding, 16000 - t.progress.length); t.progress += 'p'.repeat(added); padding -= added }
+  assert.equal(recordBytes(p), target)
+  return p
+}
+
+test('T62 capacity comparison keeps unresolved sources and archives only unlinked, non-gallery artifact details', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-capacity-'))
+  const original = capacityFixture(), storage = projectStorage(original), store = new ProjectStore(storage, dir)
+  try {
+    const saved = await store.mutate('p1', 0, () => {})
+    assert.ok(recordBytes(saved) < 196000)
+    assert.deepEqual(saved.events, original.events); assert.deepEqual(saved.deliveries, original.deliveries)
+    assert.deepEqual(latestArtifacts(saved.tasks), latestArtifacts(original.tasks).map(entry => ({ ...entry,
+      tasks: new Set([...entry.tasks].map(t => saved.tasks.find(row => row.id === t.id)!)) })))
+    assert.equal(saved.tasks.reduce((n, t) => n + t.artifacts.length, 0), 15)
+    assert.equal(saved.tasks.reduce((n, t) => n + (t.artifactOrder?.length ?? 0), 0), 75)
+    assert.deepEqual(saved.tasks.map(t => t.acceptance), original.tasks.map(t => t.acceptance))
+    const batch = await store.archive.page(saved)
+    assert.equal(batch.artifacts!.flatMap(part => part.rows).length, 60)
+    assert.equal(saved.archive!.last!.artifacts, 60)
+    assert.equal(batch.events!.length, 0)
+    const restarted = new ProjectStore(storage, dir)
+    for (const t of original.tasks) assert.deepEqual(await restarted.archive.task(saved, t.id), t)
+    // A progress update restores none of the cold artifact details.
+    let restores = 0
+    restarted.archive.restoreArtifacts = async () => { restores++; throw Error('unexpected artifact read') }
+    const next = await restarted.mutate('p1', saved.revision, async p => {
+      await restarted.archive.restore(p, 'active-14', [])
+      submitTask(p, { id: 'active-14', phase: 'ready', progress: 'small' })
+    })
+    assert.equal(restores, 0); assert.deepEqual(next.tasks.map(t => t.artifacts), saved.tasks.map(t => t.artifacts))
+    console.log('T62 capacity', JSON.stringify({ before: recordBytes(original), after: recordBytes(saved), sourceBytes: recordBytes(original.events),
+      eligibleResolvedSourceBytes: 0, archivedArtifactBytes: recordBytes(batch.artifacts!.flatMap(part => part.rows)), archivedArtifacts: 60 }))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+for (const native of [false, true]) test(`T62 capacity real submit and message receipts survive restart without duplicate ${native ? 'native' : 'queued'} sends`, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-capacity-mail-')), original = capacityFixture()
+  if (native) original.mainAgentHandle = 'orca_session_id:fixture-native'
+  const host = mockHost({ storage: { 'project:p1': original as any,
+    workspace: { version: 1, revision: 0, runId: 'run_fixture_workspace', requests: [] } } })
+  let c!: ReturnType<typeof createCoordinator>, writes = 0
+  const sent: string[] = [], inspected: string[] = []
+  const mount = () => mountWorker({ default: api => { c = createCoordinator({ ...api, storage: { ...api.storage,
+    set: async (key, value) => { if (key === 'project:p1') writes++; await api.storage.set(key, value) }
+  } }, { projects: async () => refs,
+    send: async (_run, delivery) => { sent.push(delivery.id); return { messageId: 'msg_fixture', requestId: 'request_fixture' } },
+    ...(native ? { nativeReceipt: async (_run: string, delivery: import('./model').Delivery) => { inspected.push(delivery.id); return { messageId: 'msg_fixture' } } } : {})
+  }, undefined, dir) } }, { host })
+  let worker = await mount()
+  const submit = { operation: 'submit' as const, projectId: 'p1', revision: 0, requestId: 'over-submit', runId: original.runId,
+    task: { id: 'active-14', phase: 'ready', progress: 'small' } }
+  const message = { projectId: 'p1', requestId: 'over-message', runId: 'run_fixture_workspace', text: '小消息' }
+  try {
+    const submitted = await worker.request('project.agent.submit', submit)
+    assert.equal(submitted.submitted!.id, 'active-14')
+    const receipt = await worker.request('workspace.message.receipt', message)
+    await c.flush('p1')
+    const saved = await c.store.get('p1'), eventId = `workspace-agent:${fingerprint(['p1', message.requestId])}`
+    assert.equal((await worker.request('project.archive', { projectId: 'p1' })).artifacts, 60)
+    assert.ok(recordBytes(saved) < 200000)
+    assert.deepEqual(saved.events.filter(e => e.id !== eventId), original.events)
+    assert.equal(saved.events.find(e => e.id === eventId)?.text, message.text)
+    assert.equal(sent.filter(id => id === eventId).length, 1)
+    if (native) {
+      assert.equal(receipt.nativeMail?.messageId, 'msg_fixture'); assert.equal(receipt.nativeMail?.uncertain, false)
+      assert.equal(saved.events.find(e => e.id === eventId)?.nativeMail?.requestId, 'request_fixture')
+    }
+    const archive = await readFile(path.join(dir, (await readdir(dir))[0]), 'utf8')
+    c.stop(); await worker.deactivate(); worker = await mount()
+    const before = writes
+    assert.deepEqual(await worker.request('project.agent.submit', submit), submitted)
+    assert.deepEqual(await worker.request('workspace.message.receipt', message), receipt)
+    await assert.rejects(() => worker.request('workspace.message.receipt', { ...message, text: '同号异文' }), /不同内容/)
+    await assert.rejects(() => worker.request('project.agent.submit', { ...submit, task: { ...submit.task, progress: '同号异文' } }), /不同内容/)
+    await c.flush('p1')
+    assert.equal(writes, before); assert.equal(sent.filter(id => id === eventId).length, 1); assert.deepEqual(inspected, [])
+    assert.equal(await readFile(path.join(dir, (await readdir(dir))[0]), 'utf8'), archive)
+    assert.equal((await worker.request('project.task', { projectId: 'p1', taskId: 'active-0', history: true }))!.artifacts.length, 5)
+    console.log('T62 receipt', JSON.stringify({ native, bytes: recordBytes(saved), sends: 1, replayWrites: writes - before,
+      receiptRecorded: !native || !!saved.events.find(e => e.id === eventId)?.nativeMail?.messageId }))
+  } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('T62 capacity artifact IDs retain open, reveal, relink, expiry and whole-task archive behavior', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-capacity-artifacts-')), original = capacityFixture()
+  const ref = { ...refs[0], path: dir }, oldFile = path.join(dir, 'old.html')
+  original.ref = ref; original.tasks[0].artifacts[0].url = oldFile
+  original.tasks[0].decisions = [{ id: 'pinned', question: '保留明确关联？', options: [], artifactIds: ['art-0-v2'], history: [] }]
+  original.tasks[0].artifacts[2].url = path.join(dir, '..', 'outside.html')
+  const host = mockHost({ storage: { 'project:p1': original as any }, results: {
+    'workspace.readContext': { workspaceId: 'folder:presentation', displayName: 'Current', branch: '', terminals: [] }, 'workspace.list': { workspaces: [], truncated: false }
+  } })
+  let c!: ReturnType<typeof createCoordinator>
+  const opened: string[] = [], revealed: string[] = []
+  const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [ref, refs[1]],
+    openArtifactPage: async (_workspace, file) => { opened.push(file) }, revealArtifact: async file => { revealed.push(file) }
+  }, undefined, path.join(dir, 'exports')) } }, { host })
+  const target = { projectId: 'p1', taskId: 'active-0', artifactId: 'art-0-v1' }
+  const submit = async (requestId: string, task: object) => worker.request('project.agent.submit', {
+    operation: 'submit', projectId: 'p1', revision: (await c.store.get('p1')).revision, requestId, task
+  })
+  try {
+    await writeFile(oldFile, 'old result')
+    let saved = await c.store.mutate('p1', 0, () => {})
+    assert.deepEqual(saved.tasks[0].artifacts.map(a => a.id), ['art-0-v2', 'art-0-v5'])
+    const snapshot = await worker.request('project.read', { projectId: 'p1' })
+    assert.equal(snapshot.project!.tasks[0].artifacts.length, 2)
+    assert.deepEqual(await worker.request('project.openArtifact', target), { opened: true })
+    assert.deepEqual(await worker.request('project.openArtifactFolder', target), { opened: true })
+    assert.deepEqual(opened, [await realpath(oldFile)]); assert.deepEqual(revealed, opened)
+    await assert.rejects(() => worker.request('project.openArtifact', { ...target, artifactId: 'art-0-v3' }), /成果路径不属于当前项目/)
+    await assert.rejects(() => worker.request('project.openArtifact', { ...target, projectId: 'p2' }), /本机成果/)
+    const originalArtifact = original.tasks[0].artifacts[0]
+    await assert.rejects(() => submit('immutable', { id: ' active-0 ', phase: 'ready', artifacts: [{ ...originalArtifact, url: 'https://example.com/changed' }] }), /成果编号已存在/)
+    await submit('relink', { id: 'active-0', phase: 'ready', acceptance: [{ ...deliverable.acceptance[0], artifactIds: ['art-0-v1'] }],
+      decisions: [{ id: 'older', question: '再关联旧成果？', artifactIds: ['art-0-v4'] }] })
+    saved = await c.store.get('p1')
+    assert.deepEqual(saved.tasks[0].acceptance[0].artifactIds, ['art-0-v1'])
+    assert.deepEqual(saved.tasks[0].decisions.find(d => d.id === 'older')!.artifactIds, ['art-0-v4'])
+    assert.ok(saved.tasks[0].artifacts.some(a => a.id === 'art-0-v1')); assert.ok(saved.tasks[0].artifacts.some(a => a.id === 'art-0-v4'))
+    await submit('rename-visible', { id: 'active-1', phase: 'ready', artifacts: [{ ...original.tasks[1].artifacts[4], label: '新名称' }] })
+    saved = await c.store.get('p1')
+    const historicTasks = await Promise.all(saved.tasks.map(t => c.store.archive.task(saved, t.id)))
+    const galleryIds = (tasks: typeof saved.tasks) => latestArtifacts(tasks).map(({ artifact }) => artifact.id)
+    assert.deepEqual(galleryIds(saved.tasks), galleryIds(historicTasks as typeof saved.tasks))
+    assert.ok(galleryIds(saved.tasks).includes('art-1-v4'))
+    await worker.request('project.expireArtifact', { projectId: 'p1', taskId: 'active-0', artifactId: 'art-0-v3', revision: saved.revision })
+    const full = (await worker.request('project.task', { projectId: 'p1', taskId: 'active-0', history: true }))!
+    assert.equal(full.artifacts.find(a => a.id === 'art-0-v3')!.expired, true)
+    assert.deepEqual(full.artifacts.map(a => a.id), original.tasks[0].artifacts.map(a => a.id))
+    saved = await c.store.mutate('p1', undefined, p => {
+      const t = p.tasks[0]; t.phase = 'completed'; t.updatedAt = '2000-01-01'; t.acceptance[0].status = 'passed'
+      for (const d of t.decisions) d.answer = '通过'
+      for (let i = 0; i < 20; i++) submitTask(p, { ...deliverable, id: `done-${i}`, phase: 'completed', acceptance: [] })
+    })
+    assert.ok(!saved.tasks.some(t => t.id === 'active-0'))
+    const historic = (await worker.request('project.task', { projectId: 'p1', taskId: 'active-0', history: true }))!
+    assert.deepEqual(historic.artifacts, full.artifacts)
+    await worker.request('project.openArtifact', { ...target, archiveEnd: saved.archive!.end })
+    await submit('reopen', { id: 'active-0', phase: 'working', artifacts: [{ id: 'art-0-v6', label: '另一名称', version: 'v6', url: 'https://example.com/v6' }],
+      decisions: [{ id: 'returned', question: '再次使用原成果？', artifactIds: ['art-0-v1'] }] })
+    const reopened = await c.store.get('p1')
+    const task = await c.store.archive.task(reopened, 'active-0')
+    assert.deepEqual(task!.artifacts.map(a => a.id), [...full.artifacts.map(a => a.id), 'art-0-v6'])
+    assert.deepEqual(task!.decisions.find(d => d.id === 'returned')!.artifactIds, ['art-0-v1'])
+  } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('T62 capacity archive and storage failures preserve committed data and skip orphan artifact batches', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-capacity-failure-')), original = capacityFixture()
+  const storage = projectStorage(original), blocked = path.join(dir, 'blocked')
+  try {
+    await writeFile(blocked, 'not a directory')
+    const unavailable = new ProjectStore(storage, blocked)
+    await assert.rejects(() => unavailable.mutate('p1', 0, () => {}), /归档失败/)
+    assert.deepEqual(await unavailable.get('p1'), original)
+    const failed = new ProjectStore({ ...storage, set: async () => { throw Error('storage offline after archive') } }, dir)
+    await assert.rejects(() => failed.mutate('p1', 0, () => {}), /storage offline/)
+    assert.deepEqual(await failed.get('p1'), original)
+    await assert.rejects(() => failed.archive.page(original), /归档批次不存在/)
+    const store = new ProjectStore(storage, dir), saved = await store.mutate('p1', 0, () => {})
+    const file = path.join(dir, `project-${saved.archive!.id}.jsonl`), committed = await readFile(file, 'utf8')
+    const failAgain = new ProjectStore({ ...storage, set: async () => { throw Error('storage offline again') } }, dir)
+    await assert.rejects(() => failAgain.mutate('p1', saved.revision, async p => {
+      for (const task of p.tasks) await failAgain.archive.restoreArtifacts(p, task)
+      p.tasks[0].artifacts.find(a => a.id === 'art-0-v1')!.version = 'uncommitted'
+    }), /storage offline again/)
+    assert.deepEqual(await store.get('p1'), saved)
+    assert.ok((await readFile(file, 'utf8')).length > committed.length)
+    const next = await store.mutate('p1', saved.revision, p => {
+      p.requests = Array.from({ length: 129 }, (_, i) => ({ id: String(i), fingerprint: fingerprint(i) }))
+    })
+    assert.equal((await store.archive.page(next)).previous!.end, saved.archive!.end)
+    assert.deepEqual((await new ProjectStore(storage, dir).archive.task(next, 'active-0'))!.artifacts, original.tasks[0].artifacts)
+    const below = capacityFixture(190000), ordinaryStorage = projectStorage(below)
+    const ordinary = await new ProjectStore(ordinaryStorage, blocked).mutate('p1', 0, () => {})
+    assert.equal(ordinary.archive, undefined); assert.deepEqual(ordinary.tasks, below.tasks)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('T62 capacity reserves native receipt space and a failed receipt commit only reads the original send on retry', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-capacity-native-')), original = capacityFixture(199100)
+  original.mainAgentHandle = 'orca_session_id:lead'
+  const host = mockHost({ storage: { 'project:p1': original as any,
+    workspace: { version: 1, revision: 0, runId: 'run_fixture_workspace', requests: [] } } })
+  let c!: ReturnType<typeof createCoordinator>, writes = 0, sends = 0, inspections = 0, failReceipt = true
+  const mount = () => mountWorker({ default: api => { c = createCoordinator({ ...api, storage: { ...api.storage,
+    set: async (key, value) => {
+      if (key === 'project:p1') {
+        writes++
+        if (writes === 1) { assert.ok(recordBytes(value) <= 198976); assert.ok((value as any).archive) }
+        if (writes === 2 && failReceipt) throw Error('native receipt storage offline')
+      }
+      await api.storage.set(key, value)
+    }
+  } }, { projects: async () => refs, send: async () => { sends++; return { messageId: 'msg_native' } },
+    nativeReceipt: async () => { inspections++; return { messageId: 'msg_native' } }
+  }, undefined, dir) } }, { host })
+  let worker = await mount()
+  const input = { projectId: 'p1', requestId: 'native-receipt-failure', runId: 'run_fixture_workspace', text: '只发送一次' }
+  try {
+    await assert.rejects(() => worker.request('workspace.message.receipt', input), /native receipt storage offline/)
+    const saved = await c.store.get('p1'), source = saved.events.at(-1)!
+    assert.equal(source.nativeMail?.messageId, undefined); assert.equal(sends, 1)
+    assert.deepEqual(saved.events.slice(0, -1), original.events)
+    c.stop(); await worker.deactivate(); failReceipt = false; worker = await mount()
+    const receipt = await worker.request('workspace.message.receipt', input)
+    assert.equal(receipt.nativeMail?.messageId, 'msg_native'); assert.equal(receipt.nativeMail?.uncertain, false)
+    assert.equal(sends, 1); assert.equal(inspections, 1)
+    const recovered = await c.store.get('p1')
+    assert.equal(recovered.revision, saved.revision)
+    assert.equal(recovered.events.filter(e => e.id === source.id).length, 1)
+    assert.equal(recovered.requests.filter(r => r.id === input.requestId).length, 1)
+    console.log('T62 native recovery', JSON.stringify({ claimBytes: recordBytes(saved), receiptBytes: recordBytes(recovered), sends, inspections }))
+  } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('T62 capacity old unknown native mail does not lower the limit or add archive IO to an ordinary progress submit', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-capacity-old-mail-')), original = capacityFixture(198500)
+  original.events[0].nativeMail = { runId: original.runId }
+  // Pin every artifact so no cold-detail candidate could mask a stricter write limit.
+  for (const task of original.tasks) task.acceptance[0].artifactIds = task.artifacts.map(a => a.id)
+  const blocked = path.join(dir, 'blocked'); await writeFile(blocked, 'not a directory')
+  assert.ok(recordBytes(original) > 198976 && recordBytes(original) < 200000)
+  const host = mockHost({ storage: { 'project:p1': original as any } })
+  let c!: ReturnType<typeof createCoordinator>
+  const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => refs }, undefined, blocked) } }, { host })
+  try {
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'ordinary-progress',
+      task: { id: 'active-14', phase: 'ready', progress: 'small' } })
+    const saved = await c.store.get('p1')
+    assert.ok(recordBytes(saved) > 198976 && recordBytes(saved) <= 200000)
+    assert.equal(saved.archive, undefined); assert.deepEqual(saved.events, original.events)
+    assert.deepEqual(saved.tasks.map(t => t.artifacts), original.tasks.map(t => t.artifacts))
+    console.log('T62 old unknown mail', JSON.stringify({ before: recordBytes(original), after: recordBytes(saved), archiveIO: 0 }))
+  } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
 })

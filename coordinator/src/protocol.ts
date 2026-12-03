@@ -7,7 +7,7 @@ export type SetupPreview = { paths: string[]; backupRoot: string; codexHooks: st
 export type WorkspaceSwitchChoice = Omit<LeadSwitch, 'revision'> & { setupConfirmation?: string }
 export interface ArchivePage {
   end: number; previousEnd?: number; tasks: Project['tasks']
-  deliveries: number; events: number; requests: number; history: number
+  deliveries: number; events: number; requests: number; history: number; artifacts?: number
 }
 export type ProjectArtifactRef = import('./link-artifacts').ArtifactRef & { archiveEnd?: number }
 declare module 'orca' {

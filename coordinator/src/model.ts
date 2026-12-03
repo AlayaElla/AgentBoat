@@ -26,6 +26,7 @@ export interface Task {
   phase: 'working' | 'ready' | 'completed' | 'blocked' | 'paused'
   executions: { runId: string; taskId: string; dispatchId: string; agent: string; submittedAt?: string }[]
   artifacts: Artifact[]; acceptance: Acceptance[]; decisions: Decision[]; sourceIds: string[]
+  artifactOrder?: string[]
   updatedAt: string
   blockedRevision?: number
   blockedStatus?: 'replied' | 'discarded'
@@ -76,7 +77,7 @@ export interface Project {
   takeover?: StoredTakeover
   hidden?: boolean
   updatedAt?: string
-  archive?: { id: string; start: number; end: number; taskCount?: number; last?: { revision: number; tasks: number; events: number; deliveries: number; requests: number; history: number } }
+  archive?: { id: string; start: number; end: number; taskCount?: number; last?: { revision: number; tasks: number; events: number; deliveries: number; requests: number; history: number; artifacts?: number } }
   roles: Record<'design' | 'code' | 'review', string>
   tasks: Task[]; events: SourceEvent[]; deliveries: Delivery[]; requests: { id: string; fingerprint: string; submission?: TaskSubmission }[]
 }

@@ -307,7 +307,7 @@ async function loadPage(f = active, taskReads?: Map<string, Promise<FeedbackTask
       p.kind === 'archive' || (p.kind === 'task' && p.end !== undefined) ? req('project.archive', { projectId: p.projectId, end: p.end }) : undefined
     ])
     const shown = p.kind === 'task' && !p.inboxRow ? (archive?.tasks ?? snapshot?.project?.tasks)?.find((t: Project['tasks'][number]) => t.id === p.id) : undefined
-    const historyTask = shown && [...shown.acceptance, ...shown.decisions].some(item => item.archivedHistory)
+    const historyTask = shown && (shown.artifactOrder || [...shown.acceptance, ...shown.decisions].some(item => item.archivedHistory))
       ? await req('project.task', { projectId: p.projectId, taskId: p.id, history: true }) : undefined
     if (request !== f.load) return
     if (local && overview && overview === all && !all.error) {
@@ -1405,7 +1405,8 @@ function projectPage() {
     const archive = active.data?.archive
     if (!archive) return small('正在读取归档…')
     return [archive.tasks.length ? listTasks(archive.tasks, archive.end) : small('这批没有归档任务'),
-      small(`通知 ${archive.deliveries} 条 · 来源消息 ${archive.events} 条 · 请求凭证 ${archive.requests} 条 · 历史 ${archive.history} 条`),
+      small(`通知 ${archive.deliveries} 条 · 来源消息 ${archive.events} 条 · 请求凭证 ${archive.requests} 条 · 历史 ${archive.history} 条` +
+        (archive.artifacts ? ` · 成果 ${archive.artifacts} 项` : '')),
       archive.previousEnd ? button('更早一批', () => go({ kind: 'archive', projectId: p.ref.id, end: archive.previousEnd })) : null]
   }
   const reason = workspaceTarget && 'error' in workspaceTarget ? workspaceTarget.error : !workspaceTarget ? '正在查找项目工作区…' : ''

@@ -230,7 +230,7 @@ export class ProjectStore {
   }
   async mutate(id: string, expected: number | undefined, fn: (project: Project) => void | Promise<void>,
     request?: { id: string; input: unknown; authorize?: (project: Project) => void; submission?: import('./model').TaskSubmission },
-    options: { deliveryOnly?: boolean } = {}): Promise<Project> {
+    options: { deliveryOnly?: boolean; reserveNativeReceipt?: boolean } = {}): Promise<Project> {
     return this.serial(async () => {
       const project = await this.get(id)
       request?.authorize?.(project)
@@ -254,7 +254,7 @@ export class ProjectStore {
       }
       if (request) project.requests.push({ id: request.id, fingerprint: hash!, ...(request.submission && { submission: request.submission }) })
       await this.archive.compactLead(project)
-      await this.archive.compact(project)
+      await this.archive.compact(project, options.reserveNativeReceipt)
       await this.storage.set(`project:${id}`, project as any)
       if (this.updateRoles && !isDeepStrictEqual(roles, projectRoleEntries(project))) await this.updateRoles()
       return project
@@ -307,7 +307,10 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     if (previous) {
       if (previous.url !== artifact.url || previous.version !== artifact.version) fail('成果编号已存在；新版本请登记新的成果编号')
       previous.label = artifact.label
-    } else task.artifacts.push({ ...artifact, registeredAt: submittedAt })
+    } else {
+      task.artifacts.push({ ...artifact, registeredAt: submittedAt })
+      task.artifactOrder?.push(artifact.id)
+    }
   }
   const withdrawals: FeedbackItem[] = []
   const decisions = list(input.decisions ?? [], '待决定事项', 30)

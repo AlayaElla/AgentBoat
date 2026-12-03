@@ -3,13 +3,14 @@ import { mkdir, open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { awaitingLeadControl, taskState, type Project, type Task, type Workspace, type BackupLead, type SourceEvent } from './model'
 import { projectSubmissions, reportSubmitted, type WorkerReport } from '../scripts/worker-reports.mjs'
+import { latestArtifacts } from './artifact-versions.mjs'
 
 type Submissions = Map<string, ReturnType<typeof projectSubmissions>[number]>
 type Cursor = NonNullable<Project['archive']>
 type Position = Pick<Cursor, 'id' | 'start' | 'end'>
 type History = { taskId: string; kind: 'acceptance' | 'decisions'; itemId: string; start: number; rows: Task['acceptance'][number]['history'] }
 type Owner = Project | Workspace
-type Batch = { projectId?: string; leadHistory?: BackupLead['history']; previous?: Position; deliveries: Project['deliveries']; requests: Project['requests']; tasks?: Task[]; events?: SourceEvent[]; history?: History[] }
+type Batch = { projectId?: string; leadHistory?: BackupLead['history']; previous?: Position; deliveries: Project['deliveries']; requests: Project['requests']; tasks?: Task[]; events?: SourceEvent[]; history?: History[]; artifacts?: { taskId: string; rows: Task['artifacts'] }[] }
 const limit = 200_000
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 function requireFit(p: Project, error?: unknown) {
@@ -155,8 +156,10 @@ export class ProjectArchive {
   async task(p: Project, id: string) {
     let task = await this.storedTask(p, id)
     if (!task) return
-    if (![...task.acceptance, ...task.decisions].some(item => item.archivedHistory)) return task
+    if (!task.artifactOrder && ![...task.acceptance, ...task.decisions].some(item => item.archivedHistory)) return task
     task = structuredClone(task)
+    await this.restoreArtifacts(p, task)
+    if (![...task.acceptance, ...task.decisions].some(item => item.archivedHistory)) return task
     for await (const { batch } of this.batches(p)) {
       for (const part of batch.history ?? []) {
         if (part.taskId !== id) continue
@@ -169,6 +172,24 @@ export class ProjectArchive {
       if (![...task.acceptance, ...task.decisions].some(item => item.archivedHistory)) return task
     }
     throw Error('任务反馈归档不完整，请恢复备份后重试')
+  }
+
+  async restoreArtifacts(p: Project, task: Task, ids = task.artifactOrder ?? []) {
+    if (!task.artifactOrder) return
+    const present = new Set(task.artifacts.map(a => a.id))
+    const wanted = new Set(ids.filter(id => task.artifactOrder!.includes(id) && !present.has(id)))
+    if (!wanted.size) return
+    for await (const { batch } of this.batches(p)) {
+      for (const part of batch.artifacts ?? []) {
+        if (part.taskId !== task.id) continue
+        for (const artifact of part.rows) if (wanted.delete(artifact.id)) task.artifacts.push(artifact)
+      }
+      if (!wanted.size) break
+    }
+    if (wanted.size) throw Error('任务成果归档不完整，请恢复备份后重试')
+    const order = new Map(task.artifactOrder.map((id, i) => [id, i]))
+    task.artifacts.sort((a, b) => order.get(a.id)! - order.get(b.id)!)
+    if (task.artifacts.length === task.artifactOrder.length) delete task.artifactOrder
   }
 
   async restore(p: Project, id: string, sources: string[]) {
@@ -246,7 +267,9 @@ export class ProjectArchive {
     } catch { /* Keep the history in storage and retry on the next write. */ }
   }
 
-  async compact(p: Project) {
+  async compact(p: Project, reserveNativeReceipt = false) {
+    // A new native send aims for one later receipt; the hard write limit stays unchanged.
+    const maximum = limit - (reserveNativeReceipt ? 1024 : 0)
     const awaiting = outstandingControl(p, p.deliveries)
     const finished = p.deliveries.filter(d => {
       if (d.state !== 'sent' || d === awaiting) return false
@@ -259,7 +282,7 @@ export class ProjectArchive {
     })
     const completed = p.tasks.filter(t => taskState(t) === 'completed').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
     const previous = p.archive
-    const batch: Required<Omit<Batch, 'previous' | 'leadHistory'>> & Pick<Batch, 'previous'> = { projectId: p.ref.id,
+    const batch: Required<Omit<Batch, 'previous' | 'leadHistory' | 'artifacts'>> & Pick<Batch, 'previous' | 'artifacts'> = { projectId: p.ref.id,
       deliveries: [], requests: [], tasks: [], events: [], history: [] }
     const next = { ...p }
     const collectTasks = (keep: number, pressure: boolean) => {
@@ -295,8 +318,9 @@ export class ProjectArchive {
     collectRequests(128)
     collectTasks(20, false)
     const summary = () => ({ revision: p.revision, tasks: batch.tasks.length, events: batch.events.length,
-      deliveries: batch.deliveries.length, requests: batch.requests.length, history: batch.history.reduce((sum, h) => sum + h.rows.length, 0) })
-    if (!batch.tasks.length && !batch.events.length && !batch.deliveries.length && !batch.requests.length && bytes(p) <= limit) return
+      deliveries: batch.deliveries.length, requests: batch.requests.length, history: batch.history.reduce((sum, h) => sum + h.rows.length, 0),
+      ...(batch.artifacts?.length && { artifacts: batch.artifacts.reduce((sum, part) => sum + part.rows.length, 0) }) })
+    if (!batch.tasks.length && !batch.events.length && !batch.deliveries.length && !batch.requests.length && bytes(p) <= maximum) return
 
     let target: Awaited<ReturnType<ProjectArchive['appendTarget']>>
     try { target = await this.appendTarget(p) } catch (error) { requireFit(p, error); return }
@@ -314,13 +338,25 @@ export class ProjectArchive {
         item.archivedHistory = (item.archivedHistory ?? 0) + rows.length
       }
     }
+    const collectArtifacts = () => {
+      // Exact item links remain live; the existing gallery selector only pins its visible entries.
+      next.tasks = next.tasks.map(task => {
+        const visible = new Set(latestArtifacts([task], true).map(({ artifact }) => artifact))
+        const pinned = new Set([...task.acceptance, ...task.decisions].flatMap(item => item.artifactIds ?? []))
+        const rows = task.artifacts.filter(a => !pinned.has(a.id) && !visible.has(a))
+        if (!rows.length) return task
+        ;(batch.artifacts ??= []).push({ taskId: task.id, rows })
+        const removed = new Set(rows)
+        return { ...task, artifactOrder: task.artifactOrder ?? task.artifacts.map(a => a.id), artifacts: task.artifacts.filter(a => !removed.has(a)) }
+      })
+    }
     let remaining = measure()
-    for (const stage of [() => collectDeliveries(0), () => collectRequests(1), () => collectTasks(0, true), collectHistory]) {
-      if (remaining <= limit) break
+    for (const stage of [() => collectDeliveries(0), () => collectRequests(1), () => collectTasks(0, true), collectHistory, collectArtifacts]) {
+      if (remaining <= maximum) break
       stage()
       remaining = measure()
     }
-    if (remaining > limit) {
+    if (remaining > maximum) {
       if (bytes(p) <= limit) return
       requireFit(next)
     }

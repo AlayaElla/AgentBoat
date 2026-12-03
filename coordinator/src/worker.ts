@@ -836,6 +836,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const binding = ownerDecision && await runtime.runBinding(input.runId)
     const eventId = `workspace-agent:${fingerprint([id, requestId])}`
     let native: SourceEvent | undefined
+    const writeOptions = { reserveNativeReceipt: false }
     let written = await store.mutate(id, input.revision === undefined ? undefined : revision(input.revision), async p => {
       const w = await store.workspace()
       if (!w.runId || input.runId !== w.runId) fail('请使用已绑定的工作间主 agent Run')
@@ -856,9 +857,9 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if (direct) {
         event.nativeMail = { runId: p.runId }
         // The durable source claims this send; a crash before its receipt never authorizes replay.
-        if (recordSource(p, event)) native = event
+        if (recordSource(p, event)) { native = event; writeOptions.reserveNativeReceipt = true }
       } else receiveEvent(p, event)
-    }, { id: requestId, input })
+    }, { id: requestId, input }, writeOptions)
     if (!written.events.some(e => e.id === eventId)) await store.archive.restore(written, '', [eventId])
     const event = written.events.find(e => e.id === eventId), mail = event?.nativeMail
     if (event && mail && !mail.messageId) {
@@ -953,6 +954,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const batch = await store.archive.page(p, input.end)
     return { end: input.end ?? p.archive!.end, ...(batch.previous && { previousEnd: batch.previous.end }), tasks: batch.tasks ?? [],
       deliveries: batch.deliveries.length, events: batch.events?.length ?? 0, requests: batch.requests.length,
+      ...(batch.artifacts?.length && { artifacts: batch.artifacts.reduce((count, part) => count + part.rows.length, 0) }),
       history: (batch.history?.reduce((count, part) => count + part.rows.length, 0) ?? 0) + (batch.leadHistory?.length ?? 0) }
   })
   orca.panels.handle('project.lead', input => {
@@ -1346,16 +1348,29 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   orca.panels.handle('project.expireArtifact', async input => {
     const { ref, refs } = await projectEntry(input.projectId)
     if (ref.hostId !== 'local') fail('只能将本机项目的成果标为过期')
-    const project = await store.mutate(ref.id, revision(input.revision), p => {
+    const project = await store.mutate(ref.id, revision(input.revision), async p => {
       const task = p.tasks.find(t => t.id === input.taskId)
       if (!task) fail('任务不属于当前项目')
+      await store.archive.restoreArtifacts(p, task, [text(input.artifactId, '成果编号', 200)])
       expireArtifact(task, text(input.artifactId, '成果编号', 200))
     })
     changed(ref.id)
     return { projects: refs, project: projectView(project) }
   })
   async function submitArtifactTask(p: Project, raw: unknown, ref: ProjectRef) {
-    const task = object(raw), roots = new Set([ref.path])
+    const task = object(raw), id = text(task.id, '任务编号', 200), roots = new Set([ref.path])
+    const existing = p.tasks.find(t => t.id === id)
+    if (existing?.artifactOrder) {
+      const items = [...(Array.isArray(task.acceptance) ? task.acceptance : []), ...(Array.isArray(task.decisions) ? task.decisions : [])]
+      const ids = [...(Array.isArray(task.artifacts) ? task.artifacts : []).map(a => a?.id),
+        ...items.flatMap(item => Array.isArray(item?.artifactIds) ? item.artifactIds : [])]
+        .filter((id): id is string => typeof id === 'string').map(id => id.trim())
+      await store.archive.restoreArtifacts(p, existing, ids)
+      // Renaming a displayed entry can reveal an older entry under its original label.
+      if (Array.isArray(task.artifacts) && task.artifacts.some(a => typeof a?.id === 'string' && typeof a.label === 'string' &&
+        existing.artifacts.some(previous => previous.id === a.id.trim() && previous.label !== a.label.trim())))
+        await store.archive.restoreArtifacts(p, existing)
+    }
     for (const artifact of Array.isArray(task.artifacts) ? task.artifacts : []) {
       if (!artifact?.expired) roots.add((await projectArtifactLocation(orca.host, ref, artifact?.url)).root)
     }
@@ -1366,7 +1381,9 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (ref.hostId !== 'local') fail('请选择本项目的本机成果')
     const p = await store.register(ref)
     const tasks = input.archiveEnd === undefined ? p.tasks : (await store.archive.page(p, input.archiveEnd)).tasks
-    const a = tasks?.find(x => x.id === input.taskId)?.artifacts.find(x => x.id === input.artifactId)
+    const task = tasks?.find(x => x.id === input.taskId)
+    if (task) await store.archive.restoreArtifacts(p, task, [input.artifactId])
+    const a = task?.artifacts.find(x => x.id === input.artifactId)
     if (!a) fail('请选择本项目的本机成果')
     return projectArtifactLocation(orca.host, ref, a.url)
   }
