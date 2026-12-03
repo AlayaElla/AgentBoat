@@ -502,11 +502,13 @@ test('Orca send and takeover subjects have one project-coordinator prefix withou
     await runtime.send('run_mock', delivery)
     const args = calls.at(-1)!
     assert.equal(args[args.indexOf('--subject') + 1], '【项目协作】模拟提醒')
+    assert.equal(args[args.indexOf('--type') + 1], 'status')
     assert.deepEqual(delivery, before)
   }
   await runtime.requestTakeover('mock-session', '模拟接管提示')
   const args = calls.at(-1)!
   assert.equal(args[args.indexOf('--subject') + 1], '【项目协作】请接管工作间主 agent')
+  assert.equal(args[args.indexOf('--type') + 1], 'handoff')
 })
 
 test('runtime target parser uses exact chat session and terminal pane; unknown liveness is never online', () => {

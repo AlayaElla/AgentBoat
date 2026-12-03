@@ -250,6 +250,11 @@ test('host catalog matches exact local IDs even without workspaces, refusing a t
     assert.deepEqual(projects, [{ id: projectKey('local', 'repo'), repoId: 'repo', hostId: 'local', name: '同名', path: '/root', workspace: 'id:repo::/root' }])
     host.respond('workspace.list', { workspaces: [{ ...workspace, id: 'identity:wt2:local:exact', projectId: 'repo', path: '/root' }], truncated: false })
     assert.equal((await runtime.projects(api.host))[0].workspace, 'identity:wt2:local:exact')
+    const children = ['/child-a', '/child-b'].map(path => ({ ...workspace, id: `repo::${path}`, projectId: 'repo', path }))
+    host.respond('workspace.list', { workspaces: children, truncated: false })
+    assert.deepEqual(await runtime.projects(api.host), [{ ...projects[0], workspace: '' }])
+    host.respond('workspace.list', { workspaces: children.toReversed(), truncated: false })
+    assert.deepEqual(await runtime.projects(api.host), [{ ...projects[0], workspace: '' }])
     host.respond('workspace.list', { workspaces: [], truncated: true })
     assert.deepEqual(await runtime.projects(api.host), [{ ...projects[0], workspace: '' }])
     host.respond('workspace.list', () => { throw Error('workspaces unavailable') })
@@ -280,7 +285,7 @@ test('status bursts sample once, publish visible changes only, and recover error
     assert.equal(reads, 0)
     await Promise.all([first, ...Array.from({ length: 64 }, emit)])
     assert.equal(reads, 0, 'events must acknowledge before the background status read')
-    const posts = () => worker.posts.filter(p => p.event === 'project.changed').length
+    const posts = () => worker.posts.filter(p => p.event === 'workspace.agentsChanged').length
     await waitForActivity(() => host.callsOf('statusBar.update').length === 1)
     assert.equal(reads, 1)
     assert.equal(posts(), 1)

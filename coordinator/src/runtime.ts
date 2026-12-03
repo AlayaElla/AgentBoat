@@ -187,10 +187,9 @@ export class OrcaRuntime implements CoordinatorRuntime {
     const [list, spaces] = await Promise.all([host.call('project.list', {}, options), host.call('workspace.list', {}, options).catch(() => undefined)])
     if (list.truncated) fail('Orca 项目列表未完整返回，请先缩小工作区范围')
     return list.projects.filter(p => (p.hostId ?? 'local') === 'local').map(p => {
-      const candidates = spaces?.workspaces.filter(w => w.projectId === p.id && (w.hostId ?? 'local') === 'local') ?? []
-      const w = candidates.find(w => path.resolve(w.path) === path.resolve(p.path)) ?? candidates[0]
+      const w = spaces?.workspaces.find(w => w.projectId === p.id && (w.hostId ?? 'local') === 'local' && path.relative(p.path, w.path) === '')
       return { id: projectKey('local', p.id), repoId: p.id, hostId: 'local', name: p.name,
-        path: w?.path ?? p.path, workspace: w ? w.id.startsWith('identity:') ? w.id : `id:${w.id}` : '' }
+        path: p.path, workspace: w ? w.id.startsWith('identity:') ? w.id : `id:${w.id}` : '' }
     })
   }
   async runBinding(id: string) {
@@ -229,7 +228,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
     return session
   }
   async requestTakeover(handle: string, prompt: string, subject = '【项目协作】请接管工作间主 agent') {
-    await this.call(['orchestration', 'send', '--from', `plugin:${pluginKey}`, '--to', handle, '--type', 'status', '--subject', subject, '--body', prompt])
+    await this.call(['orchestration', 'send', '--from', `plugin:${pluginKey}`, '--to', handle, '--type', 'handoff', '--subject', subject, '--body', prompt])
   }
   async launchMain(workspace: string, agent: string, prompt: string, options?: Omit<AgentLaunch, 'agent'>) {
     const launch = await this.call(['agent', 'launch', ...agentFlags({ agent, ...options }), '--worktree', workspace, '--prompt', prompt])
@@ -240,9 +239,10 @@ export class OrcaRuntime implements CoordinatorRuntime {
   async agents(projects: Project[], host: HostApi<'worker'>, main?: AgentSession, targets?: Promise<TargetInventory | undefined>) {
     return readAgents(host, args => this.list(args, readTimeout, args[0] !== 'orchestration'), projects, main, targets)
   }
-  private async runInbox(runId: string) {
+  private async runInbox(runId: string, coordinatorOnly = false) {
     // shortcut: Orca inbox has no pagination; scan the newest bounded window.
-    const result = await this.call(['orchestration', 'inbox', '--run', runId, '--limit', String(inboxLimit)], readTimeout)
+    const recipient = coordinatorOnly ? ['--terminal', `run:${runId}`] : ['--run', runId]
+    const result = await this.call(['orchestration', 'inbox', ...recipient, '--limit', String(inboxLimit)], readTimeout)
     if (!Array.isArray(result.messages) || result.messages.some((m: any) => !m || m.run_id !== runId)) fail('Orca 运行邮件无法核对')
     return result.messages as Record<string, any>[]
   }
@@ -341,7 +341,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
     if ((await this.projects(host)).some(p => p.id === ref.id)) fail('Orca 尚未确认移除，工作间记录保留')
   }
   async nativeReceipt(runId: string, delivery: Delivery) {
-    const matches = (await this.runInbox(runId)).filter(message => sentMessage(message, runId, delivery))
+    const matches = (await this.runInbox(runId, true)).filter(message => sentMessage(message, runId, delivery))
     // Absence in the bounded inbox never authorizes another send.
     return matches.length === 1 ? { messageId: matches[0].id as string } : undefined
   }

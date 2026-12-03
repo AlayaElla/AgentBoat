@@ -133,6 +133,7 @@ test('native receipts verify sender, Run, recipient, thread and exact body witho
   assert.deepEqual(await runtime.send('run_project', delivery, true), { messageId: message.id, requestId: 'native-request' })
   assert.ok(commands[0].includes('--thread-id')); assert.ok(commands[0].includes('handoff'))
   assert.deepEqual(await runtime.nativeReceipt('run_project', delivery), { messageId: message.id })
+  assert.deepEqual(commands.at(-1)!.slice(0, 4), ['orchestration', 'inbox', '--terminal', 'run:run_project'])
   for (const changed of [{ from_handle: 'plugin:other' }, { to_handle: 'run:other' }, { thread_id: 'other' }, { body: '截断原话' }, { type: 'status' }]) {
     messages = [{ ...message, ...changed }]
     assert.equal(await runtime.nativeReceipt('run_project', delivery), undefined)
