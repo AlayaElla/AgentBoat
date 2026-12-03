@@ -366,7 +366,7 @@ test('feedback returns the committed snapshot without waiting for delivery or se
     const saved = await coordinator.store.get('p1')
     assert.deepEqual(saved.deliveries.map(d => [d.state, d.targetRunId, d.requestId]), [['sent', 'run_fake', 'fixture-send']])
     assert.deepEqual(sends.map(s => s.run), ['run_fake'])
-    assert.ok(sends[0].body.includes(`[项目 p1 / 任务 task-1]\n项目首页\n首页布局 · 第 1 版\n验收通过：passed\n通过留言：${note}`))
+    assert.ok(sends[0].body.includes(`[项目 p1 / 任务 task-1]\n项目首页\n首页布局\n验收通过\n通过留言：${note}`))
   } finally {release();await coordinator.flush('p1');coordinator.stop();await worker.deactivate()}
 })
 
@@ -2009,7 +2009,8 @@ test('waiting on an existing review or decision adds no action or notice, while 
     assert.equal(reviewWait.phase, 'paused'); assert.equal(reviewWait.progress, reviewProgress)
     assert.equal(reviewWait.blockedRevision, undefined)
     assert.equal(sends.length, 1); assert.match(sends[0].body, /请用户验收.*首页布局/)
-    assert.equal(feishu.length, 1); assert.match(feishu[0], /首页布局.*第 1 版/)
+    assert.equal(feishu.length, 1); assert.match(feishu[0], /首页布局\n/)
+    assert.equal(/第 \d+ 版/.test(feishu[0]), false)
 
     await submit('p2', { id: 'choose', title: '选择风格', goal: '确定首页风格', phase: 'working',
       decisions: [{ id: 'style', question: '首页采用哪种风格？' }] }, 'decision')

@@ -102,7 +102,7 @@ export function notifyFeishu(before: Project, after: Project, config: import('./
       ...(n.presentation && { presentation: n.presentation.version }) } : undefined
     const artifacts = n.presentation?.artifacts ?? (a ? n.task.artifacts.filter(x => a.artifactIds.includes(x.id)) : n.task.artifacts)
     const details = d ? `${d.question}\n${d.options.map((o, i) => `${i + 1}. ${o}`).join('\n')}\n回复此提醒：选项编号、完整选项或「决定：你的决定」。`
-      : a ? `${a.title} · 第 ${a.revision} 版\n${a.details}\n回复此提醒：「通过」或「修改：具体意见」。` : n.action
+      : a ? `${a.title}\n${a.details}\n回复此提醒：「通过」或「修改：具体意见」。` : n.action
     for (const chatId of config.chatIds) {
       const id = `feishu:${fingerprint([config.appId, chatId, n.key])}`
       if (!after.deliveries.some(x => x.id === id)) after.deliveries.push({ id, subject: `${after.ref.name} · ${n.task.title}`,

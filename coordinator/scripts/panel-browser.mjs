@@ -525,7 +525,8 @@ try {
     await home();
     const latest = await openReview();
     const card = latest.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
-    await card.getByText('第 2 版', { exact: true }).waitFor();
+    await card.getByRole('heading', { name: '成果 a1', exact: true }).waitFor();
+    assert.equal(await card.getByText(/^第 \d+ 版$/).count(), 0);
     await card.getByRole('button', { name: '需要修改', exact: true }).click();
     assert.equal(await card.getByRole('textbox', { name: '修改意见' }).inputValue(), '');
     assert.equal(await card.getByText('旧版.txt', { exact: true }).count(), 0);
@@ -1114,13 +1115,18 @@ try {
   await test('reopening an inline review uses the overview until the current task arrives', async () => {
     await openReview();
     await row('页面交付').click();
-    await page.evaluate(() => { fixture.delayProject = 'p1'; fixture.prune(); });
+    await page.evaluate(() => {
+      fixture.delayProject = 'p1';
+      fixture.prune();
+      fixture.project.tasks[0].acceptance[0].details = '打开新提交的成果';
+    });
     await row('页面交付').click();
     const body = rail().locator('.irow.open .irow-b');
     await body.getByText('成果 a1', { exact: true }).waitFor();
     assert.equal(await body.getByRole('button').count(), 0);
     await page.evaluate(() => fixture.finishRead());
-    await body.getByText('第 2 版', { exact: true }).waitFor();
+    await body.getByText('打开新提交的成果', { exact: true }).waitFor();
+    assert.equal(await body.getByText(/^第 \d+ 版$/).count(), 0);
     await row('页面交付').click();
   });
   await setup({ inboxBatch: true, width: 400 });

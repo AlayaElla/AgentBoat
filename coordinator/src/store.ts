@@ -448,7 +448,7 @@ function applyFeedback(project: Project, tasks: Task[], items: unknown, source?:
         if (input.fingerprint !== undefined && input.fingerprint !== item.fingerprint) fail('验收内容已更新')
         if (!['passed', 'changes_requested', 'discarded'].includes(input.result)) fail('验收结论不正确')
         if (input.result === 'changes_requested' && !note) fail('请填写需要修改的内容')
-        return { task, item, note, discarded, result: input.result as string, subject: input.result === 'passed' ? '验收通过' : '需要修改', title: `${item.title} · 第 ${item.revision} 版`, revision: item.revision, attachments: input.attachments as FeedbackAttachment[] | undefined }
+        return { task, item, note, discarded, result: input.result as string, subject: input.result === 'passed' ? '验收通过' : '需要修改', title: item.title, revision: item.revision, attachments: input.attachments as FeedbackAttachment[] | undefined }
       }
       if (input.kind !== 'decision') fail('反馈类型不正确')
       const item = task.decisions.find(x => x.id === input.itemId)
@@ -485,14 +485,14 @@ function applyFeedback(project: Project, tasks: Task[], items: unknown, source?:
   const windows = process.platform === 'win32'
   const quote = (arg: string) => "'" + (windows ? arg.replace(/['‘’‚‛]/g, "$&$&") : arg.replaceAll("'", "'\\''")) + "'"
   const body = reported.map(v => {
-    const result = v.item ? (v.discarded ? '已丢弃' : v.subject + '：' + v.result) + '\n' : ''
+    const result = v.item ? (v.discarded ? '已丢弃' : 'status' in v.item ? v.subject : v.subject + '：' + v.result) + '\n' : ''
     const note = v.item && 'status' in v.item && v.result === 'passed' && v.note ? `通过留言：${v.note}` : v.note
     const questions = v.item && 'orcaQuestions' in v.item && v.item.orcaQuestions?.map(q => `- ${q.runId} / ${q.id} / ${q.from}`).join('\n')
     const followUp = questions ? `\n决定 ${v.item!.id} 的原 Orca 问题\n${questions}\n由项目主会话用 reply-decision 回送已保存的结论与补充说明。` : ''
     const decision = v.item && 'question' in v.item
     let attachments = ''
     if (v.attachments?.length) {
-      attachments = `\n\n${decision ? '决定' : '验收'} ${v.item!.id} · 第 ${v.revision} 版的附件（任务详情 → 记录）\n` + v.attachments.map(f => `- ${f.name}（${f.id}）`).join('\n')
+      attachments = `\n\n${decision ? '决定' : '验收'} ${v.item!.id} 的附件（任务详情 → 记录）\n` + v.attachments.map(f => `- ${f.name}（${f.id}）`).join('\n')
       if (client) {
         const args = [project.ref.id, v.task.id, v.item!.id, String(v.revision), v.attachments[0].id].map(quote).join(' ')
         attachments += `\n\n项目主会话可在自己的 Orca 会话中执行以下${windows ? ' PowerShell' : ''}命令获取附件位置。${v.attachments.length > 1 ? '其余附件请换用上方对应编号。' : ''}\nnode ${quote(client.split(path.sep).join('/'))} feedback-file ${args}${decision ? ' --decision' : ''}`

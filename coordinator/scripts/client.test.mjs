@@ -163,8 +163,8 @@ syncBuiltinESMExports();`);
     assert.ok(updated.startsWith(original + '\r\n\r\n' + start));
     assert.ok(replaced.startsWith(prefix + start) && replaced.endsWith(end + suffix));
     assert.doesNotMatch(replaced, /旧角色卡/);
-    assert.match(replaced, /先读 `\$agentboat-workspace`/);
-    assert.match(replaced, /你是工作间管理员/);
+    assert.equal(replaced.slice(prefix.length, -suffix.length),
+      [start, '先读 `$agentboat-workspace`，用 `main-read` 核对当前绑定。', end].join('\r\n'));
     call(first);
     assert.equal(readFileSync(claude, 'utf8'), updated);
     assert.equal(readFileSync(agents, 'utf8'), replaced);
@@ -173,8 +173,7 @@ syncBuiltinESMExports();`);
     assert.deepEqual(readdirSync(next).sort(), ['AGENTS.md', 'CLAUDE.md']);
     for (const name of readdirSync(next)) {
       const card = readFileSync(path.join(next, name), 'utf8');
-      assert.equal(card.split(start).length, 2);
-      assert.match(card, /用 `client\.mjs message`.*转给该项目主会话并跟进/);
+      assert.equal(card, [start, '先读 `$agentboat-workspace`，用 `main-read` 核对当前绑定。', end, ''].join('\n'));
     }
     assert.equal(readFileSync(claude, 'utf8'), updated);
     assert.equal(readFileSync(agents, 'utf8'), replaced);

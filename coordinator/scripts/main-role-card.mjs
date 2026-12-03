@@ -16,7 +16,6 @@ export function readRoleCard(role) {
 export function writeMainRoleCards(directory) {
   if (typeof directory !== 'string' || !path.isAbsolute(directory)) throw Error('绑定回执缺少工作间主会话的绝对目录');
   const root = realpathSync(directory);
-  const card = readRoleCard('workspace-main');
 
   const updates = ['CLAUDE.md', 'AGENTS.md'].flatMap(name => {
     const file = path.join(root, name);
@@ -27,7 +26,7 @@ export function writeMainRoleCards(directory) {
     const bom = original.startsWith('\uFEFF') ? '\uFEFF' : '';
     const content = original.slice(bom.length);
     const eol = content.match(/\r?\n/)?.[0] ?? '\n';
-    const block = [start, '先读 `$agentboat-workspace`，用 `main-read` 核对当前绑定。', '', card, end].join(eol);
+    const block = [start, '先读 `$agentboat-workspace`，用 `main-read` 核对当前绑定。', end].join(eol);
     const markers = [...content.matchAll(/^<!-- AgentBoat:workspace-role:(start|end) -->(?=\r?$)/gm)];
     if (markers.length && (markers.length !== 2 || markers[0][1] !== 'start' || markers[1][1] !== 'end')) throw Error(`${name} 的角色卡标记不成对，请核对后再试`);
     const next = markers.length

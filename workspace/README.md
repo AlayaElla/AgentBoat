@@ -15,17 +15,15 @@ node workspace/workspace.mjs templates
 
 确认代理所在环境的 PATH 可运行 Node.js 22 或更新版本。使用 Codex 时，在 CLI 输入 `/hooks`，信任 AgentBoat 的 `SessionStart`、`UserPromptSubmit`、`PreToolUse` 和 `Stop`。Antigravity 使用 `agentboat-project-lead` 的 `PreInvocation`。角色文字更新通过稳定入口读取；只有 hook 登记缺失或变更时，才需在设置页确认补装或修复，并核对受影响的 Codex hook 信任。 [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks) [Antigravity hooks 文档](https://antigravity.google/docs/hooks)
 
-从 v0.1.45 升到 v0.1.46 后，在 Windows 打开「工作间 → 设置 → 主 agent」，核对 Codex 用户目录，在「修复本机设置」点「确认修复」。Codex 的 AgentBoat `PreToolUse` 超时改为 10 秒。在 Codex 的 `/hooks` 中确认该条变更，再重新打开或恢复会话。 [Codex hook 信任说明](https://learn.chatgpt.com/docs/hooks)
-
 新建主会话和面板接管由插件发开场提示和一次性凭据。绑定后，工作间转话自带项目协作提示。直接发给项目主会话的普通请求由 Codex 和 Antigravity 的 hooks 按已绑定的会话补充角色说明，Codex 在恢复时也通过 `SessionStart` 读取项目摘要。两种路径都用原项目编号和已有 Run 继续。
 
-已绑定会话在下一次对应的请求或角色提示事件读取当前规则。工作间 bot 目录内的角色卡在再次绑定时写入，日常按其中指引读取已刷新的 skill。新派工随正文传达规则，仍在执行的 worker 由项目主会话补发。
+已绑定会话在下一次对应的请求或角色提示事件读取当前规则。工作间会话目录的角色入口指向工作间 skill。新派工随正文传达规则，仍在执行的 worker 由项目主会话转达相关变更。
 
 工作间管理员应逐条运行获准的管理和只读命令。需要 stdin 时可用 Bash 的输入重定向或 PowerShell 的 `Get-Content -Raw … | node …`。项目主会话用 `client.mjs submit` 登记成果，并在对应任务的 `executions` 里保留 Orca Run、任务和派工编号。
 
 插件核对最近 24 小时内的 Orca 问题和已完成执行回报。回报超过 30 分钟仍未登记，先提醒项目主会话一次；首次提醒后过 2 小时仍待处理，再提醒工作间主 agent。原生问题直接送项目主会话，仍待回复时按现有时限升级。命令行总览可核对这些邮件。项目主会话登记的待决定、受阻和待验收事项进入「等你处理」。
 
-`AGENTBOAT_HOME` 默认 `~/.agentboat`；init 保留已有模板和记忆，不覆盖定制。目录有 templates、memory、projects（立项阶段日志）。记忆有独立 Git 仓库，脚本只暂存不提交；主人的明确内容和推断分开，外部工作间单独目录。旧 assignments、requests、projects/auto 和项目内 `.agentboat/assignments/` 的原文、回执及成果引用原样保留。所有来源与日志可能含用户原话，按本机私有资料保管，不放凭据。
+`AGENTBOAT_HOME` 默认 `~/.agentboat`。这里保存模板、独立 Git 记忆库和立项阶段日志。初始化保留定制，记忆脚本只暂存。日志可能含用户原话，按本机私有资料保管。
 
 `client.mjs` 的命令和输入见 [桥接说明](../coordinator/skill/orca-project-coordinator/references/bridge.md)，其中代录主人结论用 `feedback`。工作间连接在插件「设置 → 工作间连接」中管理，`links-*` 命令见 [工作间连接](../coordinator/LINKS.md)。
 
@@ -58,7 +56,7 @@ source 可省略以沿用模板；kind=empty 建不存在的空目录并登记 f
 
 从同一个 AgentBoat 入口再运行 `node workspace/workspace.mjs create create.json`，沿用原文件的全部字段和 requestId。原文件遗失时，用 `$AGENTBOAT_HOME/projects/<requestId>.json` 的 `input` 对象还原。脚本按登记回执核对本机 repoId、目录和唯一项目。已经有人绑定主会话时，日志以 `already-bound` 收尾，记录当前 runId 和分工是否匹配模板，保留现有分工。
 
-尚未绑定且已完成显示名设置时，原请求只补缺少的分工，启动状态以 Worker 的接管记录和 Orca 启动回执为准。已在途时回读原会话；结果不明时返回 needs-inspection。若提示核对项目设置，在 Orca 确认原显示名；Git 项目也需核对工作树目录。旧立项日志已记启动、却没有原生接管证明时，先核对并绑定已有会话，再用原请求收尾。缺少登记回执时先在 Orca 核对原目录；已经登记的项目可用下文的主会话入口接手。同一请求并发运行时只有一份能执行。若进程意外退出且留下 `projects/<requestId>.lock`，核对锁内 PID 已退出后仅移除该锁，保留 JSON 日志。
+已在途时回读原会话。收到 `needs-inspection` 时，按回执在 Orca 核对原目录、登记和启动结果，再用同一请求继续。同一请求并发只执行一次。进程意外退出留下 `projects/<requestId>.lock` 时，核对锁内 PID 已退出后仅移除该锁。
 
 ## 项目 skill
 
@@ -104,11 +102,10 @@ orca orchestration worker-start --environment local --agent codex --worktree new
 
 ## 项目主会话自动启动
 
-工作间主 agent 用 `client.mjs message` 转话时，插件先保存原话和待投递记录。项目尚未绑定时，回执显示「项目还没有主会话，已排队」，脚本通过现有 Worker 的 `project.lead/startOnly` 启动。Worker 按项目已保存的主备设置或默认 `code` 模板调用 Orca，并统一维护接管状态。自动启动保留项目名、文件、Git 和已有分工。缺少工作间脚本目录时会先 `init`，保留已有模板和记忆。
+工作间主 agent 用 `client.mjs message` 保存用户原话。已绑定的项目通过 Orca 原生消息收件。尚未绑定时，插件排队并按项目主备设置或默认 `code` 模板启动项目主会话。
 
 回执 `autoLaunch` 给出项目名和状态；确认新启动时带会话 handle、模型、强度及启动方式。已有接管时返回原 handle；不确定状态先核对 Orca 原回执，不换编号重发。工作间主 agent 自己的目录不算项目，不在 `projects` 里，也不会自动开。远端项目和已绑定项目同样不会自动开。缺少工作区时，先在 Orca 准备工作区，排队的消息仍保留。
 
-不再生成 `projects/auto` 启动日志。只有没有原生接管记录的旧启动，才回读该项目最后一份数字编号日志；旧结果未确认时停止重发，不按经过时间猜测成功或退出。立项仍保留 `projects/<requestId>.json` 的必要阶段和原登记回执。脚本不会自动清理未知 agent；原生派工按 Orca 版本指南恢复，旧成果引用的文件原样保留。当前脚本是一次性 CLI，不做常驻轮询。
 
 ## 长期记忆
 

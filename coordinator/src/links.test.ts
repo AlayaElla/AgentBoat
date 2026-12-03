@@ -174,7 +174,7 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     assert.deepEqual(a.notices.map(([run]) => run).sort(), ['run_example', 'workspace-甲工作间'])
     assert.ok(a.notices.every(([, body]) => body.includes('主人在工作间 乙工作间 提交')))
     const projectNotice = a.notices.find(([run]) => run === 'run_example')![1]
-    assert.ok(projectNotice.includes(`[项目 p1 / 任务 ${review.id}]\n${review.title}\n${check.title} · 第 ${check.revision} 版\n验收通过：passed\n通过留言：${note}`))
+    assert.ok(projectNotice.includes(`[项目 p1 / 任务 ${review.id}]\n${review.title}\n${check.title}\n验收通过\n通过留言：${note}`))
     assert.ok(projectNotice.endsWith(roleReminder.project))
     assert.ok(!a.notices.find(([run]) => run === 'workspace-甲工作间')![1].includes('提醒：'))
     assert.ok((await a.c.store.get('p1')).deliveries.every(d => !d.body.includes('你是工作间管理员') && !d.body.includes('你是项目管理员')))

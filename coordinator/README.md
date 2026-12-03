@@ -16,9 +16,7 @@ Orca 右侧的工作间是 HTML 面板，首页只有「等你处理」和「组
 
 主 agent 页直接列出在线会话，点「设为主 agent」或「换成它」即发出接管；也可直接新开主 agent，候选代理与默认项取自目标工作区的 Orca 设置。项目的设计、代码和审查分工也可选择该项目工作区已启用的代理。等待时可取消或改选其他会话，旧凭据随即失效；10 分钟内未绑定会显示原因。目标会话仍须核对身份、创建自己的 Run、先 `main-bind --check` 再正式绑定，一次性凭据不会写入 skill。
 
-工作间的普通会话只绑定一个主 agent。通过「设置 → 主 agent → bot」选择本机 bot 和代理。绑定后在同一 bot 选择「切换代理」，新对话凭一次性命令接回已有 Run。收到明确的额度回执时，插件可自动换到可用代理，恢复时间已知时会在空闲后切回。切换期间插件暂存新消息，回执确认后继续交付。原对话及其收件箱仍可在 Orca 中查看。升级时，旧备用的历史和会话保留，已发出凭据的接管或正在交接的 Run 沿原流程完成。
-
-Orca 1.4.268 的 `bots.agentChoices` 提供 bot 代理候选，`agentSession.createSupport` 在所选 bot 的 `folder:<folderWorkspaceId>` 核对结构化对话支持。`bots.session.start` 接收 `{ botId, agent }`，返回独立对话的 `sessionId`。插件用 `bot chats --bot <id>` 核对归属，再向该会话地址发送并核对收件回执。Orca 宿主的 `bot-chat-session.ts` 会在 Home Chat 更换代理时关闭原会话，而 `bots.chat.reset` 还会丢弃原 Home 的未读 bot 请求，所以工作间使用独立对话。AgentBoat 的切换只影响工作间绑定。本机 1.4.268 的只读检查中，Antigravity、Claude、Codex、Grok 和 OpenCode 同时通过两项能力检查。候选随宿主和 bot 工作区变化，实际启动还取决于代理登录与额度。
+在「设置 → 主 agent → bot」选择本机 Bot 和代理。绑定后在同一 Bot 选择「切换代理」，新对话接回已有 Run。候选来自当前 Orca 和已选 Bot，能否启动取决于代理登录及额度。切换期间新消息暂存，回执确认后继续交付。原对话和收件箱可在 Orca 查看。
 
 ## 数据与归档
 
@@ -30,7 +28,7 @@ Orca 1.4.268 的 `bots.agentChoices` 提供 bot 代理候选，`agentSession.cre
 
 工作间和每个项目各保留最近 50 条接管记录，更早的先写入对应归档。面板显示当前保留的记录，agent 的常规读取只带最近 3 条和当前保留总数。工作间使用 `exports/workspace-<archive.id>.jsonl`，更换绑定时保留该角色的最近记录。工作间已发送的状态探测保留最近一次，正在等待回执的控制消息继续保留。`lead-history [projectId]` 查看最近记录，再加 `--end <previousEnd>` 按批查更早的记录。
 
-## 本地开发
+## 源码开发
 
 实时 agent 状态要求 Orca >=1.4.261，授权时新增「读取 agent 状态」和「读取工作区」；`workspace:write` 不包含读取权限。`workspace.agents` 按工作区调用宿主 `agents.list`，waiting/blocked 显示「需要你」、working 显示「工作中」、done 显示「已完成」。worker 监听 `agent.status.changed`，即使面板关闭也更新状态栏，60 秒兜底刷新；最多读取 256 个本机工作区、2000 条状态，截断会提示且状态栏数量带 `+`，已完成保留 24 小时。宿主每工作区最多返回 50 条且没有截断字段，达到 50 条时也显示数量不完整提示。
 
@@ -49,13 +47,6 @@ orca plugin validate plugin --json
 
 更新前可用 `node scripts/release-evidence.mjs backup <仓库外的新目录>` 保存已安装版本、插件数据和项目快照。更新后用 `snapshot <同一目录> after` 和 `compare <同一目录> after` 核对所有项目。备份含本机连接信息，请保存在个人专用目录。
 
-Orca 1.4.256 在本机 Windows 的 plugin test/check 会错误拒绝其测试运行时的相对导入。可以用以下脚本将同一官方测试运行时与测试临时打包，不修改 Orca 安装文件：
-
-```powershell
-node scripts/test-local.mjs
-node scripts/panel-browser.mjs
-```
-
 无头面板检查使用 Playwright Core；通过 PLAYWRIGHT_MODULE 指向已安装的 index.mjs，BROWSER_EXECUTABLE 可指定 Chromium 或 Edge。检查只使用内存中的示例数据，不接触插件数据、真实项目或消息。
 
 ## 连接与反馈
@@ -66,6 +57,6 @@ node scripts/panel-browser.mjs
 
 ## 验收记录
 
-只有需要用户验收的成果进入待验收；普通问答无需建任务。成果有独立版本编号，验收项有稳定编号、版本与反馈历史；受影响项重开，其他通过项保留。执行完成和用户通过分别记录。源码、模拟事件测试、本地界面与真实飞书收信分别核验，未配置凭据时不声称通过真实飞书验证。
+主人明确提出的项目需求有可核对成果后，在原任务提交验收。普通问答、内部步骤和过程草稿无需开验收卡。当前验收显示本版关联的成果，旧版成果和结论可在任务详情查看。执行完成和用户验收分别记录。
 
 退回修改后，由执行者继续处理，任务记录显示“修改中”。新版本成果提交后，相关验收项重新进入待验收，并附上次修改意见；历史反馈继续保留。

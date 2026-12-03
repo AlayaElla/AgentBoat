@@ -4,7 +4,7 @@
 
 ## 备用接管
 
-项目主会话额度不足时，由已配置的备用按主人授权接管，沿用原有权限。只有一家可用 agent 时，告诉主人。工作间通过同一 bot 的代理切换接回原 Run，升级前已经发出接管凭据的工作间 Run 可完成下面的旧交接流程。
+项目主会话额度不足时，由已配置的备用按主人授权接管原 Run。工作间通过同一 bot 的代理切换接回原 Run。收到接管通知时，以该通知的一次性命令为准。
 备用平时待命。收到接管通知，先读插件记录，再在自己的会话执行通知中的 `lead-take`，接续原 Run 的收件箱和执行者。
 主用能继续工作时，执行通知中的 `lead-ready`。接管前的探测在 10 分钟内确认。备用已接管时，主用确认恢复后，备用用 `lead-handoff` 写明已做和剩余事项，主用用 `lead-resume` 接回。
 
@@ -44,8 +44,8 @@
 - 新建任务必填 id、title、goal、phase。更新同一 id 时，省略 title 或 goal 会保留原值。phase 取 working、blocked、paused、ready、completed。
 - `blocked` 用于需要用户另做一次操作的任务，提交后会生成受阻项。提交前用 `read` 核对已有待验收和待决定。仅等待同一个事项的后续任务用 `paused`，例如 `{"id":"integrate-car","phase":"paused","progress":"等待原任务 car-render 的验收 check-render（第 1 版）通过后继续接入。"}`。等待决定时同样写明原任务和决定编号。原任务保持能处理该事项的阶段，独立的用户操作仍可单独提交 `blocked`。
 - 任务中的 `artifacts`、`acceptance` 等按条目 id 合并，省略的条目保留。任务、验收和来源的编号保持不变。成果名称写清这是什么，新版本沿用名称、使用新 id，版本号写在 version。用原 id、url 和 version 可更正名称。问题变了用新的决定 id。登记执行者成果时，在对应任务的 executions 保留 Orca Run、任务和派工编号。
-- `executions` 只列本次确认回报的执行者（`runId`、`taskId`、`dispatchId`、`agent`）；普通进度省略它。插件逐条记录提交时间，未列出的旧执行记录及其证明时间保留。同一派工不能改身份。升级时，旧记录仅沿用已有 `submittedAt`，首次新提交前冻结旧证明，不使用 `updatedAt` 补时间。
-- CLI 的 `submit` 从 Worker 只取本次 requestId、输入指纹和提交摘要，原样重试返回原提交时间、Run、revision 和本次执行记录；后续进度不改原凭证。`submission.executions` 仅含本次显式登记的记录。旧 request 若缺少本次凭证会提示读回核对，保留原数据。
+- `executions` 只列本次确认回报的执行者（`runId`、`taskId`、`dispatchId`、`agent`）。普通进度省略该字段。各执行者的登记时间独立保存，同一派工使用原身份。
+- `submit` 回执含 requestId、原提交时间、Run、revision 和本次登记的执行记录。回执不明时按原编号读取；重放同一输入会返回原凭证。
 - 验收逐项显式填写本轮需打开核对的完整 `artifactIds`。同一验收编号更新时，这个数组整体替换原关联，「等你处理」按这份清单展示。比如在 `artifacts` 登记 `delivery-v2` 后，用 `{"id":"check-layout","title":"首页布局","details":"核对窄窗口中的主按钮","artifactIds":["delivery-v2"]}` 更新原验收。确需一起复核的既有成果可列入同一数组。提交后用 `read <projectId> --task <taskId>` 核对当前版本和清单。
 - 核对内容或关联成果变化会开启新一版。验收的 `revision`、`status`、`history` 由插件维护。此前用户结论在任务详情的「记录」中可查。此前已登记的成果仍可从任务详情的「成果」或 `read <projectId> --task <taskId> --full` 找到。
 - 决定的 `artifactIds` 选填，只能填写本任务已登记且未过期的成果编号。关联成果会在决定选项旁提供打开入口。给既有待决定项补关联时，保留任务阶段，`decisions` 只需提交 `{"id":"原决定编号","artifactIds":["成果编号"]}`。省略 `artifactIds` 保留原关联，传 `[]` 清除关联。问题、选项和答复方式沿用原记录。对方工作间需开放此项目的任务详情并允许代为处理，才能从同步的决定卡打开成果。
@@ -60,7 +60,6 @@
 - 项目主会话用 `orca orchestration inbox --run <Run> --json --full` 核对原问题、派工和原文，再读项目任务。沿用已有的同一决定编号。新事项用原 `msg_…` 作为稳定决定编号。用 `submit` 在对应 `decisions` 条目加 `"orcaQuestionId":"msg_…"`，保留问题、选项、补充背景和关联成果。首次登记时，问题原来的 Run、Orca task 和 dispatch 要与任务的 `executions` 对应。任务处于 `working` 或 `ready`，持有这张决定卡即可等待答复。
 - 成功的 `submission.decisionQuestionIds` 列出已关联的原问题。登记后可结束本轮，同一原问题重复登记沿用原卡。待决定期间固定展示的成果版本。已经有明确结论的同一决定可直接用已存答案回复新来的原问题。
 - 收到反馈通知后，用 `read <projectId> --task <taskId>` 核对决定编号、已存结论和备注，再在原 Run 的当前项目主会话运行 `reply-decision <projectId> <taskId> <decisionId>`。它用原生 `orca orchestration reply` 回送答案和备注，并逐条返回 `questionId`、`replyId` 和 `duplicate`。同一 Run 接管后由新协调者继续。若问题属于旧 Run，由该 Run 当前协调者处理。出现不同的已有答复或回执不明时，读原 Run 邮件核对，更改答案会被 Orca 拒绝。
-- Worker 仅返回指定决定的已存答案、最后一条反馈与原问题身份，先核对当前项目主会话和 Run；客户端仍逐条核对原生答复回执。CLI、Worker 和 Stop hook 应配套升级，缺少新接口时直接报错，不回退全项目读取或重发。可信旧 CLI 输出继续接受 `project.agent` 的原回执和已验证的局部赋值 wrapper，按原 Run、Task、Dispatch 及提交时序核对；有执行提交时间时优先用它。
 
 ## 代录用户结论
 
@@ -93,7 +92,7 @@
 
 ## 工作间主 agent
 
-- `main-bind [--check]`（stdin）：`{revision,requestId,runId,token}`，首次绑定可省 token。`--check` 只核实、不生效；通过后重读 `main-read`，用最新 revision 和新的 requestId 正式绑定。绑定成功后，脚本在当前会话目录更新 `CLAUDE.md` 和 `AGENTS.md` 的角色卡。回执有 `roleCardWarning` 时绑定已生效，解决文件问题后用原请求重试。
+- `main-bind [--check]`（stdin）：`{revision,requestId,runId,token}`，首次绑定可省 token。`--check` 只核实、不生效；通过后重读 `main-read`，用最新 revision 和新的 requestId 正式绑定。绑定成功后在当前会话目录的 `CLAUDE.md` 和 `AGENTS.md` 写入技能入口。回执有 `roleCardWarning` 时绑定已生效，解决文件问题后用原请求重试。
 - `message`：`{projectId,revision?,requestId,runId,text}`，runId 必须是已绑定的工作间主 agent Run。消息成为项目的 workspace-agent 来源。项目还没有主会话时，回执显示「项目还没有主会话，已排队」，脚本尝试自动开主会话，绑定后由插件投递；`autoLaunch` 给出状态、会话 handle 和启动参数，或没开成的原因。已排队的消息重试时保留原 requestId。
 - `project-lead-switch`（stdin）：`{projectId,revision,mode,handle?,agent?}`，revision 取 `project-lead` 回执的 `binding.revision`。已有会话用 `mode:"existing"` 和该项目在线列表里的 handle。新开用 `mode:"new"`，省略 agent 时使用 `leadAgents.primary`，也可从 `availableAgents` 选择本次启动的代理。取消用 `mode:"cancel"`。
 - 原主会话不可用、备用已稳定代管时，用 `mode:"promote"` 将当前在线备用转正，沿用原 Run 和收件箱。传入该备用 handle 的 `mode:"existing"` 也会转正。换成其他会话或新开主会话时，目标用 `project-lead-bind` 绑定新 Run，原 Run 收到切换通知。代管期间保存的备用偏好会在转正或切换后生效。
