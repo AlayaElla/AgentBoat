@@ -16,7 +16,7 @@ const decisionFile = feedbackFile && process.argv.length === 9 && process.argv[8
 if (feedbackFile && (process.argv.length !== 8 && !decisionFile || !/^[1-9]\d*$/.test(extra ?? '')))
   throw new Error('用法：feedback-file <项目编号> <任务编号> <事项编号> <版本> <附件编号> [--decision]');
 // Internal callers pass handler data on stdin. The workspace hook excludes option-prefixed commands.
-const internal = operation === '--workspace-request' && ['project.settings', 'project.lead', 'workspace.message', 'workspace.connections'].includes(argument) && !flag;
+const internal = operation === '--workspace-request' && ['project.settings', 'project.lead'].includes(argument) && !flag;
 const brief = operation === 'overview' && argument === '--brief';
 const readOptions = operation === 'read' ? parseArgs({ args: process.argv.slice(4), options: { full: { type: 'boolean' }, task: { type: 'string' } } }).values : {};
 if (operation === 'overview' && (argument && !brief || flag)) throw new Error('用法：node client.mjs overview [--brief]');

@@ -18,7 +18,7 @@ const rules = {
   orca: new Set(['status', 'search', 'skills get', 'skills list', 'project list', 'repo list', 'worktree ps', 'worktree list', 'terminal list', 'agent list', 'plugin list', 'plugin logs',
     ...['run-create', 'run-current', 'run-list', 'run-show', 'send', 'check', 'reply', 'inbox', 'task-create', 'task-list', 'task-update', 'worker-start', 'worker-list', 'worker-show', 'worker-read', 'worker-stop', 'worker-release', 'worker-abandon', 'worker-keep-open', 'request-show', 'dispatch-show', 'dispatch', 'ask', 'gate-list', 'gate-resolve'].map(op => 'orchestration ' + op)]),
   scripts: new Map([
-    [path.join(workspaceDir, 'workspace.mjs'), new Set(['init', 'templates', 'create', 'dispatch', 'remember'])],
+    [path.join(workspaceDir, 'workspace.mjs'), new Set(['init', 'templates', 'create', 'remember'])],
     [path.join(workspaceDir, 'project-skills.mjs'), new Set(['validate'])]
   ])
 };
