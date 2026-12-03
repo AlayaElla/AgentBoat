@@ -85,9 +85,10 @@ const runId = 'run_fixture', id = 'msg_question', from = 'dispatch:ctx_fixture';
 const answer = '方案乙', note = '保留原反馈。';
 const attachment = { id: '24778cb9-0028-4bbd-b12a-90dce6316d51', name: '补充.txt' };
 const withAttachment = process.env.TEST_REPLY === 'attachments';
+let runReads = 0;
 cp.execFileSync = (_exe, args, options) => {
   assert.equal(args.includes('--from'), false);
-  if (args[1] === 'run-current') return JSON.stringify({ok:true,result:{run:{id:runId,consumer_generation:2}}});
+  if (args[1] === 'run-current') { assert.equal(++runReads, 1); return JSON.stringify({ok:true,result:{run:{id:runId,consumer_generation:2}}}); }
   assert.deepEqual(args, ['orchestration', 'reply', '--run', runId, '--id', id, '--body-file', '-', '--environment', 'local', '--json', '--full']);
   assert.equal(options.input, answer + '\\n\\n备注\\n' + note + (withAttachment ?
     '\\n\\n附件 · 决定 direction · 第 1 版\\n- 补充.txt（' + attachment.id + '）\\n如需查看，请在原任务记录中打开，或请项目主会话核对。' : ''));
@@ -95,12 +96,12 @@ cp.execFileSync = (_exe, args, options) => {
   return JSON.stringify({ok:true,result:{duplicate:process.env.TEST_REPLY === 'replay',message:{ id:'msg_answer',thread_id:id,run_id:runId,from_handle:'run:'+runId,to_handle:from,body:options.input }}});
 };
 const reply = (handler, input) => {
-  assert.equal(handler,'project.agent');
-  assert.deepEqual(input,{operation:'read',projectId:'p1',taskId:'work'});
+  assert.equal(handler,'project.decisionReply');
+  assert.deepEqual(input,{projectId:'p1',taskId:'work',decisionId:'direction',caller:'orca_session_id:new-lead',runId});
   const expectedRun = process.env.TEST_REPLY === 'elsewhere' ? 'run_old' : runId;
-  return {ok:true,result:{result:{project:{runId},lead:{session:{handle:'orca_session_id:new-lead'}},task:{decisions:[{
+  return {ok:true,result:{result:{projectId:'p1',taskId:'work',runId,decision:{
     id:'direction',answer,history:[{note,revision:1,...(withAttachment && { attachments: [attachment] })}],orcaQuestions:[{id,from,runId:expectedRun}]
-  }]}}}};
+  }}}};
 };
 syncBuiltinESMExports();`);
   const call = (mode = '') => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'reply-decision', 'p1', 'work', 'direction'],
@@ -227,25 +228,31 @@ test('submit emits the hook receipt only for the exact saved write and preserves
   const fixture = path.join(dir, 'orca-fixture.mjs'), input = path.join(dir, 'input.json');
   writeFixture(fixture, `import {createHash} from 'node:crypto';
     const reply = (name, input) => {
+      if(name !== 'project.agent.submit') throw Error('expected compact submission');
+      if(process.env.TEST_RECEIPT === 'old-worker') return {ok:false,error:{message:'未知的 AgentBoat 请求'}};
       const raw = JSON.stringify(input);
       const fingerprint=process.env.TEST_UNMATCHED?'wrong':createHash('sha256').update(raw).digest('hex');
-      const archived=!!process.env.TEST_ARCHIVED, task={...input.task,acceptance:archived?[]:[{status:'pending'}]};
-      return {ok:true,result:{result:{submitted:archived?{id:task.id,phase:task.phase,submittedAt:task.submittedAt,executions:task.executions,pendingAcceptance:false,pendingDecision:false}:undefined,project:{
+      const archived=!!process.env.TEST_ARCHIVED, task={...input.task,runId:'run_self',revision:2,pendingAcceptance:!archived,pendingDecision:false,decisionQuestionIds:[]};
+      if(process.env.TEST_RECEIPT === 'wrong-run') task.runId='other';
+      if(process.env.TEST_RECEIPT === 'wrong-revision') task.revision++;
+      return {ok:true,result:{result:{submitted:task,project:{
         ref:{id:input.projectId},revision:2,runId:'run_self',archive:archived?{last:{revision:2,tasks:1}}:undefined,
-        tasks:archived?[]:[task],requests:[{id:input.requestId,fingerprint}]
+        requests:[{id:input.requestId,fingerprint}]
       }}}};
     };`);
   const submittedAt = '2026-12-03T02:03:04.000Z', executions = [{ runId: 'run_self', taskId: 'orca-task', dispatchId: 'ctx_task', agent: 'codex' }];
   writeFileSync(input, JSON.stringify({ projectId: 'p1', revision: 1, runId: 'run_self', requestId: 'one', task: { id: 't1', phase: 'ready', submittedAt, executions } }));
   try {
-    const call = (unmatched, archived = false) => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'submit', input], {
-      encoding: 'utf8', windowsHide: true, stdio: ['ignore','pipe','pipe'], env: { ...process.env, TEST_UNMATCHED: unmatched ? '1' : '', TEST_ARCHIVED: archived ? '1' : '' }
+    const call = (unmatched, archived = false, mode = '') => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'submit', input], {
+      encoding: 'utf8', windowsHide: true, stdio: ['ignore','pipe','pipe'], env: { ...process.env, TEST_UNMATCHED: unmatched ? '1' : '', TEST_ARCHIVED: archived ? '1' : '', TEST_RECEIPT: mode }
     });
     const raw = call(false), reply = JSON.parse(raw);
     assert.match(raw, /^\{"submission":\{[^\n]+?\},"ok":true,/);
     assert.deepEqual(reply.submission, { projectId: 'p1', runId: 'run_self', revision: 2, requestId: 'one', taskId: 't1', phase: 'ready', submittedAt, executions, pendingAcceptance: true, pendingDecision: false });
     assert.deepEqual(reply.result.result.project, { ref: { id: 'p1' }, revision: 2, runId: 'run_self' });
     assert.throws(() => call(true), e => e.status === 1 && !e.stdout && /^[^\n]*read "p1" --task "t1"[^\n]*\n$/.test(e.stderr));
+    for (const mode of ['wrong-run', 'wrong-revision']) assert.throws(() => call(false, false, mode), e => e.status === 1 && !e.stdout && /提交回执待核对/.test(e.stderr));
+    assert.throws(() => call(false, false, 'old-worker'), e => e.status === 1 && !e.stdout && /未知的 AgentBoat 请求/.test(e.stderr));
     const archived = JSON.parse(call(false, true));
     assert.deepEqual(archived.submission, { ...reply.submission, pendingAcceptance: false });
     assert.equal(archived.result.result.submitted, undefined);

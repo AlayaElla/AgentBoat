@@ -312,6 +312,16 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       return stop(false, 'codex_project');
     };
     assert.equal(replay(), undefined, 'actual single-shell wrapper and complete persisted receipt');
+    const upgraded = structuredClone(persisted);
+    upgraded.result.name = 'project.agent.submit';
+    upgraded.submission.executions[0].submittedAt = upgraded.submission.submittedAt;
+    assert.equal(replay(execSubmit, execReceipt(upgraded)), undefined, 'paired client and hook accept the compact handler');
+    const progressOnly = structuredClone(upgraded);
+    progressOnly.submission.executions = [];
+    assert.equal(replay(execSubmit, execReceipt(progressOnly)), 'block', 'same business task progress does not acknowledge A');
+    const oldExecution = structuredClone(upgraded);
+    oldExecution.submission.executions[0].submittedAt = '2026-11-18T23:59:00.000Z';
+    assert.equal(replay(execSubmit, execReceipt(oldExecution)), 'block', 'a newer task timestamp cannot advance a retained execution proof');
     const assignedInput = `const r=await tools.exec_command({cmd:${JSON.stringify(`node "${client}" submit fixture.json`)},max_output_tokens:1600});text(r.output);`;
     const assignedCall = input => rollout({ ...execSubmit.payload, input });
     assert.equal(replay(assignedCall(assignedInput)), undefined, 'literal assignment and output of the same shell result');

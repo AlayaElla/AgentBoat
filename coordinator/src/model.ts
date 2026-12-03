@@ -24,12 +24,15 @@ interface Decision {
 export interface Task {
   id: string; title: string; goal: string; progress: string
   phase: 'working' | 'ready' | 'completed' | 'blocked' | 'paused'
-  executions: { runId: string; taskId: string; dispatchId: string; agent: string }[]
+  executions: { runId: string; taskId: string; dispatchId: string; agent: string; submittedAt?: string }[]
   artifacts: Artifact[]; acceptance: Acceptance[]; decisions: Decision[]; sourceIds: string[]
   updatedAt: string
   blockedRevision?: number
   blockedStatus?: 'replied' | 'discarded'
   submittedAt?: string
+}
+export interface TaskSubmission extends Pick<Task, 'id' | 'phase' | 'submittedAt' | 'executions'> {
+  runId: string; revision: number; pendingAcceptance: boolean; pendingDecision: boolean; decisionQuestionIds: string[]
 }
 export interface SourceEvent {
   id: string; source: string; sourceId: string; threadId: string; chatId: string
@@ -75,7 +78,7 @@ export interface Project {
   updatedAt?: string
   archive?: { id: string; start: number; end: number; taskCount?: number; last?: { revision: number; tasks: number; events: number; deliveries: number; requests: number; history: number } }
   roles: Record<'design' | 'code' | 'review', string>
-  tasks: Task[]; events: SourceEvent[]; deliveries: Delivery[]; requests: { id: string; fingerprint: string }[]
+  tasks: Task[]; events: SourceEvent[]; deliveries: Delivery[]; requests: { id: string; fingerprint: string; submission?: TaskSubmission }[]
 }
 export interface ConnectionState { state: 'off' | 'connecting' | 'connected' | 'error'; message: string }
 export interface Snapshot {

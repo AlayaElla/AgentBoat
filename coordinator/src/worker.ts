@@ -1215,16 +1215,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (!task) fail(`项目 ${id} 中找不到任务 ${taskId}。`)
     return taskRead(project, task, input.full === true, project.tasks.some(t => t.id === taskId) ? undefined : '已归档')
   })
-  orca.panels.handle('project.agent', async (input, context) => {
+  async function recordAgent(input: import('orca').PluginRequests['project.agent']['input']) {
     const id = text(input.projectId, '项目编号', 200)
-    if (input.operation === 'read') {
-      const result = await snapshot(id)
-      if (input.taskId === undefined || !result.project) return result
-      const taskId = text(input.taskId, '任务编号', 200)
-      const task = await store.archive.task(result.project, taskId)
-      if (!task) return result
-      return { ...result, task, ...(!result.project.tasks.some(t => t.id === taskId) ? { archiveStatus: '已归档' as const } : {}) }
-    }
     const { ref, refs } = await projectEntry(id)
     await store.register(ref)
     if (!['bind', 'submit'].includes(input.operation)) fail('不支持的协作操作')
@@ -1235,7 +1227,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       return { itemId: text(d.id, '决定编号', 200), messageId }
     }) : []
     const authorize = links.length ? await projectLeadAuthorization(text(input.runId, 'Run 编号', 200), text(input.caller, '项目主会话', 500)) : undefined
-    const request = { id: text(input.requestId, '请求编号', 200), input, authorize }
+    const request: { id: string; input: typeof input; authorize: typeof authorize; submission?: import('./model').TaskSubmission } = { id: text(input.requestId, '请求编号', 200), input, authorize }
     let takeoverSession: AgentSession | undefined
     let activityChanged = input.operation === 'bind', progressOnly = false
     if (input.operation === 'bind') {
@@ -1286,6 +1278,11 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
           ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
           : false
         if (links.length) await linkWorkerQuestions(p, taskId, links)
+        const registered = new Set((task.executions ?? []).map((e: { dispatchId: string }) => e.dispatchId.trim()))
+        request.submission = { id: taskAfter.id, phase: taskAfter.phase, submittedAt: taskAfter.submittedAt,
+          runId: p.runId, revision: p.revision + 1, executions: taskAfter.executions.filter(e => registered.has(e.dispatchId)),
+          pendingAcceptance: taskAfter.acceptance.some(a => a.status === 'pending'), pendingDecision: taskAfter.decisions.some(d => d.answer === undefined),
+          decisionQuestionIds: links.map(q => q.messageId).filter(id => taskAfter.decisions.some(d => d.answer === undefined && d.orcaQuestions?.some(q => q.runId === p.runId && q.id === id))) }
         if (before) await notify(before, p)
       }
       rememberProjectCaller(p, input)
@@ -1294,6 +1291,37 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (progressOnly) projectChanged(id)
     else changed(id, activityChanged)
     if (written.deliveries.some(d => d.state === 'pending')) defer(id)
+    return { written, refs }
+  }
+  orca.panels.handle('project.agent.submit', async input => {
+    if (input.operation !== 'submit') fail('此入口仅用于提交任务')
+    const { written } = await recordAgent(input)
+    const proof = written.requests.find(r => r.id === input.requestId!.trim())
+    if (!proof?.submission) fail('旧提交缺少本次回执，请读取原任务核对；原记录已保留')
+    const { revision, runId } = proof.submission
+    return { project: { ref: written.ref, revision, runId, requests: [{ id: proof.id, fingerprint: proof.fingerprint }] }, submitted: proof.submission }
+  })
+  orca.panels.handle('project.decisionReply', async input => {
+    const id = text(input.projectId, '项目编号', 200), taskId = text(input.taskId, '任务编号', 200), decisionId = text(input.decisionId, '决定编号', 200)
+    const authorize = await projectLeadAuthorization(text(input.runId, 'Run 编号', 200), text(input.caller, '项目主会话', 500))
+    const { project } = await projectRecord(id)
+    authorize(project)
+    const task = await store.archive.storedTask(project, taskId), decision = task?.decisions.find(d => d.id === decisionId)
+    if (decision?.answer === undefined || !decision.orcaQuestions?.length) fail('没有可回送的已入账决定')
+    return { projectId: id, taskId, runId: project.runId, decision: { id: decision.id, answer: decision.answer,
+      history: decision.history.slice(-1), orcaQuestions: decision.orcaQuestions } }
+  })
+  orca.panels.handle('project.agent', async (input, context) => {
+    const id = text(input.projectId, '项目编号', 200)
+    if (input.operation === 'read') {
+      const result = await snapshot(id)
+      if (input.taskId === undefined || !result.project) return result
+      const taskId = text(input.taskId, '任务编号', 200)
+      const task = await store.archive.task(result.project, taskId)
+      if (!task) return result
+      return { ...result, task, ...(!result.project.tasks.some(t => t.id === taskId) ? { archiveStatus: '已归档' as const } : {}) }
+    }
+    const { written, refs } = await recordAgent(input)
     const result = input.operation === 'submit' && context.panel.id === 'orca-cli'
       ? { projects: refs, project: projectView(written) } : await snapshot(id, written)
     if (input.operation === 'bind') deferBackupCheck()

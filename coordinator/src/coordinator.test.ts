@@ -225,6 +225,7 @@ test('report registration needs exact native identity, successful submit time or
   for (const at of [99, undefined, NaN, Infinity]) assert.equal(reportSubmitted(report, { ...submission, at }), false)
   for (const executions of [undefined, [], {}, [null]]) assert.equal(reportSubmitted(report, { ...submission, executions } as any), false)
   const p = fresh(refs[0]); submitTask(p, { ...deliverable, executions: [execution] })
+  delete p.tasks[0].executions[0].submittedAt // Legacy records have only the task timestamp.
   p.tasks[0].submittedAt = new Date(99).toISOString(); p.tasks[0].updatedAt = new Date(101).toISOString()
   assert.equal(reportSubmitted(report, projectSubmissions(p)[0]), false)
   delete p.tasks[0].submittedAt
@@ -304,10 +305,10 @@ test('Run mail first reminds the project and escalates once after two hours unle
     assert.equal(sent.length, 2)
     const saved = await coordinator.store.get('p1')
     const task = saved.tasks.find(t => t.id === 'worker-task')!, report = workerReport(raw)!
-    task.submittedAt = new Date(report.at! - 1000).toISOString()
+    task.executions[0].submittedAt = new Date(report.at! - 1000).toISOString()
     task.updatedAt = new Date(report.at! + 1000).toISOString()
     assert.ok(!projectSubmissions(saved).some(proof => reportSubmitted(report, proof)))
-    task.submittedAt = new Date(report.at! + 1000).toISOString()
+    task.executions[0].submittedAt = new Date(report.at! + 1000).toISOString()
     assert.ok(projectSubmissions(saved).some(proof => reportSubmitted(report, proof)))
     task.executions[0].taskId = 'unrelated'
     assert.ok(!projectSubmissions(saved).some(proof => reportSubmitted(report, proof)))
@@ -358,7 +359,7 @@ test('feedback returns the committed snapshot without waiting for delivery or se
     release(); await coordinator.flush('p1')
     const replay = await worker.request('project.feedback', input)
     assert.equal(replay.project!.runId, 'run_fake')
-    assert.deepEqual(replay.project!.tasks[0].executions, executions)
+    assert.deepEqual(replay.project!.tasks[0].executions, project.tasks[0].executions)
     assert.equal(replay.project!.tasks[0].acceptance[0].status, 'passed')
     assert.deepEqual(replay.project!.tasks[0].acceptance[0].history, check.history)
     await coordinator.flush('p1')
@@ -1860,6 +1861,7 @@ test('an original business ask has one attention card and card or chat answers r
     await assert.rejects(() => submit('perm', 'permit', permission.id), /找不到待答复的 Orca 原业务问题/)
     await assert.rejects(() => submit('blocked', 'card', first.id, 'blocked'), /能直接答复/)
     await submit('first', 'card', first.id)
+    assert.deepEqual((await state()).requests.find(r => r.id === 'first')?.submission?.decisionQuestionIds, [first.id])
     await submit('same', 'card', first.id)
     await assert.rejects(() => submit('duplicate', 'copy', first.id), /已关联其他任务或决定/)
     await c.refreshQuestions()

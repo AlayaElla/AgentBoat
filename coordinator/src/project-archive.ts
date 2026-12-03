@@ -37,7 +37,7 @@ function oldProbes(p: Owner) {
 export const needsLeadCompaction = (p: Owner) => (p.backup?.history.length ?? 0) > recentLeadHistory || oldProbes(p).length > 0
 
 export class ProjectArchive {
-  private indexes = new Map<string, { end: number; proofs: Map<string, string>; taskIds: Set<string>; sourceOwners: Set<string>; questionSources: Set<string> }>()
+  private indexes = new Map<string, { end: number; proofs: Map<string, Project['requests'][number]>; taskIds: Set<string>; sourceOwners: Set<string>; questionSources: Set<string> }>()
   private submissions = new Map<string, { end: number; read: Promise<Submissions> }>()
   constructor(private directory: string) {}
 
@@ -81,10 +81,10 @@ export class ProjectArchive {
   private async index(p: Project) {
     if (!p.archive) return
     const head = p.archive
-    const index = this.indexes.get(head.id) ?? { end: 0, proofs: new Map<string, string>(), taskIds: new Set<string>(), sourceOwners: new Set<string>(), questionSources: new Set<string>() }
+    const index = this.indexes.get(head.id) ?? { end: 0, proofs: new Map<string, Project['requests'][number]>(), taskIds: new Set<string>(), sourceOwners: new Set<string>(), questionSources: new Set<string>() }
     if (index.end !== head.end) {
       for await (const { batch } of this.batches(p, index.end)) {
-        for (const r of batch.requests) index.proofs.set(r.id, r.fingerprint)
+        for (const r of batch.requests) if (!index.proofs.has(r.id)) index.proofs.set(r.id, r)
         for (const t of batch.tasks ?? []) index.taskIds.add(t.id)
         for (const e of batch.events ?? []) {
           if (e.taskId) index.sourceOwners.add(e.taskId)
@@ -98,8 +98,7 @@ export class ProjectArchive {
   }
 
   async receipt(p: Project, id: string) {
-    const fingerprint = (await this.index(p))?.proofs.get(id)
-    return fingerprint && { id, fingerprint }
+    return (await this.index(p))?.proofs.get(id)
   }
 
   async archivedQuestions(p: Project) { return (await this.index(p))?.questionSources }

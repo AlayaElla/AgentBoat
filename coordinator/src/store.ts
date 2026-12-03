@@ -229,7 +229,7 @@ export class ProjectStore {
     return result
   }
   async mutate(id: string, expected: number | undefined, fn: (project: Project) => void | Promise<void>,
-    request?: { id: string; input: unknown; authorize?: (project: Project) => void },
+    request?: { id: string; input: unknown; authorize?: (project: Project) => void; submission?: import('./model').TaskSubmission },
     options: { deliveryOnly?: boolean } = {}): Promise<Project> {
     return this.serial(async () => {
       const project = await this.get(id)
@@ -252,7 +252,7 @@ export class ProjectStore {
         project.revision++
         project.updatedAt = new Date().toISOString()
       }
-      if (request) project.requests.push({ id: request.id, fingerprint: hash! })
+      if (request) project.requests.push({ id: request.id, fingerprint: hash!, ...(request.submission && { submission: request.submission }) })
       await this.archive.compactLead(project)
       await this.archive.compact(project)
       await this.storage.set(`project:${id}`, project as any)
@@ -285,6 +285,8 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   const phase = input.phase
   if (!['working', 'ready', 'completed', 'blocked', 'paused'].includes(phase)) fail('任务阶段不正确')
   const task: Task = old ? structuredClone(old) : { id, title: '', goal: '', progress: '', phase, executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '' }
+  // Freeze legacy proof before a progress edit advances the task timestamp; an empty time stays unverified.
+  for (const execution of task.executions) execution.submittedAt ??= Number.isFinite(Date.parse(task.submittedAt ?? '')) ? task.submittedAt! : ''
   task.title = text(input.title === undefined ? old?.title : input.title, '任务标题', 200)
   task.goal = text(input.goal === undefined ? old?.goal : input.goal, '任务目标', 16000)
   task.progress = typeof input.progress === 'string' ? input.progress.slice(0, 16000) : task.progress
@@ -372,8 +374,12 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     else task.decisions.push({ id: did, question, options, ...(artifactIds && { artifactIds }), history: [], presentedAt: submittedAt, presentationRevision: project.revision + 1 })
   }
   for (const e of list(input.executions ?? [], '执行记录')) {
-    const execution = { runId: text(e.runId, 'Run 编号', 200), taskId: text(e.taskId, 'Orca 任务编号', 200), dispatchId: text(e.dispatchId, '派工编号', 200), agent: text(e.agent, '执行代理', 100) }
-    if (!task.executions.some(x => x.dispatchId === execution.dispatchId)) task.executions.push(execution)
+    const execution = { runId: text(e.runId, 'Run 编号', 200), taskId: text(e.taskId, 'Orca 任务编号', 200), dispatchId: text(e.dispatchId, '派工编号', 200), agent: text(e.agent, '执行代理', 100), submittedAt }
+    const previous = task.executions.find(x => x.dispatchId === execution.dispatchId)
+    if (previous) {
+      if (previous.runId !== execution.runId || previous.taskId !== execution.taskId || previous.agent !== execution.agent) fail('同一派工编号的执行身份不能更改')
+      previous.submittedAt = submittedAt
+    } else task.executions.push(execution)
   }
   for (const sourceId of strings(input.sourceIds ?? [], '来源编号')) {
     const event = project.events.find(x => x.id === sourceId)

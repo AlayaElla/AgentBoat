@@ -56,6 +56,12 @@ declare module 'orca' {
     'project.openArtifactFolder': { input: ProjectArtifactRef; output: { opened: boolean } }
     'project.agent': { input: { operation: 'read' | 'bind' | 'submit'; projectId: string; revision?: number; requestId?: string; runId?: string; caller?: string; currentRunId?: string; token?: string; task?: unknown; taskId?: string }; output: Snapshot & { task?: import('./model').Task; submitted?: Pick<import('./model').Task, 'id' | 'phase' | 'submittedAt' | 'executions'> & { pendingAcceptance: boolean; pendingDecision: boolean; decisionQuestionIds?: string[] }; archiveStatus?: '已归档' } }
     'project.agent.read': { input: { projectId: string; taskId?: string; full?: boolean }; output: import('./cli-projection.mjs').ProjectRead | import('./cli-projection.mjs').TaskRead | Snapshot }
+    'project.agent.submit': { input: PluginRequests['project.agent']['input'] & { operation: 'submit' }; output: {
+      project: Pick<Project, 'ref' | 'revision' | 'runId' | 'requests'>; submitted: import('./model').TaskSubmission
+    } }
+    'project.decisionReply': { input: { projectId: string; taskId: string; decisionId: string; runId: string; caller: string }; output: {
+      projectId: string; taskId: string; runId: string; decision: Pick<import('./model').Task['decisions'][number], 'id' | 'answer' | 'history' | 'orcaQuestions'>
+    } }
   }
   interface PluginPanelEvents { 'workspace.artifactProgress': import('./link-artifacts').ArtifactProgress; 'project.changed': { projectId: string }; 'workspace.agentsChanged': {}; 'workspace.inboxChanged': {}; 'panel.draftsChanged': {}; 'workspace.open': {} }
 }

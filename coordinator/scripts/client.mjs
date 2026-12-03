@@ -41,7 +41,7 @@ function readInput(file) {
 }
 const input = internal ? readInput(0) : history ? { projectId: historyProject, end: historyArgs.length ? Number(historyArgs[1]) : undefined } : leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
   ? { projectId: argument, taskId: readOptions.task, full: !!readOptions.full }
-  : replyDecision ? { operation: 'read', projectId: argument, taskId: flag }
+  : replyDecision ? { projectId: argument, taskId: flag, decisionId: taskId }
   : feedbackFile ? { projectId: argument, taskId: flag, itemId: taskId, itemRevision: Number(extra), attachmentId: process.argv[7], ...(decisionFile && { kind: 'decision' }) }
   : operation === 'project-lead' ? { projectId: argument }
   : operation === 'main-targets' || sourceList ? null
@@ -66,10 +66,10 @@ const delegatedFeedback = operation === 'feedback' && Object.hasOwn(input, 'id')
 const ownerFeedback = !delegatedFeedback && operation === 'feedback' && Object.hasOwn(input, 'ownerSource');
 const ownerRelay = operation === 'message' && Object.hasOwn(input, 'ownerDecision');
 const workerQuestion = operation === 'submit' && Array.isArray(input.task?.decisions) && input.task.decisions.some(d => d?.orcaQuestionId !== undefined);
-if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile || operation === 'worker-feedback') {
+if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile || operation === 'worker-feedback' || replyDecision) {
   if (!caller) throw new Error('请在收到反馈的 Orca 会话中执行此命令');
   input.caller = caller;
-  if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile) {
+  if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile || replyDecision) {
     const current = currentRun();
     if (!current.ok || !current.result?.run?.id) throw new Error('未确认当前主会话的 Run');
     input.runId = current.result.run.id;
@@ -85,7 +85,7 @@ if (leadAction && (!caller || !argument || !flag || extra || (operation === 'lea
 const name = internal ? argument : history ? 'lead.history' : leadAction ? 'lead.control' : operation === 'connections' || operation.startsWith('connection-') ? 'workspace.connections' : operation.startsWith('links-') ? 'workspace.links' : operation === 'projects' ? 'projects.list' : operation === 'overview' ? 'workspace.overview'
   : operation === 'feishu-reply' ? 'workspace.reply' : operation.startsWith('main-') ? 'workspace.agent' : operation === 'message' ? 'workspace.message' : delegatedFeedback ? 'workspace.linkFeedback' : operation === 'feedback' ? 'project.feedback' : feedbackFile ? 'project.locateFeedbackFile' : operation === 'worker-feedback' ? 'project.workerFeedback' : operation === 'project-lead' ? 'project.lead' : leadSwitch ? 'workspace.projectLead' : 'project.agent';
 const maintenance = ['hide', 'restore', 'delete'].includes(operation);
-const handler = operation === 'main-targets' ? 'workspace.agent.targets' : maintenance ? operation === 'delete' ? 'project.delete' : 'project.visibility' : name;
+const handler = replyDecision ? 'project.decisionReply' : operation === 'submit' ? 'project.agent.submit' : operation === 'main-targets' ? 'workspace.agent.targets' : maintenance ? operation === 'delete' ? 'project.delete' : 'project.visibility' : name;
 if (maintenance) { delete input.operation; if (operation !== 'delete') input.hidden = operation === 'hide'; }
 try {
   const projection = brief ? 'workspace.overview.brief' : operation === 'read' ? 'project.agent.read' : operation === 'message' ? 'workspace.message.receipt' : undefined;
@@ -133,9 +133,9 @@ try {
   if (!reply.ok) throw Object.assign(new Error(reply.error.message), reply.error);
   const success = reply.ok && reply.result?.ok !== false;
   if (replyDecision) {
-    const project = view?.project, decision = view?.task?.decisions?.find(d => d.id === taskId);
-    const run = caller && currentRun().result?.run;
-    if (!success || !run?.id || run.id !== project?.runId || view.lead?.session?.handle !== caller && view.lead?.backup?.handle !== caller)
+    const decision = view?.decision;
+    const runId = input.runId;
+    if (!success || !runId || runId !== view?.runId || view.projectId !== argument || view.taskId !== flag || decision?.id !== taskId)
       throw new Error('请在当前项目主会话的 Run 中回送决定');
     if (decision?.answer === undefined || !decision.orcaQuestions?.length) throw new Error('没有可回送的已入账决定');
     const feedback = decision.history.at(-1), note = feedback?.note;
@@ -143,7 +143,7 @@ try {
       feedback.attachments.map(f => `- ${f.name}（${f.id}）`).join('\n') + '\n如需查看，请在原任务记录中打开，或请项目主会话核对。' : '';
     const body = (decision.answer === null ? '此决定已撤下，请结束等待并与项目主会话核对。' : decision.answer) + (note ? `\n\n备注\n${note}` : '') + files;
     const replies = decision.orcaQuestions.map(q => {
-      if (q.runId !== run.id) return { questionId: q.id, runId: q.runId, error: '原问题在其他 Run，请由该 Run 当前协调者核对并回复' };
+      if (q.runId !== runId) return { questionId: q.id, runId: q.runId, error: '原问题在其他 Run，请由该 Run 当前协调者核对并回复' };
       try {
         const raw = execFileSync(executable, ['orchestration', 'reply', '--run', q.runId, '--id', q.id, '--body-file', '-', '--environment', 'local', '--json', '--full'],
           { input: body, encoding: 'utf8', windowsHide: true, env: profileEnv, timeout: 25000, maxBuffer: 1024 * 1024 });
@@ -165,9 +165,10 @@ try {
   let submission;
   if (operation === 'submit' && success) {
     const project = view?.project;
-    const task = project?.tasks?.find(t => t.id === input.task?.id) ?? view?.submitted ?? view?.task;
+    const task = view?.submitted;
     const fingerprint = createHash('sha256').update(JSON.stringify(input)).digest('hex');
     if (!project?.ref || project.ref.id !== input.projectId || !task || task.id !== input.task?.id ||
+        task.runId !== project.runId || task.revision !== project.revision || !Number.isFinite(Date.parse(task.submittedAt)) ||
         !project.requests?.some(r => r.id === input.requestId && r.fingerprint === fingerprint)) {
       process.stderr.write(`提交回执待核对，请用 read ${JSON.stringify(input.projectId)} --task ${JSON.stringify(input.task?.id)} 核对。\n`);
       process.exit(1);

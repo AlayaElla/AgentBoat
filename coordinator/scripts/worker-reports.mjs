@@ -21,9 +21,11 @@ export function workerReport(message) {
 }
 
 export function reportSubmitted(report, submission, observedAfterReport = false) {
-  return !!(report.runId && report.taskId && report.dispatchId) && Number.isFinite(submission.at) &&
-    (Number.isFinite(report.at) ? submission.at >= report.at : observedAfterReport) &&
-    Array.isArray(submission.executions) && submission.executions.some(e => e?.runId === report.runId && e.taskId === report.taskId && e.dispatchId === report.dispatchId);
+  return !!(report.runId && report.taskId && report.dispatchId) && Array.isArray(submission.executions) && submission.executions.some(e => {
+    const at = e?.submittedAt === undefined ? submission.at : Date.parse(e.submittedAt);
+    return e?.runId === report.runId && e.taskId === report.taskId && e.dispatchId === report.dispatchId &&
+      Number.isFinite(at) && (Number.isFinite(report.at) ? at >= report.at : observedAfterReport);
+  });
 }
 
 export function projectSubmissions(project) {
