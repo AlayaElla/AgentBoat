@@ -61,12 +61,12 @@ export function artifactUrl(value: unknown, root: string): string {
 }
 
 
-export function overview(projects: Project[], workspace: Workspace, error = '', includeAgents = true): Overview {
+export function overview(projects: Project[], workspace: Workspace, error = ''): Overview {
   const hidden = projects.filter(p => p.hidden).map(p => p.ref)
   projects = projects.filter(p => !p.hidden)
   return { workspace: { revision: workspace.revision, runId: workspace.runId }, attention: projects.flatMap(attention),
     hidden,
-    projects: projects.map(p => projectSummary(p, includeAgents)), ...(error ? { error } : {}) }
+    projects: projects.map(projectSummary), ...(error ? { error } : {}) }
 }
 
 // Transition keys include acceptance revisions; reads never create notifications.

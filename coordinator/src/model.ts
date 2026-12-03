@@ -183,7 +183,7 @@ export interface Overview {
   reports?: OwnerQuestion[]
   projects: {
     ref: ProjectRef; revision: number; counts: Record<TaskState, number>; updatedAt: string; bound: boolean
-    agents: (Task['executions'][number] & { projectTaskId: string; state: TaskState })[]
+    agents: number
   }[]
   error?: string
 }
@@ -213,9 +213,9 @@ export function projectCounts(p: Project) {
   return counts
 }
 
-export function projectSummary(p: Project, includeAgents = true): Overview['projects'][number] {
+export function projectSummary(p: Project): Overview['projects'][number] {
   return { ref: p.ref, revision: p.revision, counts: projectCounts(p), bound: !!p.runId, updatedAt: p.updatedAt || '',
-    agents: includeAgents ? p.tasks.flatMap(t => t.executions.map(e => ({ ...e, projectTaskId: t.id, state: taskState(t) }))) : [] }
+    agents: p.tasks.reduce((count, task) => count + task.executions.length, 0) }
 }
 
 export function groupedAttention(items: Attention[]) {

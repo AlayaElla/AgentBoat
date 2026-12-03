@@ -1,5 +1,17 @@
 import { createHash } from 'node:crypto';
 import { latestArtifacts } from './artifact-versions.mjs';
+import { taskState } from './task-state.mjs';
+
+export function projectRead({ ref, revision, runId, roles, leadAgents, tasks, events }, lead, runtimeError) {
+  return { project: { ref, revision, runId, roles, ...(leadAgents && { leadAgents }),
+    tasks: tasks.map(task => ({ id: task.id, title: task.title, state: taskState(task), updatedAt: task.updatedAt,
+      pendingAcceptance: task.acceptance.filter(item => item.status === 'pending').map(item => item.id),
+      pendingDecisions: task.decisions.filter(item => item.answer === undefined).map(item => item.id) })),
+    events: events.filter(event => !event.taskId).map(({ id, source, receivedAt, text, worker }) =>
+      ({ id, source, receivedAt, text: text.slice(0, 120), ...(worker && { worker }) })) },
+    lead: { ...lead, ...(lead.backup && { backup: { ...lead.backup, historyTotal: lead.backup.history.length, history: lead.backup.history.slice(-3) } }) },
+    ...(runtimeError && { runtimeError }), hint: `详情用 read ${ref.id} --task <任务>，全量用 --full。` };
+}
 
 export function taskRead(project, task, full, archiveStatus) {
   task = { ...task, decisions: task.decisions.map(item => ({ ...item,

@@ -2,7 +2,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { testCoordinator as createCoordinator } from './test-runtime'
 import { refs, deliverable } from './fixtures'
 import { fresh, submitTask, fingerprint } from './store'
-import { briefOverview, messageReceipt, taskRead } from './cli-projection.mjs'
+import { briefOverview, messageReceipt, projectRead, taskRead } from './cli-projection.mjs'
 import { cliBridge, installedRequest } from '../scripts/cli-bridge.mjs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
@@ -34,10 +34,11 @@ test('compact worker reads cross the real bridge for live and archived tasks ove
     executions: [{ runId: 'r', taskId: 't', dispatchId: 'x'.repeat(30000), agent: 'codex' }] })
   const before = structuredClone(p)
   let c!: ReturnType<typeof createCoordinator>, bridge!: ReturnType<typeof cliBridge>, directoryFailed = false
+  const host = mockHost({ storage: { 'project:p1': p as any } })
   const worker = await mountWorker({ default: api => {
     bridge = cliBridge(api)
     c = createCoordinator(bridge.api, { projects: async () => { if (directoryFailed) throw Error('directory unavailable'); return refs } }, undefined, directory)
-  } }, { host: mockHost({ storage: { 'project:p1': p as any } }) })
+  } }, { host })
   try {
     await bridge.start()
     for (const taskId of [target.id, archived.id]) {
@@ -46,7 +47,8 @@ test('compact worker reads cross the real bridge for live and archived tasks ove
       assert.ok(bytes(legacy) > 1024 * 1024)
       assert.match((await installedRequest('project.agent', input)).error.message, /回执超过 1 MiB/)
       for (const full of [false, true]) {
-        const response = await installedRequest('project.agent.task', { projectId: 'p1', taskId, full })
+        const workspaceReads = host.callsOf('workspace.list').length
+        const response = await installedRequest('project.agent.read', { projectId: 'p1', taskId, full })
         assert.equal(response.ok, true)
         assert.deepEqual(response.result.result, taskRead(legacy.project!, legacy.task!, full, legacy.archiveStatus))
         const detail = response.result.result
@@ -56,21 +58,32 @@ test('compact worker reads cross the real bridge for live and archived tasks ove
         assert.ok(detail.task.artifacts.some((a: any) => a.id === 'v0'))
         assert.ok(detail.task.artifacts.some((a: any) => a.id === 'page-v1'))
         assert.equal(detail.project, undefined)
+        assert.equal(host.callsOf('workspace.list').length, workspaceReads)
         console.log('task bridge bytes', JSON.stringify({ taskId, full, before: bridgeBytes('project.agent', legacy), after: bytes(response) }))
       }
     }
+    const workspaceReads = host.callsOf('workspace.list').length
+    const summary = await installedRequest('project.agent.read', { projectId: 'p1' })
+    assert.equal(summary.ok, true)
+    assert.equal(host.callsOf('workspace.list').length, workspaceReads)
+    assert.deepEqual(summary.result.result, projectRead(p, (await worker.request('project.agent', { operation: 'read', projectId: 'p1' })).lead!))
+    assert.ok(bytes(summary) < 15000)
+    console.log('project summary bridge bytes', JSON.stringify({ after: bytes(summary) }))
+    assert.match((await installedRequest('project.agent.read', { projectId: 'p1', full: true })).error.message, /回执超过 1 MiB/)
     const legacy = await worker.request('workspace.overview')
-    assert.ok(bytes(legacy) > 1024 * 1024)
-    assert.match((await installedRequest('workspace.overview', null)).error.message, /回执超过 1 MiB/)
+    assert.equal(legacy.projects[0].agents, 45)
+    assert.ok(bytes(legacy) < 15000)
+    assert.equal((await installedRequest('workspace.overview', null)).ok, true)
     const short = await installedRequest('workspace.overview.brief', null)
     assert.equal(short.ok, true)
     assert.deepEqual(short.result.result, briefOverview(legacy))
     console.log('overview bridge bytes', JSON.stringify({ before: bridgeBytes('workspace.overview', legacy), after: bytes(short) }))
     assert.deepEqual(await c.store.get('p1'), before)
-    await assert.rejects(() => worker.request('project.agent.task', { projectId: 'p1', taskId: 'absent' }), /项目 p1 中找不到任务 absent。/)
-    await assert.rejects(() => worker.request('project.agent.task', { projectId: 'removed', taskId: target.id }), /项目已从 Orca 移除/)
+    await assert.rejects(() => worker.request('project.agent.read', { projectId: 'p1', taskId: 'absent' }), /项目 p1 中找不到任务 absent。/)
+    await assert.rejects(() => worker.request('project.agent.read', { projectId: 'removed', taskId: target.id }), /项目已从 Orca 移除/)
     directoryFailed = true
-    assert.equal((await worker.request('project.agent.task', { projectId: 'p1', taskId: target.id })).task.id, target.id)
+    assert.equal((await installedRequest('project.agent.read', { projectId: 'p1', taskId: target.id })).result.result.task.id, target.id)
+    assert.match((await installedRequest('project.agent.read', { projectId: 'p1' })).result.result.runtimeError, /directory unavailable/)
     assert.match((await worker.request('workspace.overview.brief')).error!, /directory unavailable/)
   } finally {
     c.stop(); bridge.stop(); await worker.deactivate()
@@ -78,6 +91,39 @@ test('compact worker reads cross the real bridge for live and archived tasks ove
     else process.env.ORCA_USER_DATA_PATH = original
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('summary uses the current Orca ref and retains lead identity without workspace lookup or storage changes', async () => {
+  const p = fresh({ ...refs[0], name: '旧名称', path: 'D:\\Old', workspace: 'id:old' })
+  p.runId = 'run_project'; p.mainAgentHandle = 'orca_session_id:lead'
+  p.leadAgents = { primary: { agent: 'codex' }, backup: null }
+  p.mainSession = { handle: p.mainAgentHandle, title: '原主会话', agent: 'codex', path: p.ref.path, workspace: p.ref.workspace, workspaceName: p.ref.name, online: 'unknown' }
+  p.takeover = { id: 'takeover', target: p.mainSession, expiresAt: new Date(Date.now() + 60000).toISOString(), state: 'waiting', tokenHash: 'private-token-hash' }
+  submitTask(p, deliverable)
+  p.events.push({ id: 'source', source: 'workspace', sourceId: 'message', threadId: '', chatId: '', senderId: '', text: '原话'.repeat(100), receivedAt: 'today',
+    worker: { runId: p.runId, taskId: 'task', dispatchId: 'dispatch', projectTaskId: 'task-1' } })
+  const before = structuredClone(p), host = mockHost({ storage: { 'project:p1': p as any } })
+  let c!: ReturnType<typeof createCoordinator>
+  const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => refs }) } }, { host })
+  try {
+    const summary = await worker.request('project.agent.read', { projectId: 'p1' })
+    assert.ok('hint' in summary)
+    assert.deepEqual(summary.project.ref, refs[0])
+    assert.equal(summary.project.runId, p.runId)
+    assert.deepEqual(summary.project.roles, p.roles)
+    assert.deepEqual(summary.project.leadAgents, p.leadAgents)
+    assert.equal(summary.lead.session?.handle, p.mainAgentHandle)
+    assert.equal(summary.lead.session?.path, p.ref.path)
+    assert.equal(summary.lead.takeover?.id, p.takeover.id)
+    assert.equal(JSON.stringify(summary).includes('private-token-hash'), false)
+    assert.equal(summary.project.events[0].text.length, 120)
+    assert.deepEqual(summary.project.events[0].worker, p.events[0].worker)
+    assert.equal(host.callsOf('workspace.list').length, 0)
+    assert.deepEqual(await c.store.get('p1'), before)
+    const full = await worker.request('project.agent.read', { projectId: 'p1', full: true })
+    assert.ok('project' in full && full.project && 'deliveries' in full.project)
+    assert.equal(host.callsOf('workspace.list').length, 1)
+  } finally { c.stop(); await worker.deactivate() }
 })
 
 test('compact message receipts skip the snapshot without changing delivery, deduplication or queuing', async () => {

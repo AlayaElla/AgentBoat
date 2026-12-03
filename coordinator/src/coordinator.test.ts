@@ -1583,8 +1583,7 @@ test('overview reads registered projects with closed workspaces without writing 
   assert.equal(decisions.find(d => d.itemId === 'legacy')?.signature, JSON.stringify([legacy.question, legacy.options]))
   assert.equal(all.projects.length, 2)
   assert.equal(all.projects[0].counts.review, 1)
-  assert.equal(all.projects[0].agents[0].dispatchId, 'dispatch')
-  assert.equal(all.projects[0].agents[0].projectTaskId, 'task-1')
+  assert.equal(all.projects[0].agents, 1)
   assert.deepEqual((await worker.request('project.agent', { operation: 'read', projectId: 'p1' })).project, p)
   assert.deepEqual({ ...host.data().storage, 'workspace.connections': undefined }, { ...before, 'workspace.connections': undefined })
   const answered = await worker.request('project.feedback', { projectId: 'p1', revision: p.revision, requestId: 'legacy-decision-reply',

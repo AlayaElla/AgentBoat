@@ -40,7 +40,7 @@ function readInput(file) {
   return JSON.parse(raw.replace(/^\uFEFF/, ''));
 }
 const input = internal ? readInput(0) : history ? { projectId: historyProject, end: historyArgs.length ? Number(historyArgs[1]) : undefined } : leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
-  ? { operation, projectId: argument, taskId: readOptions.task }
+  ? { projectId: argument, taskId: readOptions.task, full: !!readOptions.full }
   : replyDecision ? { operation: 'read', projectId: argument, taskId: flag }
   : feedbackFile ? { projectId: argument, taskId: flag, itemId: taskId, itemRevision: Number(extra), attachmentId: process.argv[7], ...(decisionFile && { kind: 'decision' }) }
   : operation === 'project-lead' ? { projectId: argument }
@@ -88,18 +88,11 @@ const maintenance = ['hide', 'restore', 'delete'].includes(operation);
 const handler = operation === 'main-targets' ? 'workspace.agent.targets' : maintenance ? operation === 'delete' ? 'project.delete' : 'project.visibility' : name;
 if (maintenance) { delete input.operation; if (operation !== 'delete') input.hidden = operation === 'hide'; }
 try {
-  const projection = brief ? 'workspace.overview.brief' : readOptions.task ? 'project.agent.task' : operation === 'message' ? 'workspace.message.receipt' : undefined;
-  const projectionInput = readOptions.task ? { projectId: argument, taskId: readOptions.task, full: !!readOptions.full } : input;
+  const projection = brief ? 'workspace.overview.brief' : operation === 'read' ? 'project.agent.read' : operation === 'message' ? 'workspace.message.receipt' : undefined;
   const request = async () => {
-    if (projection) {
-      const reply = await installedRequest(projection, projectionInput);
-      // Only an unknown handler proves a write never ran on an older worker.
-      if (reply.ok || reply.error?.code !== 'plugin_request_failed' || reply.error.message !== '未知的 AgentBoat 请求') {
-        if (reply.result?.name === projection) reply.result.name = handler;
-        return reply;
-      }
-    }
-    return installedRequest(handler, input);
+    const reply = await installedRequest(projection ?? handler, input);
+    if (projection && reply.result?.name === projection) reply.result.name = handler;
+    return reply;
   };
   let reply = sourceList ? { ok: true, result: { messages: (await ownerMessages(caller, executable)).slice(-10) } } : await request();
   if (leadAction) {
@@ -223,23 +216,7 @@ try {
         : e.direction === 'incoming' && e.task.id === input.id.trim() && e.replyId === input.requestId.trim());
       reply.result.result = { requestId: input.requestId, revision: view.a2a.revision, taskId: entry?.task.id, contextId: entry?.task.contextId,
         state: entry?.task.status.state ?? 'uncertain', error: entry?.error };
-    } else if (brief) {
-      if (view.workspace) {
-        const { briefOverview } = await import(release ? '../../src/cli-projection.mjs' : '../src/cli-projection.mjs');
-        reply.result.result = briefOverview(view);
-      }
-    } else if (readOptions.task) {
-      const task = view.task ?? project?.tasks.find(task => task.id === input.taskId);
-      if (!task) {
-        process.stderr.write(`项目 ${argument} 中找不到任务 ${input.taskId}。\n`);
-        process.exit(1);
-      }
-      if (project) {
-        const { taskRead } = await import(release ? '../../src/cli-projection.mjs' : '../src/cli-projection.mjs');
-        reply.result.result = taskRead(project, task, readOptions.full, view.archiveStatus);
-      }
-    } else {
-      if (operation === 'overview') for (const p of view.projects) p.agents = p.agents.length;
+    } else if (!brief && !readOptions.task && (operation !== 'read' || readOptions.full)) {
       for (const binding of [view, view.binding, view.workspace, view.lead, project]) {
         const backup = binding?.backup;
         if (Array.isArray(backup?.history)) {
@@ -252,16 +229,6 @@ try {
         for (const task of project.tasks ?? []) {
           for (const item of [...task.acceptance ?? [], ...task.decisions ?? []]) delete item.archivedHistory;
         }
-      }
-      if (operation === 'read' && !readOptions.full && project) {
-        const { taskState } = await import(release ? '../../src/task-state.mjs' : '../src/task-state.mjs');
-        const { ref: { id, name, path }, revision, runId, roles } = project;
-        const tasks = project.tasks.map(t => ({ id: t.id, title: t.title, state: taskState(t), updatedAt: t.updatedAt,
-          pendingAcceptance: t.acceptance.filter(a => a.status === 'pending').map(a => a.id),
-          pendingDecisions: t.decisions.filter(d => d.answer === undefined).map(d => d.id) }));
-        const events = project.events.filter(e => !e.taskId).map(({ id, source, receivedAt, text, worker }) => ({ id, source, receivedAt, text: text.slice(0, 120), ...(worker && { worker }) }));
-        reply.result.result = { project: { ref: { id, name, path }, revision, runId, roles, tasks, events }, lead: view.lead,
-          runtimeError: view.runtimeError, hint: `详情用 read ${id} --task <任务>，全量用 --full。` };
       }
       if (operation === 'main-bind' && !input.checkOnly && view.runId === input.runId && view.session?.handle === caller) {
         try { writeMainRoleCards(view.session.path); }
