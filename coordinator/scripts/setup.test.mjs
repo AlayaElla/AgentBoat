@@ -79,7 +79,7 @@ const installedHook = JSON.parse(readFileSync(claude, 'utf8')).hooks.SessionStar
 assert.equal(realpathSync(installedHook.args[0]), realpathSync(path.join(release, 'workspace/harness/hook.mjs')));
 for (const [file, bundled, id, pattern] of [
   [skill, 'workspace/skill/agentboat-workspace/SKILL.md', 'claude_workspace', /client\.mjs message.*转给该项目主会话.*小拾检索.*项目主会话组织/],
-  [projectSkill, 'coordinator/skill/orca-project-coordinator/SKILL.md', 'claude_project', /无需触发词.*派给实际执行者.*小拾检索.*主人明确提出的需求有可核对成果后.*原任务提交验收/]
+  [projectSkill, 'coordinator/skill/orca-project-coordinator/SKILL.md', 'claude_project', /无需触发词.*派给实际执行者.*主人明确需求有可核对成果后.*原任务.*提交验收/]
 ]) {
   const published = readFileSync(path.join(release, bundled), 'utf8');
   const actual = readFileSync(file, 'utf8');
@@ -89,6 +89,7 @@ for (const [file, bundled, id, pattern] of [
     assert.equal(readFileSync(path.join(home, provider, suffix), 'utf8'), actual);
   }
   const roleCard = actual.replaceAll('\r\n', '\n').split('## 角色卡\n\n')[1].split('\n\n')[0];
+  assert.ok(roleCard.length < 300);
   assert.match(roleCard, pattern);
   assert.match(roleCard, /按实际差异归并/);
   assert.match(roleCard, /项目主会话和执行者禁用 Computer Use.*「等你处理」/);

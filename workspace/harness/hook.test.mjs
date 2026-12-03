@@ -64,7 +64,7 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     for (const source of ['startup', 'resume', 'compact', 'clear']) {
       const session = id => run(id, { hook_event_name: 'SessionStart', source }).decision?.hookSpecificOutput?.additionalContext;
       assert.match(session('claude_workspace'), /工作间管理员.*同一待验收或待决定沿用原事项[\s\S]+工作间待处理 1 组/);
-      assert.match(session('claude_project'), /项目管理员.*等待已有验收或决定的后续任务沿用原事项[\s\S]+待验收 1 项/);
+      assert.match(session('claude_project'), /项目管理员.*等待已有事项的后续任务沿用原项[\s\S]+待验收 1 项/);
       assert.equal(session('claude_worker'), undefined);
     }
     const redirect = run('claude_workspace', { hook_event_name: 'PreToolUse', tool_name: 'Bash',
@@ -75,9 +75,9 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     const ordinary = '请继续补上这个设置的保存提示';
     const prompt = { hook_event_name: 'UserPromptSubmit', prompt: ordinary };
     const codexContext = run('codex_project', prompt).decision.hookSpecificOutput.additionalContext;
-    assert.match(codexContext, /原话、关联任务、验收编号和原版本.*先代录「需要修改」.*沿用验收编号提交新版/);
+    assert.match(codexContext, /用户原话.*原任务.*submit.*返修沿用原验收编号/);
     assert.match(codexContext, /无需触发词[\s\S]+submit[\s\S]+run-current 核对 Run run_fixture[\s\S]+read p1/);
-    assert.match(codexContext, /已有验收或决定的后续任务沿用原事项.*paused.*原任务和事项编号.*回复原问题.*独立受阻.*submit/);
+    assert.match(codexContext, /禁用 Computer Use.*按实际差异归并.*后续任务沿用原项.*回复原问题[\s\S]+先读 \$orca-project-coordinator/);
     assert.equal(run('codex_ordinary', prompt).decision, null);
     assert.equal(run('codex_project', { ...prompt, agent_id: 'worker' }).decision, null);
     const resume = run('codex_project', { hook_event_name: 'SessionStart', source: 'resume' }).decision.hookSpecificOutput.additionalContext;

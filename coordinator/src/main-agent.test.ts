@@ -75,8 +75,8 @@ test('project lead switches only within its workspace and preserves tasks and qu
     assert.ok(requests[0].prompt.includes('$orca-project-coordinator'))
     assert.ok(requests[0].prompt.includes('project-lead-bind'))
     assert.ok(requests[0].prompt.endsWith(roleReminder.project))
-    assert.match(requests[0].prompt, /普通项目请求和工作间转话.*无需触发词/)
-    assert.match(requests[0].prompt, /核对项目和当前 Run.*按请求拆解并派给实际执行者.*主人明确提出的需求有可核对成果时.*在原任务登记验收/)
+    assert.match(requests[0].prompt, /先读 \$orca-project-coordinator.*已绑定角色/)
+    assert.match(requests[0].prompt, /核对当前会话、原 Run 和 Task.*用户原话.*原任务及事项.*禁用 Computer Use/)
     assert.ok(requests[0].subject?.includes('接管项目主会话'))
     assert.equal(JSON.stringify(first).includes('tokenHash'), false)
     const snapshot = await worker.request('project.read', { projectId: 'p1' })
@@ -126,7 +126,7 @@ test('project lead switches only within its workspace and preserves tasks and qu
     assert.equal(delivery.run, 'run_next')
     assert.ok(delivery.body.includes(`来源编号：${source.id}`))
     assert.ok(delivery.body.endsWith(`${message}\n\n${roleReminder.project}`))
-    assert.match(delivery.body, /已有验收或决定时沿用原项.*paused.*原任务和事项编号.*回复原问题.*独立受阻.*submit/)
+    assert.match(delivery.body, /先读 \$orca-project-coordinator.*原 Run 和 Task.*验收沿用原任务及事项/)
     assert.equal((await c.store.get('p1')).events.find(e => e.id === source.id)?.text, message)
     sessions = []
     const offline = (await read()).binding.session
@@ -370,7 +370,7 @@ for (const mode of ['existing', 'new'] as const) test(`main takeover ${mode}: ta
     const script = JSON.parse(/接管脚本绝对路径：([^\n]+)/.exec(prompts[0])![1])
     assert.ok(path.isAbsolute(script)); assert.ok(existsSync(script)); assert.ok(prompts[0].includes('main-bind --check'))
     assert.ok(prompts[0].endsWith(roleReminder.workspace))
-    assert.match(prompts[0], /先读 \$agentboat-workspace 的角色卡.*client\.mjs message.*项目主会话组织执行/)
+    assert.match(prompts[0], /先读 \$agentboat-workspace.*client\.mjs message.*项目主会话组织执行/)
     const skill = readFileSync(path.resolve(path.dirname(script), '../../workspace/skill/agentboat-workspace/SKILL.md'), 'utf8')
     assert.match(skill, /核对项目 ID、完整路径、repoId 和 hostId.*client\.mjs message.*小拾检索.*项目主会话组织/)
     assert.equal(JSON.stringify(switching).includes('tokenHash'), false)

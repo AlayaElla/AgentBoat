@@ -5,6 +5,31 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { refs, sample } from './fixtures'
 import { testCoordinator as createCoordinator } from './test-runtime'
 import type { AgentSession } from './model'
+import { projectDeliveryBody, roleReminder } from './role-registry'
+
+test('compact prompts point to role skills and retain handoff, feedback and acceptance rules', () => {
+  for (const [role, skill] of [['workspace', 'agentboat-workspace'], ['project', 'orca-project-coordinator']] as const) {
+    assert.ok(roleReminder[role].length < 140)
+    assert.ok(roleReminder[role].includes('$' + skill))
+    assert.match(roleReminder[role], /禁用 Computer Use.*真实桌面、窗口或键鼠/)
+  }
+  const original = '用户原话及原任务 task_original'
+  assert.equal(projectDeliveryBody(original), original + '\n\n' + roleReminder.project)
+  const workspace = readFileSync(path.resolve(__dirname, '../../workspace/skill/agentboat-workspace/SKILL.md'), 'utf8')
+  const project = readFileSync(path.resolve(__dirname, '../skill/orca-project-coordinator/SKILL.md'), 'utf8')
+  assert.match(workspace, /原项目 Run.*worker-start.*工作间自己的 Run/)
+  assert.match(workspace, /nativeMail.*sourceId.*messageId.*uncertain: true.*原请求编号.*原 Run/)
+  assert.match(workspace, /已有目录.*不写 skill.*project.lead\/startOnly.*短读/)
+  assert.match(project, /先读项目 skills.*他人改动/)
+  assert.match(project, /worker-feedback.*转达原话.*原验收版本和范围再返修/)
+  assert.match(project, /executions.*runId.*taskId.*dispatchId.*agent.*本次确认.*更新进度省略/)
+  assert.match(project, /changes_requested.*ownerSource[\s\S]+原验收编号交新版/)
+  assert.match(project, /paused.*原任务、事项编号[\s\S]+reply-decision/)
+  assert.match(project, /artifactIds[\s\S]+\.agentboat\/skill-reviews.json/)
+  const brief = /这条短提示：「(.+)」/.exec(project)![1]
+  assert.ok(brief.length < 170)
+  assert.match(brief, /\$orca-project-coordinator.*「执行者」.*禁用 Computer Use.*实际差异.*原问题答复/)
+})
 
 test('role registry mirrors active bindings, replaces old roles and drops deleted projects', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'agentboat-roles-')), file = path.join(dir, 'roles.json')
