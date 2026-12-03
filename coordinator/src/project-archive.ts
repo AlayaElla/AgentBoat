@@ -273,7 +273,7 @@ export class ProjectArchive {
       const pinned = new Set(active.flatMap(t => t.sourceIds))
       const retained = new Set(next.tasks.flatMap(t => t.sourceIds))
       const movedSources = new Set(batch.tasks.flatMap(t => t.sourceIds))
-      const eligible = p.events.filter(e => !pinned.has(e.id) && !activeIds.has(e.taskId ?? ''))
+      const eligible = p.events.filter(e => !(e.nativeMail && !e.nativeMail.messageId) && !pinned.has(e.id) && !activeIds.has(e.taskId ?? ''))
       const unassigned = eligible.filter(e => !e.taskId && !retained.has(e.id) && !movedSources.has(e.id))
         .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || a.id.localeCompare(b.id))
       const recent = new Set(unassigned.slice(0, 24))

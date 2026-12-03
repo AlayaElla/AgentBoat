@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { testCoordinator } from './test-runtime'
-import { fingerprint, fresh, receiveEvent, submitTask } from './store'
+import { fingerprint, fresh, receiveEvent, sourceDelivery, submitTask } from './store'
 import { refs } from './fixtures'
 import type { AgentSession, ContactRoutes, Delivery, LeadAction, Project, Workspace } from './model'
 import { stopped } from './backup-lead'
@@ -464,7 +464,7 @@ test('无任务的历史来源不算积压，主用只对当前 Run 的未处理
   } finally { Date.now = realNow; await close() }
 })
 
-test('在线 Antigravity 额度失败从原 Run 一次接管，保留已读但未登记的来源', async () => {
+for (const native of [false, true]) test('在线 Antigravity 额度失败从原 Run 一次接管，保留已读但未登记的来源：' + (native ? '原生' : '旧队列'), async () => {
   const main = { ...primary, agent: 'antigravity', handle: 'orca_session_id:antigravity_lead' }
   const standby = { ...primary, agent: 'codex', handle: 'orca_session_id:codex_backup' }
   const p: Project = { ...bound(), mainAgentHandle: main.handle, mainSession: main,
@@ -474,16 +474,20 @@ test('在线 Antigravity 额度失败从原 Run 一次接管，保留已读但�
   const sourceId = 'workspace-agent:' + fingerprint('first-request')
   receiveEvent(p, { id: sourceId, source: 'workspace-agent', sourceId: 'first-request', threadId: sourceId,
     chatId: '', senderId: 'run_workspace', text: '第一条请求', receivedAt: new Date(now - 500).toISOString() })
+  if (native) { p.events[0].nativeMail = { runId: p.runId, messageId: 'msg_first' }; p.deliveries = [] }
   submitTask(p, { id: 'old', title: '现有任务', goal: '沿用原任务', phase: 'working',
     executions: [{ runId: p.runId, taskId: 'task_existing', dispatchId: 'ctx_existing', agent: 'claude' }] })
   const { env, poll, command, c, close } = await fixture(p, undefined, undefined, main)
   env.sessions.push(standby)
   try {
     await c.flush(p.ref.id)
-    const delivery = (await c.store.get(p.ref.id)).deliveries.find(d => d.id === sourceId)!
-    assert.equal(delivery.state, 'sent')
-    const sent = env.sentDeliveries.find(d => d.id === sourceId)!
-    assert.ok(sent.body.startsWith(delivery.body + '\n\n') && sent.body.length > delivery.body.length + 2)
+    const delivery = (await c.store.get(p.ref.id)).deliveries.find(d => d.id === sourceId)
+    const sent = native ? sourceDelivery(p, p.events[0]) : env.sentDeliveries.find(d => d.id === sourceId)!
+    if (native) assert.equal(delivery, undefined)
+    else {
+      assert.equal(delivery!.state, 'sent')
+      assert.ok(sent.body.startsWith(delivery!.body + '\n\n') && sent.body.length > delivery!.body.length + 2)
+    }
     const sessionId = 'antigravity_lead'
     const mail = { kind: 'message', role: 'user', blocks: [{ type: 'text', text: `Orca mail\n${sent.body}` }],
       from: { kind: 'agent', orchestration: { message: 'mail-notice', mailbox: `run:${p.runId}`, messages: [{ messageId: 'msg_first', runId: p.runId,
@@ -530,7 +534,7 @@ test('在线 Antigravity 额度失败从原 Run 一次接管，保留已读但�
     assert.deepEqual(after.tasks, p.tasks)
     assert.deepEqual(after.events, p.events)
     assert.deepEqual(after.deliveries.find(d => d.id === sourceId), delivery)
-    assert.equal(env.sentDeliveries.filter(d => d.id === sourceId).length, 1)
+    assert.equal(env.sentDeliveries.filter(d => d.id === sourceId).length, native ? 0 : 1)
     assert.equal(env.launches.length, 0)
   } finally { await close() }
 })
@@ -568,6 +572,22 @@ test('收件箱失败时保留积压探测，确认主用离线后仍接管', as
     assert.match(env.controls[1].prompt, /收件箱待核对/)
     assert.equal(env.controls[1].handle, env.launchHandle)
   } finally { Date.now = realNow; await close() }
+})
+
+test('原生收件不明来源只探测原 Run，已核实来源依赖未读收件而非自建投递', async () => {
+  const p = bound()
+  p.events.push({ id: 'native-unknown', source: 'workspace-agent', sourceId: 'native', threadId: 'native', chatId: '',
+    senderId: 'run_owner', text: '保留原话', receivedAt: new Date(now - 16 * minute).toISOString(), nativeMail: { runId: p.runId } })
+  const { c, env, poll, close } = await fixture(p)
+  try {
+    await c.refreshQuestions(); await poll(); await poll()
+    assert.deepEqual(env.controls.map(m => m.handle), [primary.handle])
+    assert.equal((await c.store.get(p.ref.id)).deliveries.some(d => d.id === 'native-unknown'), false)
+    await c.store.mutate(p.ref.id, undefined, row => { row.events[0].nativeMail!.messageId = 'msg_verified'; row.backup!.phase = 'standby' })
+    env.controls.length = 0
+    await c.refreshQuestions(); await poll()
+    assert.equal(env.controls.length, 0)
+  } finally { await close() }
 })
 
 test('无任务的超时投递保留旧 Run 回执，换 Run 后不触发探活', async () => {

@@ -39,7 +39,7 @@ declare module 'orca' {
     'workspace.setup': { input: { confirmation: string }; output: { completed: string[]; backup?: string } }
     'workspace.setup.codexHome': { input: { path: string }; output: { path: string } }
     'workspace.projectLead': { input: ProjectLeadSwitch & { projectId: string; runId: string }; output: ProjectLead }
-    'workspace.message': { input: { projectId: string; revision?: number; requestId: string; runId: string; text: string; caller?: string; ownerDecision?: NonNullable<import('./model').SourceEvent['ownerDecision']> }; output: Snapshot & { queued?: string } }
+    'workspace.message': { input: { projectId: string; revision?: number; requestId: string; runId: string; text: string; caller?: string; ownerDecision?: NonNullable<import('./model').SourceEvent['ownerDecision']> }; output: Snapshot & { queued?: string; nativeMail?: import('./cli-projection.mjs').MessageReceipt['nativeMail'] } }
     'workspace.message.receipt': { input: PluginRequests['workspace.message']['input']; output: import('./cli-projection.mjs').MessageReceipt }
     'projects.list': { output: { projects: ProjectRef[]; error?: string } }
     'project.read': { input: { projectId: string }; output: Snapshot }

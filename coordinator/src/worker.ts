@@ -25,10 +25,11 @@ import { cliBridge } from '../scripts/cli-bridge.mjs'
 import { applyDelta, delegatedFeedbackFileBytes, feedbackFileUnavailable, feedbackBatchBytes, feedbackFileCount, type FeedbackAttachment, type FeedbackTarget, type Sheets } from './feedback-drafts'
 import { projectDeliveryBody, roleRegistry, type roleReminder } from './role-registry'
 import { escalationWait } from '../scripts/worker-reports.mjs'
-import { businessQuestion, questionSourceId } from '../scripts/orca-questions.mjs'
+import { businessQuestion, questionSourceId, questionWait } from '../scripts/orca-questions.mjs'
 import type { ProjectArtifactRef } from './protocol'
 import { briefOverview, messageReceipt, taskRead } from './cli-projection.mjs'
 import { kindFromFilename } from './artifact-kind'
+import { sourceDelivery } from './store'
 import { artifactMarkdownPage, isMarkdownArtifact } from './artifact-markdown'
 
 const activityInterval = 60_000
@@ -227,17 +228,18 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       const w = await store.workspace()
       const saved = (await store.messaging()).deliveries
       const records = new Map(saved.map(d => [d.id, d]))
+      const nativeQuestions = new Set(verified.filter(mail => !mail.report).map(mailKey))
       const notices = verified.flatMap((mail): Delivery[] => {
         const key = mailKey(mail), firstId = `orca-mail:project:${key}`, escalatedId = `orca-mail:workspace:${key}`
         const first = records.get(firstId)
-        const escalate = !!w.runId && !!first?.runNotice?.attemptedAt &&
-          ['sent', 'uncertain'].includes(first.state) && now - first.runNotice.attemptedAt >= escalationWait && !records.has(escalatedId)
-        if (first && !escalate) return []
+        const attemptedAt = first?.runNotice?.attemptedAt
+        const escalate = !!w.runId && !records.has(escalatedId) && (mail.report
+          ? !!attemptedAt && ['sent', 'uncertain'].includes(first!.state) && now - attemptedAt >= escalationWait
+          : now - (attemptedAt ?? mail.at + questionWait) >= escalationWait)
+        if (first && !escalate || !mail.report && !escalate) return []
         const project = currentRuns.get(mail.projectId)!, label = mail.report ? '执行者回报待提交' : '执行者问题待回复'
         const action = escalate ? '请联系项目主会话核对。已有同一验收或决定时沿用原项，请项目主会话回复执行者。由你判断是否需要告诉主人。'
-          : mail.report ? '请核对成果并用 submit 登记。' : businessQuestion.test(mail.body)
-            ? '请核对并登记原业务决定。用原问题编号关联同一决定，主人答复后回复原问题。'
-            : '请核对待处理事项并回复原问题。已有同一验收或决定时，回复原任务和事项编号。确需主人另做操作时，再登记对应事项。'
+          : '请核对成果并用 submit 登记。'
         return [{ id: escalate ? escalatedId : firstId, noticeKeys: [key], state: 'pending', ...(!escalate ? { targetRunId: mail.runId } : {}),
           runNotice: { stage: escalate ? 'workspace' : 'project', projectId: mail.projectId, runId: mail.runId },
           subject: `${project.ref.name} · ${label}`.slice(0, 200),
@@ -246,7 +248,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       const obsolete = (delivery: Delivery) => {
         if (delivery.state !== 'pending' || !delivery.runNotice) return false
         const { projectId, runId } = delivery.runNotice
-        return currentRuns.get(projectId)?.runId !== runId ||
+        return delivery.runNotice.stage === 'project' && nativeQuestions.has(delivery.noticeKeys?.[0] ?? '') || currentRuns.get(projectId)?.runId !== runId ||
           updated.get(projectId)?.runId === runId && !actionableRunMail.has(delivery.noticeKeys?.[0] ?? '')
       }
       if (notices.length || saved.some(obsolete)) await store.mutateMessaging(m => { m.deliveries = [...m.deliveries.filter(d => !obsolete(d)), ...notices] })
@@ -814,15 +816,23 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   })
   async function recordMessage(input: import('orca').PluginRequests['workspace.message']['input']) {
     const id = text(input.projectId, '项目编号', 200)
+    while (busy.has(id)) await busy.get(id)
+    const work = recordMessageOne(input, id), held = work.then(() => {}, () => {})
+    busy.set(id, held)
+    try { return await work }
+    finally { busy.delete(id); defer(id) }
+  }
+  async function recordMessageOne(input: import('orca').PluginRequests['workspace.message']['input'], id: string) {
     await ensure(id)
     const requestId = text(input.requestId, '请求编号', 200), message = text(input.text, '消息', maxMessageLength)
     const owner = input.ownerDecision === undefined ? undefined : object(input.ownerDecision)
     const ownerDecision = owner && { messageId: text(owner.messageId, '用户消息编号', 300), taskId: text(owner.taskId, '任务编号', 200), itemId: text(owner.itemId, '决定编号', 200) }
     const binding = ownerDecision && await runtime.runBinding(input.runId)
-    const written = await store.mutate(id, input.revision === undefined ? undefined : revision(input.revision), async p => {
+    const eventId = `workspace-agent:${fingerprint([id, requestId])}`
+    let native: SourceEvent | undefined
+    let written = await store.mutate(id, input.revision === undefined ? undefined : revision(input.revision), async p => {
       const w = await store.workspace()
       if (!w.runId || input.runId !== w.runId) fail('请使用已绑定的工作间主 agent Run')
-      const eventId = `workspace-agent:${fingerprint([id, requestId])}`
       let origin
       if (ownerDecision) {
         const caller = text(input.caller, '工作间主会话', 500)
@@ -831,18 +841,44 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         origin = await runtime.ownerMessage(caller, ownerDecision.messageId)
         verifyDecisionSource(p, ownerDecision, origin.receivedAt)
       }
-      receiveEvent(p, { id: eventId, source: 'workspace-agent', sourceId: requestId, threadId: eventId,
+      const event: SourceEvent = { id: eventId, source: 'workspace-agent', sourceId: requestId, threadId: eventId,
         chatId: '', senderId: origin ? input.caller! : w.runId, text: origin?.text ?? message, receivedAt: origin?.receivedAt ?? new Date().toISOString(),
-        ...(ownerDecision && { ownerDecision }) })
+        ...(ownerDecision && { ownerDecision }) }
+      const direct = runtime.nativeReceipt && !ownerDecision && p.runId && !p.hidden && !takeoverActive(p.takeover) &&
+        (p.mainSession?.handle || p.mainAgentHandle) && (!p.backup || ['standby', 'single', 'unavailable'].includes(p.backup.phase)) &&
+        !p.deliveries.some(d => !d.external && (!d.targetRunId || d.targetRunId === p.runId) && (d.state === 'pending' || d.state === 'sending'))
+      if (direct) {
+        event.nativeMail = { runId: p.runId }
+        // The durable source claims this send; a crash before its receipt never authorizes replay.
+        if (recordSource(p, event)) native = event
+      } else receiveEvent(p, event)
     }, { id: requestId, input })
-    changed(id); defer(id)
+    if (!written.events.some(e => e.id === eventId)) await store.archive.restore(written, '', [eventId])
+    const event = written.events.find(e => e.id === eventId), mail = event?.nativeMail
+    if (event && mail && !mail.messageId) {
+      let receipt: { messageId?: string; requestId?: string } | undefined
+      try {
+        const delivery = sourceDelivery(written, event)
+        receipt = native ? await runtime.send(mail.runId, delivery, true) : await runtime.nativeReceipt?.(mail.runId, delivery)
+      } catch (error) {
+        const requestId = (error as { requestId?: string })?.requestId
+        if (typeof requestId === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(requestId)) receipt = { requestId }
+      }
+      if (receipt?.messageId || receipt?.requestId) written = await store.mutate(id, undefined, p => {
+        const saved = p.events.find(e => e.id === eventId)?.nativeMail
+        if (saved?.runId === mail.runId) Object.assign(saved, receipt)
+      }, undefined, { deliveryOnly: true })
+    }
+    if (!written.events.some(e => e.id === eventId)) await store.archive.restore(written, '', [eventId])
+    changed(id)
     return written
   }
-  orca.panels.handle('workspace.message.receipt', async input => messageReceipt(await recordMessage(input)))
+  orca.panels.handle('workspace.message.receipt', async input => messageReceipt(await recordMessage(input), `workspace-agent:${fingerprint([input.projectId.trim(), input.requestId.trim()])}`))
   orca.panels.handle('workspace.message', async input => {
     const written = await recordMessage(input)
     const result = await snapshot(written.ref.id, written)
-    return { ...result, ...(!result.project?.runId ? { queued: '项目还没有主会话，已排队' } : {}) }
+    const { nativeMail } = messageReceipt(written, `workspace-agent:${fingerprint([written.ref.id, input.requestId.trim()])}`)
+    return { ...result, ...(nativeMail && { nativeMail }), ...(!result.project?.runId ? { queued: '项目还没有主会话，已排队' } : {}) }
   })
   orca.panels.handle('project.workerFeedback', async input => {
     const id = text(input.projectId, '项目编号', 200), projectTaskId = text(input.projectTaskId, '项目任务编号', 200)
@@ -1437,7 +1473,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
             const at = Date.parse(e.receivedAt)
             sourceTimes.set(e.id, at)
             // Unlinked sources must still be queued or appear as unread mail for this Run.
-            if (e.taskId && (submitted.get(e.taskId) ?? Infinity) < at) pending.push({ at, title: e.text.slice(0, 120) })
+            if (e.nativeMail?.runId === r.runId && !e.nativeMail.messageId || e.taskId && (submitted.get(e.taskId) ?? Infinity) < at)
+              pending.push({ at, title: e.text.slice(0, 120) })
           }
         } else if (!bot) {
           for (const entry of mailbox.inbox) {

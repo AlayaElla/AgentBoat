@@ -25,7 +25,9 @@ export function briefOverview({ attention, questions, reports, projects, error }
     ...(error !== undefined && { error }) };
 }
 
-export function messageReceipt({ ref, revision, runId }) {
+export function messageReceipt({ ref, revision, runId, events }, sourceId) {
+  const native = sourceId && events?.find(event => event.id === sourceId)?.nativeMail;
   return { project: { ref, revision, ...(runId !== undefined && { runId }) }, projectId: ref.id, revision,
+    ...(native && { nativeMail: { sourceId, ...native, uncertain: !native.messageId } }),
     queued: runId ? false : '项目还没有主会话，已排队' };
 }

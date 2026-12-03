@@ -67,7 +67,8 @@ export interface CoordinatorRuntime {
   ownerMessage(caller: string, sourceId: string): Promise<{ text: string; receivedAt: string }>
   workerFeedback(caller: string, taskId: string, dispatchId: string, sourceId: string): Promise<{ runId: string; text: string; receivedAt: string }>
   hermesApprovalMode(): Promise<string>
-  send(runId: string, delivery: Delivery): Promise<{ requestId?: string }>
+  send(runId: string, delivery: Delivery, native?: true): Promise<{ requestId?: string; messageId?: string }>
+  nativeReceipt?(runId: string, delivery: Delivery): Promise<{ messageId: string } | undefined>
 }
 export function targetOnline(inventory: TargetInventory | undefined, handle: string, workspace?: string): AgentSession['online'] {
   if (!inventory) return 'unknown'
@@ -155,7 +156,8 @@ export class OrcaRuntime implements CoordinatorRuntime {
     } catch (e) {
       const output = (e as {stdout?: string}).stdout
       if (!output) throw e
-      try { const reply = JSON.parse(output); throw new Error(reply.error?.message ?? 'Orca 请求未成功') }
+      try { const reply = JSON.parse(output); throw Object.assign(new Error(reply.error?.message ?? 'Orca 请求未成功'), {
+        requestId: reply.error?.data?.orchestrationRequestId }) }
       catch (parseError) { if (parseError instanceof SyntaxError) throw e; throw parseError }
     }
     const reply = JSON.parse(stdout)
@@ -265,12 +267,14 @@ export class OrcaRuntime implements CoordinatorRuntime {
     const pending = done?.size ? messages.filter(m => !done.has(m.id)) : messages
     const actionable = await this.openMail(pending, runId)
     const waiting = pending.flatMap((m: any) => {
-      if (m.to_handle !== 'run:' + runId || !Number.isFinite(Date.parse(m.created_at))) return []
+      const at = Date.parse(typeof m.created_at === 'string' ? m.created_at.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z') : '')
+      if (m.to_handle !== 'run:' + runId || !Number.isFinite(at)) return []
       if (m.type === 'worker_done') {
         const report = workerReport(m)
         return report?.taskId && report.dispatchId ? [{ at: report.at!, title: m.subject || '执行者回报', read: !!m.read, report }] : []
       }
-      return !m.read && m.type === 'status' ? [{ at: Date.parse(m.created_at), title: m.subject || '待处理通知' }] : []
+      return !m.read && (m.type === 'status' || m.type === 'handoff' && m.from_handle === `plugin:${pluginKey}` &&
+        m.thread_id?.startsWith('workspace-agent:')) ? [{ at, title: m.subject || '待处理通知' }] : []
     })
     return { ...actionable, waiting }
   }
@@ -336,11 +340,25 @@ export class OrcaRuntime implements CoordinatorRuntime {
     await this.call(['project', 'setup-delete', '--setup', found[0].id, '--force'])
     if ((await this.projects(host)).some(p => p.id === ref.id)) fail('Orca 尚未确认移除，工作间记录保留')
   }
-  async send(runId: string, delivery: Delivery): Promise<{ requestId?: string }> {
-    const result = await this.call(['orchestration', 'send', '--from', `plugin:${pluginKey}`, '--to', `run:${runId}`, '--type', 'status',
-      '--subject', delivery.subject.startsWith('【项目协作】') ? delivery.subject : `【项目协作】${delivery.subject}`, '--body', delivery.body])
-    return result.mutation?.requestId ? { requestId: result.mutation.requestId } : {}
+  async nativeReceipt(runId: string, delivery: Delivery) {
+    const matches = (await this.runInbox(runId)).filter(message => sentMessage(message, runId, delivery))
+    // Absence in the bounded inbox never authorizes another send.
+    return matches.length === 1 ? { messageId: matches[0].id as string } : undefined
   }
+  async send(runId: string, delivery: Delivery, native?: true) {
+    const result = await this.call(['orchestration', 'send', '--from', `plugin:${pluginKey}`, '--to', `run:${runId}`, '--type', native ? 'handoff' : 'status',
+      ...(native ? ['--thread-id', delivery.id] : []), '--subject', messageSubject(delivery), '--body', delivery.body])
+    if (!native) return result.mutation?.requestId ? { requestId: result.mutation.requestId as string } : {}
+    if (!sentMessage(result.message, runId, delivery)) throw Object.assign(new Error('Orca 收件回执待核对，不会自动重发'), {
+      requestId: result.mutation?.requestId })
+    return { messageId: result.message.id as string, ...(result.mutation?.requestId ? { requestId: result.mutation.requestId as string } : {}) }
+  }
+}
+const messageSubject = (delivery: Delivery) => delivery.subject.startsWith('【项目协作】') ? delivery.subject : `【项目协作】${delivery.subject}`
+function sentMessage(message: any, runId: string, delivery: Delivery) {
+  return /^msg_[\w-]+$/.test(message?.id ?? '') && message.from_handle === `plugin:${pluginKey}` &&
+    message.to_handle === `run:${runId}` && message.run_id === runId && message.thread_id === delivery.id &&
+    message.type === 'handoff' && message.subject === messageSubject(delivery) && message.body === delivery.body
 }
 export function assertProjectIdle(ref: ProjectRef, ps: any, list: any) {
   if (!Array.isArray(ps.worktrees) || !Array.isArray(list.terminals) || ps.truncated || list.truncated || [ps, list].some(s => s.hostScope?.omittedHostIds?.includes('local'))) fail('终端或会话列表不完整，未移除项目')

@@ -94,7 +94,7 @@ test('project content and client receipts return while background session invent
   } finally { clearTimeout(timer); release(); await background; c.stop(); await worker.deactivate() }
 })
 
-test('overdue Run questions remind the project once and clear on a matching reply', async () => {
+test('native Run questions skip the project reminder and escalate once unless answered', async () => {
   const p = fresh(refs[0]); p.runId = 'run_fake'
   const host = mockHost({ storage: { 'project:p1': p as any, workspace: { version: 1, revision: 0, runId: 'run_main', session: mainSession, requests: [] } } })
   const ask = { id: 'msg_question', from_handle: 'dispatch:fake', to_handle: 'run:run_fake', run_id: 'run_fake', thread_id: 'msg_question',
@@ -108,7 +108,7 @@ test('overdue Run questions remind the project once and clear on a matching repl
   let c!: ReturnType<typeof createCoordinator>
   const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => refs,
     mail: async run => { runs.push(run); if (failure) throw Error('fixture failure'); return openRunMail(rows, run, async () => ({ workers: [status], tasks: [task] })) },
-    send: async (run, { body }) => { assert.equal(run, p.runId); sent.push(body); return {} } }) } }, { host })
+    send: async (run, { body }) => { assert.equal(run, 'run_main'); sent.push(body); return {} } }) } }, { host })
   const pending = async () => (await worker.request('workspace.overview')).questions
   try {
     await c.refreshQuestions()
@@ -120,13 +120,16 @@ test('overdue Run questions remind the project once and clear on a matching repl
     await Promise.all([c.refreshQuestions(), c.refreshQuestions()])
     assert.deepEqual(await pending(), [{ id: ask.id, projectId: 'p1', runId: p.runId, from: ask.from_handle, title: '请登录', body: ask.body, at: Date.parse(ask.created_at) }])
     await c.flushMailbox()
-    assert.equal(sent.length, 1)
-    assert.ok(sent[0].includes(ask.body))
-    assert.match(sent[0], /已有同一验收或决定时，回复原任务和事项编号/)
+    assert.equal(sent.length, 0)
+    assert.equal((await c.store.messaging()).deliveries.length, 0)
     await c.updateStatus()
     assert.ok((host.callsOf('statusBar.update').at(-1) as any).text.endsWith('待处理 0'))
     await c.refreshQuestions(); await c.flushMailbox()
+    assert.equal(sent.length, 0)
+    ask.created_at = new Date(Date.now() - questionWait - escalationWait - 1000).toISOString()
+    await c.refreshQuestions(); await c.flushMailbox()
     assert.equal(sent.length, 1)
+    assert.ok(sent[0].includes(ask.body))
     task.status = 'completed'
     await c.refreshQuestions()
     assert.deepEqual(await pending(), [])
@@ -139,7 +142,6 @@ test('overdue Run questions remind the project once and clear on a matching repl
     await c.refreshQuestions()
     assert.equal((await pending())?.length, 1)
     rows = [reply, ...rows]
-    await c.store.mutateMessaging(m => { m.deliveries[0].runNotice!.attemptedAt = Date.now() - escalationWait - 1000 })
     await c.refreshQuestions(); await c.flushMailbox()
     assert.deepEqual(await pending(), [])
     assert.equal(sent.length, 1)

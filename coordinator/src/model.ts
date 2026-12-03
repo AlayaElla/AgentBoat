@@ -37,6 +37,7 @@ export interface SourceEvent {
   replyToIds?: string[]
   ownerDecision?: { messageId: string; taskId: string; itemId: string }
   worker?: { runId: string; taskId: string; dispatchId: string; projectTaskId: string }
+  nativeMail?: { runId: string; messageId?: string; requestId?: string }
 }
 interface FeedbackTarget {
   projectId: string; taskId: string; kind: 'decision' | 'acceptance'; itemId: string; itemRevision: number; fingerprint: string; presentation?: string

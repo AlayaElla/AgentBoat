@@ -4,6 +4,7 @@ import { feedbackClientPath, pluginDataPath } from '../scripts/orca-cli.mjs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import type { StorageApi } from 'orca'
 import { isDeepStrictEqual } from 'node:util'
+import type { Delivery } from './model'
 import { ProjectArchive } from './project-archive'
 import { projectRoleEntries, workspaceRoleEntries } from './role-registry'
 import type { FeedbackAttachment } from './feedback-drafts'
@@ -515,8 +516,14 @@ export function workerFeedbackNotice(project: Project, event: SourceEvent, id = 
 export function receiveEvent(project: Project, event: SourceEvent): void {
   if (!recordSource(project, event)) return
   if (event.worker) { project.deliveries.push(workerFeedbackNotice(project, event)); return }
-  project.deliveries.push({ id: event.id, subject: event.taskId ? '主 agent任务补充' : '主 agent项目消息',
-    body: `[工作间主 agent 转来]\n项目：${project.ref.id}\n来源编号：${event.id}\n关联任务：${event.taskId ?? '待判断'}\n发送者：${event.senderId}\n${event.text}`, state: 'pending' })
+  project.deliveries.push(sourceDelivery(project, event))
+}
+
+export function sourceDelivery(project: Project, event: SourceEvent): Delivery {
+  // Receipt matching must survive later task association.
+  const taskId = event.nativeMail ? undefined : event.taskId
+  return { id: event.id, subject: taskId ? '主 agent任务补充' : '主 agent项目消息',
+    body: `[工作间主 agent 转来]\n项目：${project.ref.id}\n来源编号：${event.id}\n关联任务：${taskId ?? '待判断'}\n发送者：${event.senderId}\n${event.text}`, state: 'pending' }
 }
 
 export function revision(value: unknown): number {

@@ -407,6 +407,8 @@ if (process.env.TEST_MODE==='uncertain') return {ok:false,error:{code:'plugin_re
 if (process.env.TEST_MODE==='rejected') return {ok:false,error:{code:'invalid_request',message:'未知的 AgentBoat 请求'}};
 const result=name==='workspace.overview.brief'?briefOverview(overview):name==='workspace.overview'?overview:
 name==='project.agent.task'?taskRead(project,project.tasks[0],input.full):name==='workspace.message.receipt'?messageReceipt(project):{project};
+if (process.env.TEST_MODE==='native') result.nativeMail={sourceId:'workspace-agent:source',runId:'run_project',messageId:'msg_native',uncertain:false};
+if (process.env.TEST_MODE==='native-unknown') result.nativeMail={sourceId:'workspace-agent:source',runId:'run_project',requestId:'12345678-1234-1234-1234-123456789abc',uncertain:true};
 return {ok:true,id:'receipt',result:{pluginKey:'alayaella.agentboat',name,result}};
 };`);
   const call = (mode, ...args) => {
@@ -425,6 +427,10 @@ return {ok:true,id:'receipt',result:{pluginKey:'alayaella.agentboat',name,result
       assert.equal(compact.result.pluginKey, 'alayaella.agentboat');
       if (args[0] === 'message') assert.deepEqual(legacyCalls.map(c => c.input), [request,request]);
     }
+    assert.deepEqual(call('native', 'message', file).result.result.nativeMail,
+      {sourceId:'workspace-agent:source',runId:'run_project',messageId:'msg_native',uncertain:false});
+    assert.equal(call('native-unknown', 'message', file).result.result.nativeMail.uncertain,true);
+    assert.equal(JSON.parse(readFileSync(log)).length,1);
     assert.throws(() => call('uncertain', 'message', file), /通知结果待核对/);
     assert.equal(JSON.parse(readFileSync(log)).length, 1);
     assert.throws(() => call('rejected', 'message', file), /未知的 AgentBoat 请求/);

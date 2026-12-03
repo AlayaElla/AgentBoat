@@ -194,6 +194,7 @@ try {
       const { ref, revision, runId } = project;
       const receipt = { project: { ref, revision, runId }, projectId: ref.id, revision };
       if (operation === 'message') {
+        if (view.nativeMail) receipt.nativeMail = view.nativeMail;
         if (ownerRelay) receipt.sourceId = `workspace-agent:${createHash('sha256').update(JSON.stringify([ref.id, input.requestId.trim()])).digest('hex')}`;
         receipt.queued = view.queued ?? false;
         if (view.queued) {
