@@ -2725,7 +2725,7 @@ try {
       fixture.live.agents.push(...Array.from({ length: 3 }, (_, i) => ({ ...a, id: 'extra' + i, state: 'work' })),
         ...['p1', 'p1', 'p2', 'p2'].map((projectId, i) => ({ ...a, id: 'done' + i, projectId, state: 'done' })),
         { ...a, id: 'work-p3', projectId: 'p3', state: 'work', title: '项目三工作' });
-      fixture.emit();
+      fixture.emitAgents();
     });
     await page.locator('[data-project=p2]').getByText('✓ 已完成 2 个', { exact: true }).waitFor();
     assert.equal(await page.locator('[data-project]').count(), 14);
