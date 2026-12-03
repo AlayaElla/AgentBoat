@@ -40,7 +40,7 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
   const result = (id, content, is_error = false) => ({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error, content }] } });
   const setTranscript = (...rows) => writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
   const receipt = (phase, projectId = 'p1', pendingAcceptance = phase === 'ready', pendingDecision = false) => JSON.stringify({
-    submission: { projectId, revision: 2, requestId: 'request', taskId: 't1', phase, pendingAcceptance, pendingDecision }, ok: true,
+    submission: { projectId, runId: 'run_fixture', revision: 2, requestId: 'request', taskId: 't1', phase, pendingAcceptance, pendingDecision, submittedAt: '2026-11-19T00:01:00.000Z', executions: [] }, ok: true,
     result: { result: { projectId, revision: 2, project: { ref: { id: projectId }, revision: 2, runId: 'run_fixture' } } }
   });
   try {
@@ -193,7 +193,7 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       assert.equal(stop(), 'block');
     }
     setTranscript(done, submit, result('call', receipt('ready'), true));
-    assert.equal(stop(), undefined);
+    assert.equal(stop(), 'block');
     setTranscript(done, submit, result('call', '{"submission":{incomplete},"ok":true}'));
     assert.equal(stop(), 'block');
     setTranscript(done, submit, result('call', receipt('ready')));
@@ -203,7 +203,10 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     setTranscript(done, submit, result('call', receipt('ready')), { ...done, uuid: 'new-message-uuid' });
     assert.equal(stop(), 'block');
     setTranscript(done, user('new turn'));
-    assert.equal(stop(), 'block');
+    assert.equal(stop(), undefined, 'legacy notifications do not block a later owner turn');
+    const legacyDispatch = { ...done, message: { ...done.message, content: done.message.content.replace('(worker_1)', '(dispatch:ctx_legacy)') } };
+    setTranscript(legacyDispatch, user('next owner turn'));
+    assert.equal(stop(), undefined, 'old Dispatch-only mail remains reviewable without blocking the next turn');
     const check = assistant('check', 'orca orchestration check --json');
     const checked = (id = 'msg_done') => result('check', JSON.stringify({ ok: true, result: { messages: [{ id, type: 'worker_done' }] } }));
     setTranscript(user('check'), check, checked());
@@ -279,18 +282,21 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     const structuredMail = codexResult('codex-check', JSON.stringify({ ok: true, result: { messages: [report] } }));
     const codexSubmit = rollout({ type: 'function_call', name: 'exec_command', call_id: 'codex-submit', arguments: JSON.stringify({ cmd: 'prefix; node client.mjs submit fixture.json' }) });
     const codexReceipt = (taskId, submittedAt, phase = 'working') => codexResult('codex-submit', JSON.stringify({ submission: {
-      projectId: 'p1', revision: 2, requestId: 'req-1', taskId, phase, submittedAt, pendingAcceptance: false, pendingDecision: false
+      projectId: 'p1', runId: 'run_fixture', revision: 2, requestId: 'req-1', taskId, phase, submittedAt, pendingAcceptance: false, pendingDecision: false,
+      executions: [{ runId: 'run_fixture', taskId, dispatchId: 'ctx_fixture', agent: 'codex' }]
     }, ok: true, result: { result: { projectId: 'p1', revision: 2, project: { ref: { id: 'p1' }, revision: 2, runId: 'run_fixture' } } } }));
     setTranscript(codexMail);
     assert.equal(stop(false, 'codex_project'), 'block');
     setTranscript(codexCheck, structuredMail, codexSubmit, codexReceipt('other-task', '2026-11-19T00:01:00.000Z'));
-    assert.equal(stop(false, 'codex_project'), undefined);
+    assert.equal(stop(false, 'codex_project'), 'block');
     setTranscript(codexCheck, structuredMail, codexSubmit, codexReceipt('orca-task', '2026-11-18T23:59:00.000Z'));
     assert.equal(stop(false, 'codex_project'), 'block');
     setTranscript(codexCheck, structuredMail, codexSubmit, codexReceipt('orca-task', '2026-11-19T00:01:00.000Z'));
     assert.equal(stop(false, 'codex_project'), undefined);
     setTranscript(codexCheck, structuredMail, codexSubmit, codexReceipt('other-task', '2026-11-19T00:01:00.000Z', 'blocked'));
-    assert.equal(stop(false, 'codex_project'), undefined);
+    assert.equal(stop(false, 'codex_project'), 'block');
+    setTranscript(codexCheck, structuredMail, rollout({ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'next turn' }] }));
+    assert.equal(stop(false, 'codex_project'), 'block', 'identified reports still require their matching registration');
     // Isolated replay of the observed custom_tool_call/input_text shape; all identifiers and paths are fixtures.
     const execInput = command => `text((await tools.exec_command({cmd:${JSON.stringify(command)},"workdir":${JSON.stringify(main)},"max_output_tokens":4500})).output);\n`;
     const execSubmit = rollout({ type: 'custom_tool_call', name: 'exec', status: 'completed', call_id: 'exec-submit',
@@ -306,6 +312,14 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       return stop(false, 'codex_project');
     };
     assert.equal(replay(), undefined, 'actual single-shell wrapper and complete persisted receipt');
+    const nativeEnvelope = rollout({ type: 'message', role: 'user', id: 'msg_envelope', content: [{ type: 'input_text',
+      text: done.message.content + '\n[Payload: {"taskId":"orca-task","dispatchId":"ctx_fixture","outcome":"succeeded"}]' }] });
+    setTranscript(nativeEnvelope, execSubmit, execReceipt(persisted));
+    assert.equal(stop(false, 'codex_project'), undefined, 'native bracketed payload uses the matching registration');
+    const otherDispatch = structuredClone(persisted);
+    otherDispatch.submission.executions[0].dispatchId = 'ctx_other';
+    setTranscript(nativeEnvelope, execSubmit, execReceipt(otherDispatch));
+    assert.equal(stop(false, 'codex_project'), 'block', 'native envelope cannot use another Dispatch registration');
     const patchedSubmit = rollout({ ...execSubmit.payload, input: `text(await tools.apply_patch(${JSON.stringify('*** Begin Patch\n*** Add File: fixture.json\n+{}\n*** End Patch')}));\n` + execSubmit.payload.input });
     const patchedReceipt = execReceipt(persisted);
     patchedReceipt.payload.output.splice(1, 0, { type: 'input_text', text: '{}' });
@@ -349,6 +363,11 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       ['different operation', value => { value.result.name = 'project.read'; }],
       ['revision mismatch', value => { value.result.result.revision++; }],
       ['missing request', value => { value.submission.requestId = ''; }],
+      ['different execution Run', value => { value.submission.executions[0].runId = 'run_other'; }],
+      ['different execution task', value => { value.submission.executions[0].taskId = 'other-task'; }],
+      ['different execution Dispatch', value => { value.submission.executions[0].dispatchId = 'ctx_other'; }],
+      ['missing execution', value => { delete value.submission.executions; }],
+      ['invalid execution list', value => { value.submission.executions = {}; }],
       ['before report', value => { value.submission.submittedAt = '2026-11-18T23:59:00.000Z'; }],
       ['missing submission time', value => { delete value.submission.submittedAt; }]
     ]) {
@@ -358,6 +377,16 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     }
     const laterReport = { ...report, id: 'msg_later', created_at: '2026-11-19T00:02:00.000Z' };
     assert.equal(replay(execSubmit, execReceipt(persisted), codexResult('codex-check', JSON.stringify({ ok: true, result: { messages: [laterReport] } }))), 'block', 'later report still needs registration');
+    const businessTask = structuredClone(persisted);
+    businessTask.submission.taskId = 'business-task';
+    assert.equal(replay(execSubmit, execReceipt(businessTask)), undefined, 'business task IDs may differ from Orca task IDs');
+    const untimedReport = { ...report };
+    delete untimedReport.created_at;
+    const untimedMail = codexResult('codex-check', JSON.stringify({ ok: true, result: { messages: [untimedReport] } }));
+    setTranscript(codexCheck, untimedMail, execSubmit, execReceipt(persisted));
+    assert.equal(stop(false, 'codex_project'), undefined, 'same-identity receipt observed after untimed native report');
+    setTranscript(execSubmit, execReceipt(persisted), codexCheck, untimedMail);
+    assert.equal(stop(false, 'codex_project'), 'block', 'an earlier receipt cannot resolve a later untimed report');
     assert.equal(replay(execSubmit, rollout({ type: 'function_call_output', call_id: 'exec-submit', output: JSON.stringify(persisted) }), execReceipt(persisted)), undefined, 'only the validated custom result can complete the pair');
     assert.equal(replay(execSubmit, { ...execReceipt(persisted), payload: { ...execReceipt(persisted).payload, is_error: true } },
       rollout({ type: 'function_call_output', call_id: 'exec-submit', output: JSON.stringify(persisted) })), 'block', 'failed custom result cannot fall back to direct shell output');

@@ -1301,7 +1301,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       const taskId = text(object(input.task).id, '任务编号', 200)
       if (!written.tasks.some(t => t.id === taskId)) {
         const task = await store.archive.storedTask(written, taskId)
-        if (task) return { ...result, submitted: { id: task.id, phase: task.phase, ...(task.submittedAt !== undefined && { submittedAt: task.submittedAt }),
+        if (task) return { ...result, submitted: { id: task.id, phase: task.phase, executions: task.executions, ...(task.submittedAt !== undefined && { submittedAt: task.submittedAt }),
           pendingAcceptance: task.acceptance.some(a => a.status === 'pending'), pendingDecision: task.decisions.some(d => d.answer === undefined),
           decisionQuestionIds: task.decisions.filter(d => d.answer === undefined).flatMap(d => d.orcaQuestions?.map(q => q.id) ?? []) } }
       }

@@ -112,7 +112,7 @@ export class ProjectArchive {
       const latest: Submissions = new Map()
       for await (const { batch } of this.batches(p, prior?.end)) {
         const tasks = batch.tasks ?? []
-        projectSubmissions({ ...p, tasks }).forEach((proof, i) => {
+        projectSubmissions({ tasks }).forEach((proof, i) => {
           if (!latest.has(tasks[i].id)) latest.set(tasks[i].id, proof)
         })
       }

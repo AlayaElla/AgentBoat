@@ -230,19 +230,20 @@ test('submit emits the hook receipt only for the exact saved write and preserves
       const raw = JSON.stringify(input);
       const fingerprint=process.env.TEST_UNMATCHED?'wrong':createHash('sha256').update(raw).digest('hex');
       const archived=!!process.env.TEST_ARCHIVED, task={...input.task,acceptance:archived?[]:[{status:'pending'}]};
-      return {ok:true,result:{result:{submitted:archived?{id:task.id,phase:task.phase,pendingAcceptance:false,pendingDecision:false}:undefined,project:{
+      return {ok:true,result:{result:{submitted:archived?{id:task.id,phase:task.phase,submittedAt:task.submittedAt,executions:task.executions,pendingAcceptance:false,pendingDecision:false}:undefined,project:{
         ref:{id:input.projectId},revision:2,runId:'run_self',archive:archived?{last:{revision:2,tasks:1}}:undefined,
         tasks:archived?[]:[task],requests:[{id:input.requestId,fingerprint}]
       }}}};
     };`);
-  writeFileSync(input, JSON.stringify({ projectId: 'p1', revision: 1, runId: 'run_self', requestId: 'one', task: { id: 't1', phase: 'ready' } }));
+  const submittedAt = '2026-12-03T02:03:04.000Z', executions = [{ runId: 'run_self', taskId: 'orca-task', dispatchId: 'ctx_task', agent: 'codex' }];
+  writeFileSync(input, JSON.stringify({ projectId: 'p1', revision: 1, runId: 'run_self', requestId: 'one', task: { id: 't1', phase: 'ready', submittedAt, executions } }));
   try {
     const call = (unmatched, archived = false) => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'submit', input], {
       encoding: 'utf8', windowsHide: true, stdio: ['ignore','pipe','pipe'], env: { ...process.env, TEST_UNMATCHED: unmatched ? '1' : '', TEST_ARCHIVED: archived ? '1' : '' }
     });
     const raw = call(false), reply = JSON.parse(raw);
     assert.match(raw, /^\{"submission":\{[^\n]+?\},"ok":true,/);
-    assert.deepEqual(reply.submission, { projectId: 'p1', revision: 2, requestId: 'one', taskId: 't1', phase: 'ready', pendingAcceptance: true, pendingDecision: false });
+    assert.deepEqual(reply.submission, { projectId: 'p1', runId: 'run_self', revision: 2, requestId: 'one', taskId: 't1', phase: 'ready', submittedAt, executions, pendingAcceptance: true, pendingDecision: false });
     assert.deepEqual(reply.result.result.project, { ref: { id: 'p1' }, revision: 2, runId: 'run_self' });
     assert.throws(() => call(true), e => e.status === 1 && !e.stdout && /^[^\n]*read "p1" --task "t1"[^\n]*\n$/.test(e.stderr));
     const archived = JSON.parse(call(false, true));

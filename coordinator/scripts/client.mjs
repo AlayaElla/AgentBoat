@@ -172,12 +172,11 @@ try {
       process.stderr.write(`提交回执待核对，请用 read ${JSON.stringify(input.projectId)} --task ${JSON.stringify(input.task?.id)} 核对。\n`);
       process.exit(1);
     }
-    submission = { projectId: project.ref.id, revision: project.revision, requestId: input.requestId, taskId: task.id, phase: task.phase,
+    submission = { projectId: project.ref.id, runId: project.runId, revision: project.revision, requestId: input.requestId, taskId: task.id, phase: task.phase,
       pendingAcceptance: task.pendingAcceptance ?? task.acceptance?.some(a => a.status === 'pending') ?? false,
-      pendingDecision: task.pendingDecision ?? task.decisions?.some(d => d.answer === undefined) ?? false, submittedAt: task.submittedAt };
+      pendingDecision: task.pendingDecision ?? task.decisions?.some(d => d.answer === undefined) ?? false, submittedAt: task.submittedAt, executions: task.executions };
     if (workerQuestion) {
       const registered = new Set(task.decisionQuestionIds ?? task.decisions?.filter(d => d.answer === undefined).flatMap(d => d.orcaQuestions?.filter(q => q.runId === project.runId).map(q => q.id) ?? []));
-      submission.runId = project.runId;
       submission.decisionQuestionIds = input.task.decisions.map(d => d.orcaQuestionId).filter(id => registered.has(id));
     }
   }

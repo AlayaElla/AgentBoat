@@ -212,6 +212,35 @@ test('questions need active work and reports need an authentic successful comple
   assert.equal((await openRunMail([native, answered], run, readWork, now, id)).questions.length, 0)
 })
 
+test('report registration needs exact native identity, successful submit time or observed ordering', () => {
+  const execution = { runId: 'run_A', taskId: 'task_A', dispatchId: 'ctx_A', agent: 'codex' }
+  const report = { ...execution, id: 'msg_A', from: 'dispatch:ctx_A', body: '', at: 100 }
+  const submission = { at: 101, executions: [execution] }
+  assert.equal(reportSubmitted(report, submission), true)
+  assert.equal(reportSubmitted(report, { ...submission, at: 100 }), true)
+  for (const key of ['runId', 'taskId', 'dispatchId'] as const) {
+    assert.equal(reportSubmitted(report, { ...submission, executions: [{ ...execution, [key]: 'other' }] }), false, key)
+    assert.equal(reportSubmitted({ ...report, [key]: undefined }, submission), false, 'missing ' + key)
+  }
+  for (const at of [99, undefined, NaN, Infinity]) assert.equal(reportSubmitted(report, { ...submission, at }), false)
+  for (const executions of [undefined, [], {}, [null]]) assert.equal(reportSubmitted(report, { ...submission, executions } as any), false)
+  const p = fresh(refs[0]); submitTask(p, { ...deliverable, executions: [execution] })
+  p.tasks[0].submittedAt = new Date(99).toISOString(); p.tasks[0].updatedAt = new Date(101).toISOString()
+  assert.equal(reportSubmitted(report, projectSubmissions(p)[0]), false)
+  delete p.tasks[0].submittedAt
+  assert.equal(reportSubmitted(report, projectSubmissions(p)[0]), false)
+  assert.equal(reportSubmitted({ id: 'legacy', from: '', body: '' }, submission, true), false)
+  const untimed = { ...report, at: undefined }
+  assert.equal(reportSubmitted(untimed, submission), false)
+  assert.equal(reportSubmitted(untimed, submission, true), true)
+  assert.equal(reportSubmitted(untimed, { ...submission, at: undefined }, true), false)
+  assert.equal(reportSubmitted(untimed, { ...submission, executions: [{ ...execution, dispatchId: 'other' }] }, true), false)
+  const message = { type: 'worker_done', id: report.id, run_id: execution.runId, from_handle: report.from,
+    created_at: '2026-12-03 02:03:04', payload: JSON.stringify({ ...execution, outcome: 'succeeded' }) }
+  assert.equal(workerReport(message)!.at, Date.parse('2026-12-03T02:03:04Z'))
+  assert.equal(workerReport({ ...message, payload: { _orcaLifecycleRejection: {} } }), undefined)
+})
+
 test('Run mail first reminds the project and escalates once after two hours unless the project submits', async () => {
   const now = Date.now(), project = fresh(refs[0]); project.runId = 'run_report'
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-report-'))
@@ -263,16 +292,21 @@ test('Run mail first reminds the project and escalates once after two hours unle
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
     assert.equal(sent.length, 2)
     await submit(0, 'other-task', 'other-orca-task')
+    assert.equal((await worker.request('workspace.overview')).reports?.length, 1)
+    await coordinator.refreshQuestions(); await coordinator.flushMailbox()
+    assert.equal((await worker.request('workspace.overview')).reports?.length, 1)
+    await submit(1, 'worker-task', 'orca-task')
     assert.deepEqual((await worker.request('workspace.overview')).reports, [])
     raw.id = 'msg_already_submitted'
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
     assert.deepEqual((await worker.request('workspace.overview')).reports, [])
     assert.equal(sent.length, 2)
     const saved = await coordinator.store.get('p1')
-    const task = saved.tasks[0], report = workerReport(raw)!
-    task.executions[0].taskId = 'orca-task'
+    const task = saved.tasks.find(t => t.id === 'worker-task')!, report = workerReport(raw)!
     task.submittedAt = new Date(report.at! - 1000).toISOString()
     task.updatedAt = new Date(report.at! + 1000).toISOString()
+    assert.ok(!projectSubmissions(saved).some(proof => reportSubmitted(report, proof)))
+    task.submittedAt = new Date(report.at! + 1000).toISOString()
     assert.ok(projectSubmissions(saved).some(proof => reportSubmitted(report, proof)))
     task.executions[0].taskId = 'unrelated'
     assert.ok(!projectSubmissions(saved).some(proof => reportSubmitted(report, proof)))
@@ -284,8 +318,11 @@ test('Run mail first reminds the project and escalates once after two hours unle
         filler.updatedAt = new Date(now + 60_000).toISOString()
       }
     })
-    assert.equal(archived.archive?.taskCount, 1)
+    assert.equal(archived.archive?.taskCount, 2)
     assert.ok(!projectSubmissions(archived).some(proof => reportSubmitted(report, proof)))
+    const receipt = (await submit(1, 'worker-task', 'orca-task')).submitted!
+    assert.equal(receipt.id, 'worker-task')
+    assert.ok(reportSubmitted(report, { at: Date.parse(receipt.submittedAt!), executions: receipt.executions }))
     raw.id = 'msg_archived_submission'
     const before = runs.length
     await coordinator.refreshQuestions(); await coordinator.flushMailbox()
@@ -1101,9 +1138,10 @@ test('the first write archives whole completed tasks and submit restores their h
     assert.deepEqual(result.task, old)
     const receipt = (await worker.request('project.agent', original)).submitted!
     assert.equal(receipt.id, old.id)
+    assert.deepEqual(receipt.executions, old.executions)
     assert.ok(!Object.hasOwn(receipt, 'submittedAt'))
     const report = { id: 'm', from: '', body: '', at: Date.parse(old.updatedAt) }
-    assert.deepEqual(await c.store.archive.submittedReports({ ...saved, tasks: [] }, [report]), new Set(['m']))
+    assert.deepEqual(await c.store.archive.submittedReports({ ...saved, tasks: [] }, [report]), new Set())
     // An in-memory version supersedes its archived proof even when the cursor is unchanged.
     const newer = { ...report, at: report.at + 1 }
     assert.deepEqual(await c.store.archive.submittedReports({ ...saved, tasks: [] }, [newer]), new Set())

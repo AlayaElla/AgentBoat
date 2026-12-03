@@ -10,7 +10,7 @@ export function workerReport(message) {
   if (payload?._orcaLifecycleRejection) return;
   const sender = message.from_handle ?? message.from;
   const from = typeof sender === 'string' ? sender : '';
-  const at = Date.parse(message.created_at);
+  const at = Date.parse(typeof message.created_at === 'string' ? message.created_at.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z') : '');
   return {
     id: message.id, from, body: message.body || message.subject || '', runId: message.run_id,
     outcome: typeof payload?.outcome === 'string' ? payload.outcome : undefined,
@@ -20,20 +20,12 @@ export function workerReport(message) {
   };
 }
 
-function reportExecution(report, execution) {
-  if (report.runId && report.runId !== execution.runId) return false;
-  return report.taskId ? report.taskId === execution.taskId : !!report.dispatchId && report.dispatchId === execution.dispatchId;
-}
-
-export function reportSubmitted(report, submission) {
-  return report.at === undefined || submission.at >= report.at ||
-    submission.updatedAt > report.at && !!submission.executions?.some(e => reportExecution(report, e));
+export function reportSubmitted(report, submission, observedAfterReport = false) {
+  return !!(report.runId && report.taskId && report.dispatchId) && Number.isFinite(submission.at) &&
+    (Number.isFinite(report.at) ? submission.at >= report.at : observedAfterReport) &&
+    Array.isArray(submission.executions) && submission.executions.some(e => e?.runId === report.runId && e.taskId === report.taskId && e.dispatchId === report.dispatchId);
 }
 
 export function projectSubmissions(project) {
-  return project.tasks.map(task => {
-    const legacyFeedback = task.submittedAt == null && [...task.acceptance, ...task.decisions].some(item => item.history.some(entry => entry.at === task.updatedAt));
-    const time = Date.parse(task.submittedAt ?? (legacyFeedback ? '' : task.updatedAt));
-    return { at: Number.isFinite(time) ? time : undefined, updatedAt: Date.parse(task.updatedAt), executions: task.executions };
-  });
+  return project.tasks.map(task => ({ at: Date.parse(task.submittedAt), executions: task.executions }));
 }

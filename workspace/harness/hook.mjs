@@ -317,10 +317,14 @@ async function stopBlocker(input, role, codex) {
         if (workerDone.test(header)) markDone({
           type: 'worker_done', id: row.messageId ?? row.message?.id ?? row.uuid,
           from: header.match(/\(([^()]+)\)(?: \[(?:URGENT|HIGH)\])? \(worker_done\)/)?.[1],
-          payload: block.text.match(/^Payload: (\{[^\r\n]+\})\s*$/mi)?.[1]
+          payload: block.text.match(/^\[?Payload: (\{[^\r\n]+\})\]?\s*$/mi)?.[1]
         });
         for (const [id, body] of receivedQuestions(block.text)) markQuestion(id, body, true);
-      } else if (row.type === 'user' && !row.isMeta) questions.clear();
+      } else if (row.type === 'user' && !row.isMeta) {
+        questions.clear();
+        // Legacy notifications stay in Orca for review without blocking every later turn.
+        for (const report of pending.values()) if (!report.taskId || !report.dispatchId) pending.delete(report.id);
+      }
     }
     for (const block of blocks) {
       if (row.type === 'assistant' && block.type === 'tool_use' && rules.shells.has(block.name)) {
@@ -369,8 +373,15 @@ async function stopBlocker(input, role, codex) {
         for (const [, receipt] of body.matchAll(/\{"submission":(\{[^\r\n]*?\}),"ok":true[,}]/g)) {
           const submission = jsonResult(receipt);
           if (submission?.projectId !== role.projectId || typeof submission.requestId !== 'string') continue;
-          const time = Date.parse(submission.submittedAt ?? raw.timestamp);
-          for (const report of pending.values()) if (reportSubmitted(report, { at: Number.isFinite(time) ? time : undefined })) pending.delete(report.id);
+          const time = Date.parse(submission.submittedAt);
+          if (!block.is_error && submission.runId === role.runId && submission.requestId.trim() &&
+              typeof submission.taskId === 'string' && submission.taskId && Number.isInteger(submission.revision) && submission.revision >= 0 && Number.isFinite(time) &&
+              ['working', 'ready', 'completed', 'blocked', 'paused'].includes(submission.phase) &&
+              typeof submission.pendingAcceptance === 'boolean' && typeof submission.pendingDecision === 'boolean') {
+            for (const report of pending.values()) {
+              if (!report.taskId || !report.dispatchId || reportSubmitted(report, { at: time, executions: submission.executions }, true)) pending.delete(report.id);
+            }
+          }
           if (submission.phase === 'blocked' || submission.pendingDecision && !submission.decisionQuestionIds?.length) questions.clear();
           if (!block.is_error && submission.runId === role.runId && Array.isArray(submission.decisionQuestionIds)) {
             for (const id of submission.decisionQuestionIds) if (/^msg_[\w-]+$/.test(id)) { business.delete(id); handled.add(id); }
