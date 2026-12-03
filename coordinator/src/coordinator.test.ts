@@ -97,11 +97,12 @@ test('project content and client receipts return while background session invent
 test('native Run questions skip the project reminder and escalate once unless answered', async () => {
   const p = fresh(refs[0]); p.runId = 'run_fake'
   const host = mockHost({ storage: { 'project:p1': p as any, workspace: { version: 1, revision: 0, runId: 'run_main', session: mainSession, requests: [] } } })
-  const ask = { id: 'msg_question', from_handle: 'dispatch:fake', to_handle: 'run:run_fake', run_id: 'run_fake', thread_id: 'msg_question',
-    type: 'question', subject: 'Question', sequence: 10, created_at: new Date().toISOString(), body: '请登录\n从这台机器打开浏览器', read: 1 }
+  const ask = { id: 'msg_question', from_handle: 'structworker_fake', to_handle: 'run:run_fake', run_id: 'run_fake', thread_id: 'msg_question',
+    type: 'question', subject: 'Question', sequence: 10, created_at: new Date().toISOString(), body: '请登录\n从这台机器打开浏览器', read: 1,
+    payload: JSON.stringify({ dispatchId: 'fake', taskId: 'orca-task' }) }
   const noise = Array.from({ length: inboxLimit - 3 }, (_, i) => ({ ...ask, id: 'msg_noise' + i, type: 'status', sequence: i + 20 }))
-  const reply = { ...ask, id: 'msg_reply', from_handle: 'run:run_fake', to_handle: ask.from_handle, type: 'status', subject: 'Re: Question', sequence: 11 }
-  const status = { runId: p.runId, taskId: 'orca-task', dispatchId: 'fake', dispatchStatus: 'dispatched', workerState: 'ready' }
+  const reply = { ...ask, id: 'msg_reply', from_handle: 'run:run_fake', to_handle: 'dispatch:fake', type: 'status', subject: 'Re: Question', sequence: 11 }
+  const status = { runId: p.runId, taskId: 'orca-task', dispatchId: 'fake', dispatchStatus: 'dispatched', workerState: 'ready', agentTerminalHandle: ask.from_handle }
   const task = { id: status.taskId, run_id: p.runId, status: 'dispatched', completed_at: null }
   let rows = [...noise, ask, { ...reply, to_handle: 'dispatch:wrong' }, { ...reply, thread_id: 'msg_other' }, { ...reply, type: 'question' }], failure = true
   const sent: string[] = [], runs: string[] = []
@@ -210,6 +211,56 @@ test('questions need active work and reports need an authentic successful comple
   }
   const answered = { ...native, id: 'msg_answer', type: 'status', subject: 'Re: Question', to_handle: native.from_handle, sequence: 2 }
   assert.equal((await openRunMail([native, answered], run, readWork, now, id)).questions.length, 0)
+})
+
+test('question replies accept only verified dispatch aliases with a matching thread and later sequence and time', async () => {
+  const run = 'run_aliases', now = Date.now(), at = now - questionWait - 1000
+  const worker = { runId: run, taskId: 'task_aliases', dispatchId: 'ctx_aliases', dispatchStatus: 'dispatched',
+    workerState: 'ready', agentTerminalHandle: 'structworker_aliases' }
+  const task = { id: worker.taskId, run_id: run, status: 'dispatched' }
+  const question = { id: 'msg_question', run_id: run, thread_id: null, type: 'question', subject: 'Question',
+    from_handle: worker.agentTerminalHandle, to_handle: 'run:' + run, sequence: 10, created_at: new Date(at).toISOString(),
+    body: '请确认', read: 1, payload: JSON.stringify({ taskId: worker.taskId, dispatchId: worker.dispatchId }) }
+  const reply = { id: 'msg_reply', run_id: run, thread_id: question.id, type: 'status', subject: 'Re: Question',
+    from_handle: 'orca_session_id:main', to_handle: 'dispatch:' + worker.dispatchId, sequence: 11, created_at: new Date(at + 1000).toISOString() }
+  const readWork = async () => ({ workers: [worker], tasks: [task] })
+  const pending = async (messages: Record<string, unknown>[]) => (await openRunMail(messages, run, readWork, now)).questions.map(q => q.id)
+  assert.deepEqual(await pending([question]), [question.id])
+  assert.deepEqual(await pending([{ ...question, read: 0 }]), [question.id])
+  assert.deepEqual(await openRunMail([question, { ...reply, to_handle: question.from_handle }], run,
+    async () => { throw Error('same-address replies must not query workers or tasks') }, now), { questions: [], reports: [] })
+  for (const from_handle of [worker.agentTerminalHandle, 'dispatch:' + worker.dispatchId]) {
+    for (const to_handle of [worker.agentTerminalHandle, 'dispatch:' + worker.dispatchId]) {
+      assert.deepEqual(await pending([{ ...question, from_handle }, { ...reply, to_handle }]), [])
+    }
+  }
+  const sameSecond = new Date(at).toISOString().slice(0, 19).replace('T', ' ')
+  assert.deepEqual(await pending([{ ...question, created_at: sameSecond }, { ...reply, created_at: sameSecond }]), [])
+  for (const invalid of [
+    { ...reply, run_id: 'run_other' }, { ...reply, thread_id: 'msg_other' }, { ...reply, thread_id: null },
+    { ...reply, subject: 'Re: Other' }, { ...reply, to_handle: 'dispatch:ctx_other' }, { ...reply, to_handle: 'structworker_other' },
+    { ...reply, type: 'question' }, { ...reply, sequence: 9 }, { ...reply, sequence: 10 },
+    { ...reply, sequence: undefined }, { ...reply, sequence: 10.5 }, { ...reply, sequence: NaN },
+    { ...reply, created_at: new Date(at - 1000).toISOString() }, { ...reply, created_at: new Date(now + 1).toISOString() },
+    { ...reply, created_at: undefined }, { ...reply, created_at: 'invalid' }
+  ]) {
+    assert.deepEqual(await pending([question, invalid]), [question.id], JSON.stringify(invalid))
+    if (invalid.to_handle === reply.to_handle) {
+      assert.deepEqual(await pending([question, { ...invalid, to_handle: question.from_handle }]), [question.id], JSON.stringify(invalid))
+    }
+  }
+  const earlier = { ...reply, sequence: 20, created_at: new Date(at - 1000).toISOString() }
+  assert.deepEqual(await pending([question, earlier, reply]), [])
+  const other = { ...worker, dispatchId: 'ctx_other', taskId: 'task_other', agentTerminalHandle: 'structworker_other' }
+  const otherQuestion = { ...question, id: 'msg_other', thread_id: question.id, from_handle: other.agentTerminalHandle,
+    payload: JSON.stringify({ taskId: other.taskId, dispatchId: other.dispatchId }) }
+  const result = await openRunMail([question, otherQuestion, reply], run, async () => ({
+    workers: [worker, other], tasks: [task, { ...task, id: other.taskId }]
+  }), now)
+  assert.deepEqual(result.questions.map(q => q.id), [otherQuestion.id])
+  const exact = { ...question, thread_id: question.id,
+    payload: JSON.stringify({ question: question.body, taskId: worker.taskId, dispatchId: worker.dispatchId }) }
+  assert.equal((await openRunMail([exact, reply], run, readWork, now, question.id)).questions.length, 0)
 })
 
 test('report registration needs exact native identity, successful submit time or observed ordering', () => {
