@@ -253,7 +253,7 @@ test('host catalog matches exact local IDs even without workspaces, refusing a t
     const children = ['/child-a', '/child-b'].map(path => ({ ...workspace, id: `repo::${path}`, projectId: 'repo', path }))
     host.respond('workspace.list', { workspaces: children, truncated: false })
     assert.deepEqual(await runtime.projects(api.host), [{ ...projects[0], workspace: '' }])
-    host.respond('workspace.list', { workspaces: children.toReversed(), truncated: false })
+    host.respond('workspace.list', { workspaces: [...children].reverse(), truncated: false })
     assert.deepEqual(await runtime.projects(api.host), [{ ...projects[0], workspace: '' }])
     host.respond('workspace.list', { workspaces: [], truncated: true })
     assert.deepEqual(await runtime.projects(api.host), [{ ...projects[0], workspace: '' }])
