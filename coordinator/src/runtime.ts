@@ -4,11 +4,12 @@ import type { LeadContact, ContactRoutes } from './model'
 import { execFile, type ExecFileOptions } from 'node:child_process'
 import { promisify } from 'node:util'
 import { existsSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { pathToFileURL } from 'node:url'
 import type { AgentSession, Delivery, InstalledAgent, ProjectRef } from './model'
-import { fail, projectKey } from './store'
+import { artifactUrl, fail, projectKey, text } from './store'
 import { readAgents, type AgentsSnapshot } from './agents'
 import type { Project } from './model'
 import type { HostApi } from 'orca/host'
@@ -18,6 +19,32 @@ import { workerReport, type WorkerReport } from '../scripts/worker-reports.mjs'
 import { activeUserDataPath, localOrcaClient, localOrcaRequest, ownerMessages, pluginKey, release } from '../scripts/orca-cli.mjs'
 
 export const readTimeout = 5000
+export async function projectArtifactLocation(host: HostApi<'worker'> | undefined, ref: ProjectRef, value: unknown) {
+  const url = text(value, '成果路径', 4096)
+  try { return { root: ref.path, url: artifactUrl(url, ref.path), workspace: ref.workspace } }
+  catch (error) {
+    if (ref.hostId !== 'local' || !path.isAbsolute(url)) throw error
+    // Preserve canonical filenames under an authoritative root alias (for example macOS /var).
+    const canonical = await realpath(ref.path).catch(() => ref.path)
+    if (path.relative(ref.path, canonical)) {
+      try { return { root: canonical, url: artifactUrl(url, canonical), workspace: ref.workspace } } catch {}
+    }
+    if (!host) throw error
+    const list = await host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) })
+    const candidates = list.workspaces.filter(w => {
+      if (w.projectId !== ref.repoId || (w.hostId ?? 'local') !== 'local') return false
+      try { artifactUrl(url, w.path); return true } catch { return false }
+    })
+    // Match the containing workspace, never an arbitrary workspace from this repository.
+    const workspace = candidates.sort((a, b) => b.path.length - a.path.length)[0]
+    if (!workspace) {
+      if (list.truncated) fail('工作区列表未完整返回，请刷新后重试')
+      throw error
+    }
+    return { root: workspace.path, url: artifactUrl(url, workspace.path),
+      workspace: /^(?:id:|identity:|folder:)/.test(workspace.id) ? workspace.id : `id:${workspace.id}` }
+  }
+}
 const execute = promisify(execFile)
 export async function revealArtifact(file: string, directory: boolean, platform = process.platform,
   run: (command: string, args: string[], options: ExecFileOptions) => Promise<unknown> = execute) {

@@ -51,12 +51,14 @@ export function fresh(ref: ProjectRef): Project {
   return { version: 1, ref, revision: 0, runId: '', roles: { design: 'codex', code: 'codex', review: 'codex' },
     tasks: [], events: [], deliveries: [], requests: [] }
 }
-export function artifactUrl(value: unknown, root: string): string {
+export function artifactUrl(value: unknown, root: string | string[]): string {
   const url = text(value, '成果路径', 4096)
   if (/^https?:\/\//i.test(url)) { new URL(url); return url }
   if (!path.isAbsolute(url)) fail('成果应为项目内绝对路径或 HTTP(S) 链接')
-  const relative = path.relative(root, url)
-  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) fail('成果路径不属于当前项目')
+  if (!(Array.isArray(root) ? root : [root]).some(base => {
+    const relative = path.relative(base, url)
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+  })) fail('成果路径不属于当前项目')
   return path.resolve(url)
 }
 
@@ -276,7 +278,7 @@ export function expireArtifact(task: Task, id: string, reason?: string): void {
   if (reason) artifact.expiryReason = reason
 }
 
-export function submitTask(project: Project, raw: unknown): void {
+export function submitTask(project: Project, raw: unknown, artifactRoots: string[] = [project.ref.path]): void {
   const input = object(raw)
   const id = text(input.id, '任务编号', 200)
   const old = project.tasks.find(x => x.id === id)
@@ -298,7 +300,7 @@ export function submitTask(project: Project, raw: unknown): void {
       expirations.set(id, a.reason === undefined || a.reason === '' ? undefined : text(a.reason, '过期原因'))
       continue
     }
-    const artifact: Artifact = { id, label: text(a.label, '成果名称', 200), url: artifactUrl(a.url, project.ref.path), version: text(a.version, '成果版本', 200) }
+    const artifact: Artifact = { id, label: text(a.label, '成果名称', 200), url: artifactUrl(a.url, artifactRoots), version: text(a.version, '成果版本', 200) }
     const previous = task.artifacts.find(x => x.id === artifact.id)
     if (previous) {
       if (previous.url !== artifact.url || previous.version !== artifact.version) fail('成果编号已存在；新版本请登记新的成果编号')

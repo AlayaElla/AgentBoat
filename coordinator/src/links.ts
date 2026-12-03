@@ -16,6 +16,7 @@ import { LinkFiles } from './link-files'
 import { feedbackFileUnavailable } from './feedback-drafts'
 import { setTimeout as delay } from 'node:timers/promises'
 import { validAgentId } from '../../workspace/agent-launch.mjs'
+import { projectArtifactLocation } from './runtime'
 
 type Scope = 'none' | 'summary' | 'details'
 const catalogPollMin = 2_000, catalogPollMax = 8_000
@@ -347,7 +348,7 @@ export class WorkspaceLinks {
   private syncing = new Map<string, { work: Promise<string | undefined>; version: string }>()
   private listening = ''
   private error = ''
-  constructor(private orca: Pick<OrcaWorkerApi, 'storage' | 'secrets'> & Partial<Pick<OrcaWorkerApi, 'log' | 'panels'>>, private projects: () => Promise<Project[]>, private changed: () => void, private chooseHost = invitationHost, private enqueue?: (peer: Peer, messages: IncomingMessage[]) => Promise<void>, private activity?: () => Promise<LocalActivity>, files = new LinkFiles(), private checkCatalog?: () => Promise<unknown>, private applyFeedback?: (peer: Peer, input: DelegatedFeedback, attachmentData?: unknown) => Promise<string | undefined>) {
+  constructor(private orca: Pick<OrcaWorkerApi, 'storage' | 'secrets'> & Partial<Pick<OrcaWorkerApi, 'log' | 'panels' | 'host'>>, private projects: () => Promise<Project[]>, private changed: () => void, private chooseHost = invitationHost, private enqueue?: (peer: Peer, messages: IncomingMessage[]) => Promise<void>, private activity?: () => Promise<LocalActivity>, files = new LinkFiles(), private checkCatalog?: () => Promise<unknown>, private applyFeedback?: (peer: Peer, input: DelegatedFeedback, attachmentData?: unknown) => Promise<string | undefined>) {
     this.messages = new LinkMessages(files)
     this.artifacts = new LinkArtifacts(files, line => orca.log?.(line), progress => orca.panels?.post('workspace.artifactProgress', progress))
     this.stream = new ArtifactStream(this.artifacts, connect, async (peerId, ref) => {
@@ -644,7 +645,8 @@ export class WorkspaceLinks {
     if (artifact.expired) fail(reasonText('expired'))
     if (!delegatedProject(project).tasks.find(t => t.id === ref.taskId)?.artifacts.some(a => a.id === ref.artifactId)) fail(reasonText('withdrawn'))
     if (/^https?:/i.test(artifact.url)) fail(reasonText('web'))
-    return { root: project.ref.path, file: artifact.url, version: artifact.version }
+    const { root, url } = await projectArtifactLocation(this.orca.host, project.ref, artifact.url)
+    return { root, file: url, version: artifact.version }
   }
   async submitFeedback(connectionId: string, input: unknown, loadAttachments?: (request: DelegatedFeedback) => Promise<AttachmentData>): Promise<FeedbackReply> {
     const request = feedbackRequest(input)

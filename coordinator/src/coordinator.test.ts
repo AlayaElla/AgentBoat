@@ -1,7 +1,7 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { testCoordinator as createCoordinator } from './test-runtime'
 import { refs, deliverable, sample } from './fixtures'
-import { fresh, feedback, fingerprint, submitTask, ProjectStore, overview, notifyWorkspace } from './store'
+import { fresh, feedback, fingerprint, projectKey, submitTask, ProjectStore, overview, notifyWorkspace } from './store'
 import { report } from './links'
 import { notifyFeishu } from './feishu'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
@@ -811,6 +811,7 @@ test('local artifact actions validate registered paths and archived tasks before
     ], acceptance: [] })
     p.tasks[0].artifacts.push(artifact('outside', `${dir}${path.sep}..${path.sep}outside`))
     const host = mockHost({ storage: { 'project:p2': p as any }, results: {
+      'workspace.list': { workspaces: [], truncated: false },
       'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Current', branch: '', terminals: [] } : null,
       'editor.open': async () => { if (editorDenied) throw Error('编辑器权限不足'); return { opened: true } }
     } })
@@ -875,6 +876,90 @@ test('local artifact actions validate registered paths and archived tasks before
       assert.equal(host.calls.some(c => c.method === 'workspace.open'), false)
       assert.equal(host.callsOf('editor.open').length, 2)
       assert.deepEqual(revealed, [[file, false], [await realpath(docs), true], [file, false]])
+    } finally { c.stop(); await worker.deactivate() }
+  } finally { await rm(temp, { recursive: true, force: true }) }
+})
+
+test('artifact actions retain old child files only through authoritative local repository workspaces', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'artifact-workspaces-'))
+  const root = path.join(temp, 'official'), child = path.join(temp, 'old-child'), outside = child + '\u00a0'
+  const repoId = 'artifact-repo', id = projectKey('local', repoId), childId = `${repoId}::${child}`
+  const ref = { ...refs[0], id, repoId, path: child, workspace: `id:${childId}` }, project = fresh(ref)
+  const browsed: [string, string][] = [], revealed: [string, boolean][] = []
+  let currentRoot = child, active = 'folder:current', truncated = false, c!: ReturnType<typeof createCoordinator>
+  let spaces = [{ id: childId, projectId: repoId, path: child, hostId: 'local', kind: 'worktree', name: 'Old child', branch: null }]
+  try {
+    await Promise.all([mkdir(root), mkdir(child), mkdir(outside)])
+    for (const name of ['review.md', 'preview.html', 'archive.zip']) await writeFile(path.join(child, name), '# old child result')
+    await writeFile(path.join(outside, 'private.html'), 'private')
+    await symlink(outside, path.join(child, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')
+    const artifact = (id: string, file: string) => ({ id, label: id, version: 'v1', url: path.join(child, file) })
+    await mkdir(path.join(child, 'docs'))
+    const artifacts = [artifact('md', 'review.md'), artifact('web', 'preview.html'), artifact('zip', 'archive.zip'),
+      artifact('folder', 'docs'), artifact('escape', 'escape/private.html')]
+    submitTask(project, { ...deliverable, artifacts, acceptance: [] })
+    const host = mockHost({ storage: { [`project:${id}`]: project as any }, results: {
+      'project.list': async () => ({ projects: [{ id: repoId, name: ref.name, path: currentRoot, hostId: 'local', kind: 'git' }], truncated: false }),
+      'workspace.list': async () => ({ workspaces: spaces, truncated }),
+      'workspace.readContext': async () => ({ workspaceId: active, displayName: 'Current', branch: '', terminals: [] }),
+      'editor.open': { opened: true }
+    } })
+    const runtime = new OrcaRuntime(async () => 'unused')
+    const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
+      projects: host => runtime.projects(host),
+      openArtifactPage: async (workspace, file) => { browsed.push([workspace, file]) },
+      revealArtifact: async (file, directory) => { revealed.push([file, directory]) }
+    }, undefined, path.join(temp, 'exports')) } }, { host })
+    try {
+      const request = (artifactId: string) => ({ projectId: id, taskId: deliverable.id, artifactId })
+      const open = (artifactId: string) => worker.request('project.openArtifact', request(artifactId))
+      const reveal = (artifactId: string) => worker.request('project.openArtifactFolder', request(artifactId))
+      await open('md')
+      currentRoot = root
+      await open('md'); await open('web'); await reveal('zip'); await reveal('folder')
+      assert.match(await readFile(browsed.at(-2)![1], 'utf8'), /old child result/)
+      assert.equal(browsed.at(-1)![1], await realpath(path.join(child, 'preview.html')))
+      assert.ok(browsed.every(([workspace]) => workspace === 'folder:current'))
+      assert.deepEqual(revealed, [[await realpath(path.join(child, 'archive.zip')), false], [await realpath(path.join(child, 'docs')), true]])
+      const current = await worker.request('project.agent.read', { projectId: id })
+      assert.ok('project' in current && current.project)
+      assert.equal(current.project.ref.path, root)
+      assert.equal(current.project.ref.workspace, '')
+      await assert.rejects(() => open('zip'), /无法跨工作区打开/)
+      active = childId
+      await open('zip')
+      assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: childId, path: 'archive.zip' }])
+      active = 'folder:current'
+      for (const workspaces of [[], [{ ...spaces[0], projectId: 'another-repo' }], [{ ...spaces[0], hostId: 'runtime:other-host' }]]) {
+        const saved = spaces; spaces = workspaces
+        await assert.rejects(() => open('web'), /不属于当前项目/)
+        await assert.rejects(() => reveal('folder'), /不属于当前项目/)
+        spaces = saved
+      }
+      const owned = spaces; spaces = []; truncated = true
+      await assert.rejects(() => open('web'), /工作区列表未完整返回/)
+      spaces = owned; truncated = false
+      await assert.rejects(() => open('escape'), /不属于当前项目/)
+      await assert.rejects(() => reveal('escape'), /不属于当前项目/)
+      const submit = async (artifacts: typeof project.tasks[number]['artifacts']) => worker.request('project.agent', {
+        projectId: id, operation: 'submit', revision: (await c.store.get(id)).revision, requestId: randomUUID(),
+        task: { id: deliverable.id, phase: 'ready', artifacts }
+      })
+      await writeFile(path.join(child, 'new.html'), 'new child result')
+      await submit([{ ...artifacts[0], label: 'Renamed old result' }, artifact('new', 'new.html')])
+      await open('new')
+      assert.equal((await c.store.get(id)).tasks[0].artifacts.find(a => a.id === 'md')!.label, 'Renamed old result')
+      const saved = spaces; spaces = [{ ...spaces[0], projectId: 'another-repo' }]
+      await assert.rejects(() => submit([artifact('unowned', 'unowned.html')]), /不属于当前项目/)
+      spaces = saved
+      const archived = await c.store.mutate(id, undefined, p => {
+        p.tasks[0].updatedAt = '2020-01-01'
+        for (let i = 0; i < 20; i++) submitTask(p, { ...deliverable, id: String(i), phase: 'completed', acceptance: [] })
+      })
+      const source = { ...request('md'), archiveEnd: archived.archive!.end }
+      await worker.request('project.openArtifact', source)
+      await worker.request('project.openArtifactFolder', source)
+      assert.equal(host.callsOf('workspace.open').length, 0)
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
 })

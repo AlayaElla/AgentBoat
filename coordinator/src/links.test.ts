@@ -19,8 +19,10 @@ import { testCoordinator as createCoordinator, testFiles } from './test-runtime'
 
 async function instance(name: string, configured = true, chooseHost = () => '127.0.0.1', files = testFiles()) {
   const storage = new Map<string, any>(), secrets = new Map<string, string>()
+  const workspaces: { id: string; projectId: string; hostId: string; path: string }[] = []
   const logs: string[] = [], progress: ArtifactProgress[] = []
   const api = { log: (line: string) => logs.push(line), panels: { post: (_: string, value: ArtifactProgress) => { progress.push(value) } },
+    host: { call: async (method: string) => { assert.equal(method, 'workspace.list'); return { workspaces, truncated: false } } },
     storage: { get: async (k: string) => structuredClone(storage.get(k) ?? null), set: async (k: string, v: any) => { storage.set(k, structuredClone(v)) } },
     secrets: { get: async (k: string) => secrets.get(k) ?? null, set: async (k: string, v: string) => { secrets.set(k, v) }, delete: async (k: string) => { secrets.delete(k) } } }
   const projects = structuredClone([sample().project!, fresh(refs[1])])
@@ -32,7 +34,7 @@ async function instance(name: string, configured = true, chooseHost = () => '127
     const initial = await links.snapshot()
     await links.configure({ revision: initial.revision, name, enabled: true, host: '127.0.0.1', port: 0, publicUrl: '', tls: false })
   }
-  return { links, storage, secrets, projects, create, logs, progress, counts }
+  return { links, storage, secrets, projects, create, logs, progress, counts, workspaces }
 }
 async function until(check: () => boolean | Promise<boolean>) {
   const end = performance.now() + 4000
@@ -349,7 +351,7 @@ test('a late ordinary response cannot overwrite a newer report returned with a l
   } finally { resume(); a.links.stop(); b.links.stop() }
 })
 
-test('peer artifacts use authenticated loopback in both directions, cache complete versions and recheck access', async () => {
+test('peer artifacts use authenticated loopback in both directions, retain owned child paths and recheck access', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'peer-artifact-'))
   const received = testFiles(), receive = received.receive.bind(received)
   let chunks = 0, afterChunk: (() => void) | undefined
@@ -373,6 +375,12 @@ test('peer artifacts use authenticated loopback in both directions, cache comple
   }
   const local = add(a), remote = add(b)
   try {
+    const official = path.join(root, 'official')
+    await mkdir(official)
+    for (const side of [a, b]) {
+      side.projects[0].ref.path = official
+      side.workspaces.push({ id: `${side.projects[0].ref.repoId}::${dir}`, projectId: side.projects[0].ref.repoId, hostId: 'local', path: dir })
+    }
     await writeFile(file, bytes)
     await a.links.start(); await b.links.start()
     const { id } = (await b.links.join((await a.links.invite()).invitation!.code)).peers[0]
@@ -394,6 +402,12 @@ test('peer artifacts use authenticated loopback in both directions, cache comple
       await unauthenticated.text()
     }
     const get = (s = b) => s.links.openArtifact(id, ref)
+    for (const patch of [{ projectId: 'another-repo' }, { hostId: 'runtime:other-host' }]) {
+      const saved = { ...a.workspaces[0] }
+      Object.assign(a.workspaces[0], patch)
+      await assert.rejects(get, /不属于/)
+      Object.assign(a.workspaces[0], saved)
+    }
     const [first, concurrent] = await Promise.all([get(), get()])
     assert.deepEqual(first, concurrent)
     assert.deepEqual([first.name, first.type, first.size], ['drawing.md', 'text/markdown', bytes.length])
@@ -421,8 +435,10 @@ test('peer artifacts use authenticated loopback in both directions, cache comple
     assert.equal(cached.key, second.key)
     const alias = path.join(root, 'project-alias')
     await symlink(dir, alias, 'junction')
+    const owned = a.workspaces.splice(0)
     a.projects[0].ref.path = alias
     assert.equal((await get()).key, second.key)
+    a.workspaces.push(...owned)
     a.projects[0].ref.path = dir
     const source = stream.source.bind(stream)
     let checks = 0

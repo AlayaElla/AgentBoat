@@ -11,8 +11,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { takeoverActive, waitingForProjectLead, actingMain, workspaceBackupInFlight, type AgentSession, type Project, type ProjectLead, type ProjectRef, type Snapshot, type SourceEvent, type Delivery, type MessagingSnapshot } from './model'
 import type { ProjectLeadRequest } from './protocol'
 import { FeishuSources, notifyFeishu, verifyFeishuDecision, type MessageTransport } from './feishu'
-import { OrcaRuntime, defaultExecutable, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
-import { ProjectStore, artifactUrl, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, resetBackup, retainRecent, receiveEvent, recordSource, submitTask, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
+import { OrcaRuntime, defaultExecutable, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
+import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, resetBackup, retainRecent, receiveEvent, recordSource, submitTask, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash, linkMessageHistory } from './link-messages'
 import { feedbackAttachment, feedbackBytes, fileType, LinkFiles } from './link-files'
@@ -1280,7 +1280,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         const previous = p.tasks.find(t => t.id === taskId)
         progressOnly = !!previous && previous.phase === task.phase && Object.keys(task).every(key => ['id', 'phase', 'progress'].includes(key))
         const before = progressOnly ? undefined : structuredClone(p)
-        submitTask(p, input.task)
+        await submitArtifactTask(p, input.task, ref)
         const taskAfter = p.tasks.find(t => t.id === taskId)!
         activityChanged = !!previous?.executions.length || !!taskAfter.executions.length
           ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
@@ -1327,6 +1327,13 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     changed(ref.id)
     return { projects: refs, project: projectView(project) }
   })
+  async function submitArtifactTask(p: Project, raw: unknown, ref: ProjectRef) {
+    const task = object(raw), roots = new Set([ref.path])
+    for (const artifact of Array.isArray(task.artifacts) ? task.artifacts : []) {
+      if (!artifact?.expired) roots.add((await projectArtifactLocation(orca.host, ref, artifact?.url)).root)
+    }
+    submitTask(p, raw, [...roots])
+  }
   async function registeredArtifact(input: ProjectArtifactRef) {
     const ref = await requireProject(input.projectId)
     if (ref.hostId !== 'local') fail('请选择本项目的本机成果')
@@ -1334,7 +1341,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const tasks = input.archiveEnd === undefined ? p.tasks : (await store.archive.page(p, input.archiveEnd)).tasks
     const a = tasks?.find(x => x.id === input.taskId)?.artifacts.find(x => x.id === input.artifactId)
     if (!a) fail('请选择本项目的本机成果')
-    return { ref, url: artifactUrl(a.url, ref.path) }
+    return projectArtifactLocation(orca.host, ref, a.url)
   }
   async function registeredFeedbackFile(input: FeedbackTarget & { attachmentId: string }, caller?: { runId: string; caller: string }) {
     const target = feedbackTarget(input), p = await ensure(target.projectId)
@@ -1374,9 +1381,9 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (!result.path) fail('附件无法读取')
     return { name: file.name, path: result.path }
   })
-  async function localArtifact(ref: ProjectRef, url: string) {
+  async function localArtifact(directory: string, url: string) {
     if (/^https?:/i.test(url)) fail('请选择本项目的本机成果')
-    const [root, file] = await Promise.all([realpath(ref.path), realpath(url)]).catch(() => fail('成果文件不存在或无法访问'))
+    const [root, file] = await Promise.all([realpath(directory), realpath(url)]).catch(() => fail('成果文件不存在或无法访问'))
     const relative = path.relative(root, file)
     if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) fail('成果路径不属于当前项目')
     const info = await stat(file).catch(() => fail('成果文件不存在或无法访问'))
@@ -1391,12 +1398,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       await runtime.openArtifactPage(target, source)
       return { opened: true }
     }
-    const { ref, url } = await registeredArtifact(input)
+    const { root: directory, workspace, url } = await registeredArtifact(input)
     if (/^https?:\/\//i.test(url)) {
       await runtime.openArtifactPage(target, url)
       return { opened: true }
     }
-    const { root, file, info } = await localArtifact(ref, url)
+    const { root, file, info } = await localArtifact(directory, url)
     if (!info.isFile()) fail('成果文件不存在或无法访问')
     const canBrowse = (name: string) => /^\.(?:html?|jpe?g|png|gif|webp|svg|avif|bmp|ico|pdf|txt|mp4|webm)$/i.test(path.extname(name))
     if (isMarkdownArtifact(url)) {
@@ -1406,14 +1413,14 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if (!canBrowse(file) || kindFromFilename(url) !== kindFromFilename(file)) fail('成果实际文件类型与登记不符')
       await runtime.openArtifactPage(target, file)
     } else {
-      if (workspaceId(ref.workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')
+      if (!workspace || workspaceId(workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')
       await orca.host.call('editor.open', { workspaceId: workspaceId(active), path: path.relative(root, file).split(path.sep).join('/') }, { signal: AbortSignal.timeout(readTimeout) })
     }
     return { opened: true }
   })
   orca.panels.handle('project.openArtifactFolder', async input => {
-    const { ref, url } = await registeredArtifact(input)
-    const { file, info } = await localArtifact(ref, url)
+    const { root, url } = await registeredArtifact(input)
+    const { file, info } = await localArtifact(root, url)
     const directory = info.isDirectory()
     if (!directory && !info.isFile()) fail('成果文件不存在或无法访问')
     await runtime.revealArtifact(file, directory)
