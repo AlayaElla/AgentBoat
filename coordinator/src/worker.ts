@@ -367,7 +367,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         const refreshRegistry = catalogUnavailable || changed && catalog !== undefined
         if (changed) {
           agentsDirty = true
-          if (catalog) links.localChanged()
+          if (catalog) { links.localChanged(); void scheduleActivity() }
         }
         catalog = refs
         catalogUnavailable = false

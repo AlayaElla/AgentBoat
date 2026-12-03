@@ -110,11 +110,12 @@ function remoteUnavailable(key: string) {
 }
 const sharesAllProjects = (p: LinksSnapshot['peers'][number]) => p.state === 'active' && p.scope !== 'none' && p.allProjects
 const pending = (p?: string) => groupedAttention(all.attention).filter(a => !p || a.projectId === p)
-const needs = () => live.ok ? live.agents.filter(a => a.state === 'need') : []
+let visibleProjectIds = new Set<string>()
+const needs = () => live.ok ? live.agents.filter(a => a.state === 'need' && visibleProjectIds.has(a.projectId)) : []
 const agentInboxKey = (id: string) => JSON.stringify(['agent', id])
 const total = () => inboxRows().length
 const projectCount = (id: string) => pending(id).length + needs().filter(a => a.projectId === id).length
-const projectAgents = (id?: string) => live.ok ? live.agents.filter(a => (!id || a.projectId === id) && isRecentAgent(a)) : []
+const projectAgents = (id?: string) => live.ok ? live.agents.filter(a => (!id || a.projectId === id) && visibleProjectIds.has(a.projectId) && isRecentAgent(a)) : []
 const relative = (at?: number | string) => {
   if (!at) return '未知'
   const n = Date.now() - (typeof at === 'number' ? at : Date.parse(at))
@@ -406,6 +407,7 @@ async function readOverview(seq: number, manual = false) {
       const next = await req('workspace.overview')
       if (seq !== refreshSeq) return false
       all = next
+      visibleProjectIds = new Set(next.projects.map(p => p.ref.id))
       overviewIssue = ''
       return true
     } catch (e) {
