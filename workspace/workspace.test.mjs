@@ -1,10 +1,9 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, cpSync, appendFileSync, existsSync, rmSync, mkdirSync, realpathSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, cpSync, appendFileSync, existsSync, rmSync, mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import code from './templates/code.json' with { type: 'json' };
@@ -124,20 +123,13 @@ function handlePlugin(name, input, s, save, leadPreferences) {
       if (s.failSettings) throw Error('settings unavailable');
       s.project.roles = input.roles;
       if (input.template && !s.project.leadAgents) s.project.leadAgents = leadPreferences(input.template);
-      s.project.revision++; save(); return { project: s.project };
-    case 'project.agent':
-      if (input.operation === 'submit') {
-        if (s.bindOnReceipt && input.requestId.endsWith('-receipt')) {
-          s.bindOnReceipt = false; s.project.runId = 'run_project'; s.project.revision++; save();
-        }
-        if (input.revision !== s.project.revision) {
-          throw Object.assign(Error('项目已更新，请刷新后再提交'), { code: 'invalid_request' });
-        }
-        s.project.requests.push({ id: input.requestId, fingerprint: createHash('sha256').update(JSON.stringify(input)).digest('hex') });
-        s.project.tasks.push(input.task); s.project.revision++; save();
-      }
-      return { project: s.project, lead: s.lead };
-    case 'workspace.message':
+      s.project.revision++; save(); return { project: s.project, lead: s.lead };
+    case 'project.agent.read': {
+      assert.equal(input.full, false);
+      const { ref, revision, runId, roles, leadAgents } = s.project;
+      return { project: { ref, revision, runId, roles, ...(leadAgents && { leadAgents }), tasks: [], events: [] }, lead: s.lead };
+    }
+    case 'workspace.message.receipt':
       if (input.runId !== s.main.runId) throw Error('主 Run 不匹配');
       if (!s.project.messages.some(m => m.requestId === input.requestId)) { s.project.messages.push(input); s.project.revision++; save(); }
       return { project: s.project, ...(!s.project.runId ? { queued: '项目还没有主会话，已排队' } : {}) };
@@ -168,7 +160,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 const real = cp.execFileSync;
 cp.execFileSync = (executable, args, options) => {
-  if (executable === process.execPath || executable === 'git') return real(executable, args, options);
+  if (executable === process.execPath || executable === 'git') {
+    if (args[1] === 'read' && args.includes('--full')) throw Error('workspace must use the short project read');
+    return real(executable, args, options);
+  }
   if (executable !== 't39-fake-orca') throw Error('Unexpected command ' + executable);
   appendFileSync(process.env.T39_LOG, JSON.stringify(args) + '\\n');
   const s = JSON.parse(readFileSync(process.env.T39_STATE));
@@ -176,7 +171,6 @@ cp.execFileSync = (executable, args, options) => {
   const save = () => writeFileSync(process.env.T39_STATE, JSON.stringify(s));
   const arg = key => args[args.indexOf(key) + 1];
   switch (args.slice(0, 2).join(' ')) {
-    case 'repo list': return done({ repos: s.repos });
     case 'repo add': return done({ repo: s.repos[0] });
     case 'repo show': return done({ repo: s.repos[0] });
     case 'project setup-update':
@@ -184,8 +178,6 @@ cp.execFileSync = (executable, args, options) => {
       if (args.includes('--worktree-base-path')) s.repos[0].worktreeBasePath = arg('--worktree-base-path');
       save(); return done({});
     case 'orchestration run-current': return done({ run: { id: s.main.runId } });
-    case 'agent installed': return done({ agents: ['antigravity', 'claude', 'codex'].map(id => ({ id })) });
-    case 'worktree create': return done({ launch: { outcome: { kind: 'terminal', handle: 'fake-worker' }, prompt: { outcome: 'handed-to-terminal' } } });
   }
   throw Error('Unexpected Orca command: ' + args.slice(0,2));
 };
@@ -202,20 +194,26 @@ syncBuiltinESMExports();`);
   const { cliBridge } = await import(pathToFileURL(path.join(release, 'coordinator/scripts/cli-bridge.mjs')));
   const host = cliBridge({ panels: { handle() {} } });
   const leadPreferences = id => templateLeadPreferences(JSON.parse(readFileSync(path.join(home, 'templates', id + '.json'))));
-  for (const name of ['workspace.agent', 'projects.list', 'project.agent', 'project.settings', 'project.lead', 'workspace.message']) {
+  for (const name of ['workspace.agent', 'projects.list', 'project.agent.read', 'project.settings', 'project.lead', 'workspace.message.receipt']) {
     host.api.panels.handle(name, input => {
       appendFileSync(log, JSON.stringify(['installed', name]) + '\n');
       const s = read();
       if (name === 'project.lead') {
         assert.equal(input.startOnly, true);
         assert.equal(input.workspace, s.ref.workspace);
+        if (s.bindOnLaunch) {
+          s.project.runId = 'run_project'; s.project.revision++; set(s);
+          return { binding: { runId: s.project.runId } };
+        }
         assert.equal(s.project.runId, '');
+        if (s.lead?.takeover?.state === 'uncertain') throw Error('请先核对并取消上一次接管请求');
         s.project.leadAgents ??= leadPreferences(input.template);
         const leadAgents = s.project.leadAgents ?? defaultLeadAgents;
         appendFileSync(log, JSON.stringify(['agent', 'launch', '--agent', leadAgents.primary.agent, '--prompt', path.join(profile, 'agentboat-current', input.introduction)]) + '\n');
         const takeover = s.failLaunch ? { state: 'uncertain', target: { handle: '' }, error: '未确认 agent 收到提示词' }
           : { state: 'waiting', target: { handle: 'orca_session_id:fake-project-lead' } };
         s.lead = { takeover }; s.project.revision++; set(s);
+        if (s.loseLaunchReply) throw Error('模拟丢失启动回执');
         return { binding: s.lead, leadAgents };
       }
       return handlePlugin(name, input, s, () => set(s), leadPreferences);
@@ -236,7 +234,7 @@ syncBuiltinESMExports();`);
     installedWorkspace: (op, payload) => command(path.join(release, 'workspace/workspace.mjs'), op, payload) };
 }
 
-test('first message initializes only its own home, opens Antigravity and reuses the pending launch until expiry', async t => {
+test('messages use native takeover state without a second launch journal', async t => {
   const f = await fakeWorkspace(t);
   const options = ['--agent', 'antigravity'];
   const first = await f.message('message-1');
@@ -247,8 +245,9 @@ test('first message initializes only its own home, opens Antigravity and reuses 
   assert.equal(existsSync(path.join(f.projectDir, '.git')), false);
   assert.equal((await f.message('message-2')).autoLaunch.reused, true);
   assert.equal(f.calls().filter(args => args[0] === 'agent').length, 1);
-  const profile = path.join(f.home, 'projects/auto/p1/1.json');
-  const pending = JSON.parse(readFileSync(profile)); pending.at = new Date(Date.now() - 11 * 60_000).toISOString(); writeFileSync(profile, JSON.stringify(pending));
+  assert.equal(existsSync(path.join(f.home, 'projects/auto')), false);
+  assert.equal(existsSync(path.join(f.home, 'requests')), false);
+  assert.equal(existsSync(path.join(f.home, 'assignments')), false);
   const expired = f.read(); expired.lead.takeover.state = 'expired'; f.set(expired);
   assert.equal((await f.message('message-3')).autoLaunch.reused, false);
   assert.deepEqual(f.calls().filter(args => args[0] === 'agent').map(args => args.slice(args.indexOf('--agent'), args.indexOf('--prompt'))), [options, options]);
@@ -268,7 +267,7 @@ test('an in-flight panel takeover keeps a relayed message queued without opening
   assert.equal(f.read().project.messages.length, 1);
 });
 
-test('auto launch refuses the main directory, duplicate paths, remote or already bound projects and missing workspaces', async t => {
+test('auto launch verifies the main binding, project identity, local directory and workspace', async t => {
   const f = await fakeWorkspace(t);
   const withState = async (requestId, change, reason) => {
     const s = structuredClone(f.state); change(s); f.set(s);
@@ -277,7 +276,8 @@ test('auto launch refuses the main directory, duplicate paths, remote or already
     if (!s.project.runId) assert.equal(result.queued, '项目还没有主会话，已排队');
   };
   await withState('own', s => { s.main.session.path = f.projectDir; }, /自己的目录/);
-  await withState('duplicate', s => { s.repos.push({ id: 'same', path: path.join(f.projectDir, '..', path.basename(f.projectDir)) }); }, /重复登记/);
+  await withState('wrong-main', s => { s.main.session.handle = 'orca_session_id:another-main'; }, /已绑定的工作间主 agent/);
+  await withState('wrong-id', s => { s.ref.id = 'other'; }, /完整编号/);
   await withState('remote', s => { s.ref.hostId = 'ssh:remote'; }, /本机登记/);
   await withState('bound', s => { s.project.runId = 'run_project'; }, /已绑定/);
   await withState('missing-workspace', s => { s.ref.workspace = ''; }, /当前没有工作区/);
@@ -294,6 +294,7 @@ test('an uncertain launch preserves the queued message and waits for inspection'
 
 test('manual create shares launch defaults and the same pending-project guard', async t => {
   const f = await fakeWorkspace(t);
+  writeFileSync(path.join(f.projectDir, 'owner.txt'), 'existing content');
   const lead = await f.workspace('create', { requestId: 'manual-create', path: f.projectDir, name: 'agentboat-demo-existing', source: { kind: 'existing' } });
   assert.equal(lead.agent, 'antigravity'); assert.equal(lead.model, undefined); assert.equal(lead.effort, undefined);
   assert.equal(lead.handle, 'orca_session_id:fake-project-lead');
@@ -302,41 +303,11 @@ test('manual create shares launch defaults and the same pending-project guard', 
   assert.equal(leadAgents, undefined);
   assert.equal((await f.message('after-manual')).autoLaunch.reused, true);
   assert.equal(f.calls().filter(args => args[0] === 'agent').length, 1);
+  assert.deepEqual(readdirSync(f.projectDir), ['owner.txt']);
+  assert.equal(readFileSync(path.join(f.projectDir, 'owner.txt'), 'utf8'), 'existing content');
 });
 
-for (const bindOnReceipt of [false, true]) test(`dispatch records its notice when binding ${bindOnReceipt ? 'races the receipt' : 'is still pending'}`, async t => {
-  const f = await fakeWorkspace(t);
-  f.state.bindOnReceipt = bindOnReceipt; f.state.project.roles.code = 'antigravity'; f.set();
-  execFileSync('git', ['init', '--quiet'], { cwd: f.projectDir });
-  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture'], { cwd: f.projectDir });
-  const result = await f.workspace('dispatch', { projectId: 'p1', requestId: 'dispatch-1', role: 'code', ...(bindOnReceipt ? { template: 'code' } : {}), name: 'agentboat-demo-worker', text: '只在隔离测试中处理', source: 'fake source' });
-  assert.equal(result.autoLaunch.handle, 'orca_session_id:fake-project-lead');
-  assert.equal(result.handle, 'fake-worker');
-  assert.equal(result.notification.status, bindOnReceipt ? 'recorded' : 'queued');
-  const calls = f.calls(), kinds = calls.map(args => args.slice(0, 2).join(' '));
-  assert.ok(kinds.indexOf('agent launch') < kinds.indexOf('worktree create'));
-  assert.equal(kinds.includes('orchestration send'), false);
-  const launch = calls.find(args => args[0] === 'worktree');
-  assert.equal(launch[launch.indexOf('--agent') + 1], 'antigravity');
-  assert.match(launch[launch.indexOf('--prompt') + 1], /禁用 Computer Use.*按实际差异归并.*核对项目待处理事项.*不向主人发聊天选择框.*已有同一验收或决定时，在回报里带上原任务和事项编号.*绑定后送达/);
-  assert.deepEqual(f.read().project.tasks.map(task => task.id), ['direct-dispatch-1', 'direct-dispatch-1']);
-  assert.deepEqual(f.read().project.messages.map(m => [m.runId, m.requestId]), [['run_main', 'dispatch-1-notice']]);
-});
-
-test('dispatch starts the project lead with the selected non-default template', async t => {
-  const f = await fakeWorkspace(t);
-  execFileSync('git', ['init', '--quiet'], { cwd: f.projectDir });
-  execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture'], { cwd: f.projectDir });
-  const mainAgent = { agent: 'codex', model: 'gpt-6.2-sol' };
-  mkdirSync(path.join(f.home, 'templates'), { recursive: true });
-  writeFileSync(path.join(f.home, 'templates/codex-sol.json'), JSON.stringify({ ...code, id: 'codex-sol', mainAgent, backupAgent: null }));
-  const result = await f.workspace('dispatch', { projectId: 'p1', requestId: 'dispatch-custom', template: 'codex-sol', name: 'agentboat-demo-worker', text: '模拟派活', source: 'fake source' });
-  assert.equal(result.autoLaunch.agent, mainAgent.agent);
-  assert.equal(result.autoLaunch.model, mainAgent.model);
-  assert.deepEqual(f.read().project.leadAgents, { primary: mainAgent, backup: null });
-});
-
-test('installed create resumes settings and dispatch records its notice through the local bridge', async t => {
+test('installed create resumes settings and reads the native pending binding through the local bridge', async t => {
   const f = await fakeWorkspace(t), workspace = f.installedWorkspace;
   const input = { requestId: 'installed-create', path: f.projectDir, name: 'agentboat-demo-bridge', source: { kind: 'existing' } };
   execFileSync('git', ['init', '--quiet'], { cwd: f.projectDir });
@@ -349,20 +320,21 @@ test('installed create resumes settings and dispatch records its notice through 
   assert.equal(failed.stage, 'needs-inspection');
   delete failed.projectId; // v0.1.20 recorded only the registration receipt.
   writeFileSync(file, JSON.stringify(failed));
-  const state = f.read(); state.failSettings = false; state.bindOnReceipt = true; f.set(state);
+  const state = f.read(); state.failSettings = false; f.set(state);
   const created = await workspace('create', input);
   assert.equal(created.stage, 'awaiting-project-binding');
-  assert.deepEqual(await workspace('create', input), created);
-  const task = await workspace('dispatch', { projectId: 'p1', requestId: 'installed-dispatch', name: 'agentboat-demo-worker', text: '模拟派活', source: 'fake source' });
-  assert.equal(task.notification.status, 'recorded');
+  const resumed = await workspace('create', input);
+  assert.equal(resumed.stage, 'awaiting-project-binding');
+  assert.equal(resumed.handle, created.handle);
+  assert.equal(resumed.reused, true);
   const prompts = f.calls().filter(args => args.includes('--prompt')).map(args => args[args.indexOf('--prompt') + 1]);
-  assert.equal(prompts.length, 2);
+  assert.equal(prompts.length, 1);
   for (const prompt of prompts) {
     assert.match(prompt, /agentboat-current/);
     assert.ok(!prompt.includes('a'.repeat(64)));
   }
   const calls = f.calls().map(args => args.slice(0, 2).join(' '));
-  for (const once of ['repo add', 'project setup-update', 'agent launch', 'installed workspace.message'])
+  for (const once of ['repo add', 'project setup-update', 'agent launch'])
     assert.equal(calls.filter(call => call === once).length, 1, once);
   assert.equal(calls.filter(call => call === 'installed project.settings').length, 2);
 });
@@ -387,20 +359,88 @@ test('legacy create journal closes against a manually bound folder project', asy
   assert.deepEqual(JSON.parse(readFileSync(file)), result);
   assert.deepEqual(await f.workspace('create', input), result);
   assert.deepEqual(f.calls().map(args => args[0] === 'installed' ? args[1] : args.slice(0, 2).join(' ')),
-    ['repo show', 'projects.list', 'project.agent']);
+    ['repo show', 'projects.list', 'project.agent.read', 'repo show', 'projects.list', 'project.agent.read']);
 });
 
-test('retry after an uncertain create launch never opens another session, even after expiry', async t => {
+test('create resumes against an uncertain native launch without resending', async t => {
   const f = await fakeWorkspace(t);
   f.state.failLaunch = true; f.set();
   const input = { requestId: 'uncertain-create', path: f.projectDir, name: 'agentboat-demo-uncertain', source: { kind: 'existing' } };
-  await assert.rejects(f.workspace('create', input), /未确认 agent 收到提示词/);
-  const file = path.join(f.home, 'projects/auto/p1/1.json');
-  const attempt = JSON.parse(readFileSync(file));
-  attempt.at = '2000-01-01T00:00:00Z';
-  writeFileSync(file, JSON.stringify(attempt));
-  await assert.rejects(f.workspace('create', input), /已有启动记录/);
+  assert.equal((await f.workspace('create', input)).stage, 'needs-inspection');
+  assert.equal((await f.workspace('create', input)).stage, 'needs-inspection');
+  assert.equal(existsSync(path.join(f.home, 'projects/auto')), false);
   for (const once of ['repo add', 'project setup-update', 'agent launch']) {
     assert.equal(f.calls().filter(args => args.slice(0, 2).join(' ') === once).length, 1, once);
   }
+});
+
+test('new directories retain skill initialization and custom template launch settings', async t => {
+  const f = await fakeWorkspace(t);
+  const destination = path.join(f.directory, 'agentboat-demo-new');
+  f.state.ref.path = destination; f.state.repos[0].path = destination; f.set();
+  const mainAgent = { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
+  mkdirSync(path.join(f.home, 'templates'), { recursive: true });
+  writeFileSync(path.join(f.home, 'templates/custom.json'), JSON.stringify({ ...code, id: 'custom', mainAgent, backupAgent: null }));
+  const input = { requestId: 'new-create', template: 'custom', path: destination, name: 'agentboat-demo-new', source: { kind: 'empty' } };
+  const result = await f.workspace('create', input);
+  assert.equal(result.agent, mainAgent.agent);
+  assert.equal(result.model, mainAgent.model);
+  assert.equal(result.effort, mainAgent.effort);
+  assert.equal(readFileSync(path.join(destination, '.agents/skills/.gitattributes'), 'utf8'), '* -text\n');
+  assert.equal(existsSync(path.join(destination, '.agentboat/skill-proposals')), true);
+  assert.deepEqual(f.read().project.leadAgents, { primary: mainAgent, backup: null });
+  await f.workspace('create', input);
+  assert.equal(f.calls().filter(args => args[1] === 'project.settings').length, 1);
+  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 1);
+});
+
+test('a lost startup reply and a binding race are resolved from native state', async t => {
+  const f = await fakeWorkspace(t);
+  f.state.loseLaunchReply = true; f.set();
+  const result = await f.message('lost-reply');
+  assert.equal(result.autoLaunch.status, 'awaiting-project-binding');
+  assert.equal(result.autoLaunch.handle, 'orca_session_id:fake-project-lead');
+  assert.equal((await f.message('after-lost-reply')).autoLaunch.reused, true);
+  const bound = structuredClone(f.state); bound.bindOnLaunch = true; f.set(bound);
+  assert.equal((await f.message('bound-during-launch')).autoLaunch.status, 'already-bound');
+  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 1);
+});
+
+test('only the last old auto journal without native proof blocks a new launch', async t => {
+  const f = await fakeWorkspace(t);
+  const logDir = path.join(f.home, 'projects/auto/p1');
+  mkdirSync(logDir, { recursive: true });
+  const file = path.join(logDir, '1.json');
+  const original = JSON.stringify({ stage: 'needs-inspection', at: '2000-01-01T00:00:00Z', mainAgent: { agent: 'codex' } });
+  writeFileSync(file, original);
+  assert.match((await f.message('legacy-unconfirmed')).autoLaunch.reason, /旧项目主会话启动结果待核对/);
+  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 0);
+  writeFileSync(path.join(logDir, '2.json'), JSON.stringify({ stage: 'delegated-to-takeover' }));
+  assert.equal((await f.message('legacy-settled')).autoLaunch.status, 'awaiting-project-binding');
+  assert.deepEqual(readdirSync(logDir), ['1.json', '2.json']);
+  assert.equal(readFileSync(file, 'utf8'), original);
+});
+
+test('an old create launch without native proof is retained and never resent', async t => {
+  const f = await fakeWorkspace(t);
+  const input = { requestId: 'old-launch', path: f.projectDir, name: 'agentboat-demo-old-launch', source: { kind: 'existing' } };
+  f.state.ref.name = input.name; f.set();
+  const file = path.join(f.home, 'projects', input.requestId + '.json');
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ input, requestId: input.requestId, projectId: 'p1', stage: 'needs-inspection',
+    registered: { repo: f.state.repos[0] }, launchAttempted: true }));
+  await assert.rejects(f.workspace('create', input), /已有启动记录/);
+  assert.equal(JSON.parse(readFileSync(file)).launchAttempted, true);
+  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 0);
+});
+
+test('init preserves old dispatch provenance while the removed command cannot start work', async t => {
+  const f = await fakeWorkspace(t);
+  const files = [path.join(f.home, 'assignments/old.json'), path.join(f.projectDir, '.agentboat/assignments/old-source.md')];
+  for (const file of files) { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, 'original evidence'); }
+  await f.workspace('init', {});
+  await assert.rejects(f.workspace('dispatch', {}), /用法/);
+  assert.equal(api.dispatch, undefined);
+  for (const file of files) assert.equal(readFileSync(file, 'utf8'), 'original evidence');
+  assert.deepEqual(f.calls(), []);
 });

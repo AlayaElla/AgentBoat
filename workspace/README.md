@@ -25,7 +25,7 @@ node workspace/workspace.mjs templates
 
 插件只处理仍在执行、最近 24 小时内的回报和问题。回报超过 30 分钟仍未提交，或问题超过 10 分钟仍未回复，先提醒项目主会话一次。首次投递后过 2 小时仍待处理，再提醒工作间主 agent，由它判断是否告知主人。项目主会话实际登记的待决定、受阻和待验收事项进入「等你处理」。
 
-`AGENTBOAT_HOME` 默认 `~/.agentboat`；init 保留已有模板和记忆，不覆盖定制。目录有 templates、memory、projects（立项日志）、assignments（派活日志）、requests（插件请求原文）。记忆有独立 Git 仓库，脚本只暂存不提交；主人的明确内容和推断分开，外部工作间单独目录。所有来源与日志可能含用户原话，按本机私有资料保管，不放凭据。
+`AGENTBOAT_HOME` 默认 `~/.agentboat`；init 保留已有模板和记忆，不覆盖定制。目录有 templates、memory、projects（立项阶段日志）。记忆有独立 Git 仓库，脚本只暂存不提交；主人的明确内容和推断分开，外部工作间单独目录。旧 assignments、requests、projects/auto 和项目内 `.agentboat/assignments/` 的原文、回执及成果引用原样保留。所有来源与日志可能含用户原话，按本机私有资料保管，不放凭据。
 
 `client.mjs` 的命令和输入见 [桥接说明](../coordinator/skill/orca-project-coordinator/references/bridge.md)，其中代录主人结论用 `feedback`。工作间连接在插件「设置 → 工作间连接」中管理，`links-*` 命令见 [工作间连接](../coordinator/LINKS.md)。
 
@@ -50,7 +50,7 @@ node workspace/workspace.mjs templates
 node workspace/workspace.mjs create create.json
 ```
 
-source 可省略以沿用模板；kind=empty 建不存在的空目录并登记 folder；existing 使用原目录（.git 存在则登记 git）；clone 另附 url，用 Git 克隆到不存在的目标，再通过 Orca 登记。目录准备可用文件系统/Git，登记、项目设置、agent 启动、工作树均经 Orca。已有内容不清理、不初始化 Git、不自动提交，clone 支持 HTTPS/SSH/本机 Git 地址，凭据由 Git 管理。
+source 可省略以沿用模板；kind=empty 建不存在的空目录并登记 folder；existing 把原目录直接交 Orca（.git 存在则登记 git），不写入 skill 或其他项目文件；clone 另附 url，用 Git 克隆到不存在的目标，再通过 Orca 登记。新建和克隆目录照常准备项目 skill。目录准备可用文件系统/Git，登记、项目设置、agent 启动、工作树均经 Orca。已有内容不清理、不初始化 Git、不自动提交，clone 支持 HTTPS/SSH/本机 Git 地址，凭据由 Git 管理。
 
 新 Git 项目的独立工作树目录设在相邻的 `<项目目录名>-worktrees`，只设置新登记项目的 host setup。create 不覆盖已绑定项目。脚本回执为 awaiting-project-binding；项目主 agent 自己开启项目协作、创建 Run 和绑定；读取插件和 run-show 确认后才算立项完成。模板角色会同步到项目设置和首句话。
 
@@ -58,11 +58,11 @@ source 可省略以沿用模板；kind=empty 建不存在的空目录并登记 f
 
 从同一个 AgentBoat 入口再运行 `node workspace/workspace.mjs create create.json`，沿用原文件的全部字段和 requestId。原文件遗失时，用 `$AGENTBOAT_HOME/projects/<requestId>.json` 的 `input` 对象还原。脚本按登记回执核对本机 repoId、目录和唯一项目。已经有人绑定主会话时，日志以 `already-bound` 收尾，记录当前 runId 和分工是否匹配模板，保留现有分工。
 
-尚未绑定且已完成显示名设置时，原请求只补缺少的分工并启动一次。若提示核对项目设置，在 Orca 确认原显示名；Git 项目也需核对工作树目录。若已有启动记录，先核对并绑定那次启动的会话，再用原请求收尾。缺少登记回执时先在 Orca 核对原目录；已经登记的项目可用下文的主会话入口接手。同一请求并发运行时只有一份能执行。若进程意外退出且留下 `projects/<requestId>.lock`，核对锁内 PID 已退出后仅移除该锁，保留 JSON 日志。
+尚未绑定且已完成显示名设置时，原请求只补缺少的分工，启动状态以 Worker 的接管记录和 Orca 启动回执为准。已在途时回读原会话；结果不明时返回 needs-inspection。若提示核对项目设置，在 Orca 确认原显示名；Git 项目也需核对工作树目录。旧立项日志已记启动、却没有原生接管证明时，先核对并绑定已有会话，再用原请求收尾。缺少登记回执时先在 Orca 核对原目录；已经登记的项目可用下文的主会话入口接手。同一请求并发运行时只有一份能执行。若进程意外退出且留下 `projects/<requestId>.lock`，核对锁内 PID 已退出后仅移除该锁，保留 JSON 日志。
 
 ## 项目 skill
 
-项目的唯一编辑源是 `.agents/skills/<name>/SKILL.md`；Claude 副本由审核发布脚本写到 `.claude/skills/<name>`，两者随 Git 合并。副本保存完整内容与辅助文件，无需符号链接或管理员权限。`create` 在登记前幂等准备源目录、字节保留的 `.gitattributes` 和草稿目录，不覆盖已有文件；已有项目也可手动 `init`。
+项目的唯一编辑源是 `.agents/skills/<name>/SKILL.md`；Claude 副本由审核发布脚本写到 `.claude/skills/<name>`，两者随 Git 合并。副本保存完整内容与辅助文件，无需符号链接或管理员权限。`create` 只为新建或克隆目录准备源目录、字节保留的 `.gitattributes` 和草稿目录，不覆盖已有文件；已有项目需要时单独执行下面的 `project-skills.mjs init`。
 
 官方读取位置（2026-11-14 核对）：
 
@@ -92,36 +92,23 @@ node workspace/project-skills.mjs publish --root <工作树> --name demo-check -
 
 ## 直接派活
 
-项目请求默认用 `client.mjs message` 交给项目主会话拆解、派工和验收。以下入口用于主人明确要求直接派活的情况。
+项目请求默认用 `client.mjs message` 交项目主会话，在原项目 Run 用 Orca 原生 `worker-start` 派工。先读当前 Orca 的 `orchestration` 技能。核对精确项目编号、完整路径、repoId、hostId 和绑定的 Run；普通项目请求继续使用原 Run。
 
-从 `node coordinator/scripts/client.mjs projects` 取得完整项目编号，核对路径、repoId、hostId。项目必须是本机登记且已有提交的 Git 仓库。未绑定项目主 agent 时，工作间主 agent 先自动开主会话。
-
-```json
-{
-  "requestId": "direct-my-app-001",
-  "projectId": "精确项目编号",
-  "template": "code",
-  "role": "code",
-  "name": "fix-title",
-  "title": "调整标题",
-  "text": "把页面标题改成工作间",
-  "source": "主人 / Orca 会话编号 / 消息编号 / 2026-11-14"
-}
-```
+主人明确让工作间直接派工时，工作间在自己的 Run 用同一原生入口派工，按官方指南选择项目和工作区。Git 任务需要隔离时用 `new-child`，已有工作区或 folder 项目用 `current` 或明确的已有 selector。任务书保留主人原话、来源、原项目任务和已有待验收或待决定编号，说明文件所有权、禁止真实桌面操作、验证边界和回报方式。
 
 ```powershell
-node workspace/workspace.mjs dispatch dispatch.json
+orca orchestration worker-start --environment local --agent codex --worktree new-child --name fix-title --spec-file task.md --json
 ```
 
-脚本在已绑定的工作间主 agent 会话内运行，从 Orca 环境取实际调用会话。先登记插件任务和项目内 `.agentboat/assignments/` 来源原文，再用 `orca worktree create --no-parent --agent ... --setup skip` 启动执行者并登记回执。启动通知由插件队列投递给项目主 Run，未绑定时等绑定后再投递。独立 agent 完成后读项目当前绑定的 Run 并回报成果。插件任务中保留来源和回执，启动不等于做完或验收。
+示例在当前项目目录执行，代理按项目分工或主人指定选择。任务、工作树、启动回执、提问与 worker_done 都由 Orca 管理，沿用回执里的 Run、taskId、dispatchId 和恢复指令。工作间直接派工收到结果后交回项目主会话，在原任务合并成果和用户验收；执行者不另开验收，也不改主 Run 绑定。启动回执只证明启动和提示词投递。
 
 ## 项目主会话自动启动
 
-工作间主 agent 用 `client.mjs message` 转话时，插件先保存原话和待投递记录。项目尚未绑定时，回执显示「项目还没有主会话，已排队」，脚本用默认 `code` 模板开主会话。直接派活使用已保存的项目分工；角色代理与模板一致时，沿用模板的模型、推理强度和启动方式。自动启动保留项目名、文件、Git 和项目已有分工。缺少工作间脚本目录时会先 `init`，保留已有模板和记忆。
+工作间主 agent 用 `client.mjs message` 转话时，插件先保存原话和待投递记录。项目尚未绑定时，回执显示「项目还没有主会话，已排队」，脚本通过现有 Worker 的 `project.lead/startOnly` 启动。Worker 按项目已保存的主备设置或默认 `code` 模板调用 Orca，并统一维护接管状态。自动启动保留项目名、文件、Git 和已有分工。缺少工作间脚本目录时会先 `init`，保留已有模板和记忆。
 
-回执 `autoLaunch` 包含项目名、状态和已确认的会话 handle、模型、强度及启动方式。最近 10 分钟内已经有一次启动时复用同一份记录。启动回执不明时先核对日志，不换编号重复转话。工作间主 agent 自己的目录不算项目，不在 `projects` 里，也不会自动开。重复登记、远端项目和已绑定项目同样不会自动开。缺少工作区时，先在 Orca 准备工作区，排队的消息仍保留。
+回执 `autoLaunch` 给出项目名和状态；确认新启动时带会话 handle、模型、强度及启动方式。已有接管时返回原 handle；不确定状态先核对 Orca 原回执，不换编号重发。工作间主 agent 自己的目录不算项目，不在 `projects` 里，也不会自动开。远端项目和已绑定项目同样不会自动开。缺少工作区时，先在 Orca 准备工作区，排队的消息仍保留。
 
-派活请求按 requestId 防止二次启动。立项续做规则见上文。失败时查看 projects/assignments 日志和其中完整回执。脚本不会自动清理未知 agent，按 Orca 版本指南恢复，避免重复执行和丢失数据。当前脚本是一次性 CLI，不做常驻轮询，状态与回报由主 agent 会话接收并读取。
+不再生成 `projects/auto` 启动日志。只有没有原生接管记录的旧启动，才回读该项目最后一份数字编号日志；旧结果未确认时停止重发，不按经过时间猜测成功或退出。立项仍保留 `projects/<requestId>.json` 的必要阶段和原登记回执。脚本不会自动清理未知 agent；原生派工按 Orca 版本指南恢复，旧成果引用的文件原样保留。当前脚本是一次性 CLI，不做常驻轮询。
 
 ## 长期记忆
 

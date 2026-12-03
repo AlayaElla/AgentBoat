@@ -16,7 +16,7 @@ description: 用户说“开启工作间管理”或“工作间：”时，在 
 AgentBoat 入口在 `{{AGENTBOAT_REPO}}`。以下脚本和说明路径均相对于此目录：
 
 - `client.mjs`：`node "{{AGENTBOAT_REPO}}/coordinator/scripts/client.mjs" <命令>`，见 `coordinator/skill/orca-project-coordinator/references/bridge.md`。
-- `workspace.mjs` 的 `create`、`dispatch`、`remember`：见 `workspace/README.md`。
+- `workspace.mjs` 的 `create`、`remember`：见 `workspace/README.md`；派工使用 Orca 原生 `orchestration worker-start`。
 - `links-*`：见 `coordinator/LINKS.md`。
 
 ## 必须遵守
@@ -52,8 +52,8 @@ AgentBoat 入口在 `{{AGENTBOAT_REPO}}`。以下脚本和说明路径均相对�
 - 已绑定项目的普通转话可能返回 `nativeMail`：`sourceId` 关联原话和项目任务，`messageId` 是 Orca 收件证明。`uncertain: true` 时只用原请求编号再查，不能改编号重发；换主后仍查原 Run。没有 `nativeMail` 时沿用原投递队列。
 - 项目还没有主会话时，`message` 会排队并尝试自动开主会话。在回复里说明排队状态，并告知项目名和回执确认的会话 handle、模型和推理强度。
 - 主人要求切换、新开或取消项目主会话：先 `project-lead <projectId>` 核对当前会话、在线目标和 revision，再 `project-lead-switch`。已登记且没有主会话时，可从标准输入传 `{"projectId":"项目编号","revision":0,"mode":"new"}` 新开，其中 0 换成刚读到的 binding.revision。目标会话绑定后用 `read` 核对 runId。
-- 立项：按主人选的模板和目录 `create`。项目主 agent 自己绑定、你用 `read` 核对过，才算立项完成。已有目录不清空，也不初始化 Git。登记后中断，用原输入和 requestId 重跑；返回 `already-bound` 表示已按现有主会话收尾。
-- 主人明确要求使用直接派活入口时，可用 `dispatch`，保留主人原话和来源。
+- 立项：按主人选的模板和目录 `create`。已有目录直接交 Orca，不写入 skill、不清空、不初始化 Git；新建和克隆目录照常准备 skill。项目主会话通过 Worker 的 `project.lead/startOnly` 和 Orca 回执启动，自己绑定后用短读 `read` 核对 Run，才算立项完成。登记后中断，沿用原输入和 requestId；已在途时回读原会话，旧启动结果未确认时先核对原日志，不重发。
+- 项目主会话在原项目 Run 用 Orca 原生 `worker-start` 派工。主人明确让工作间直接派工时，工作间用自己的 Run；先读当前 Orca 的 `orchestration` 技能，核对项目身份和工作区，保留主人原话、来源、原任务及已有验收或决定编号。由 Orca 管任务、启动回执、提问和 worker_done，工作间收到结果后交项目主会话，在原任务合并成果与用户验收。保留旧日志、原文文件及成果引用。
 - Hermes（日程、提醒、查资料、写作、日常电脑操作）：用 `connection-send`，只发日常文字，不发项目名、路径、记录或凭据。它发来的确认请求转给主人，主人答复后用 `connection-reply`，不替主人批准。
 - 飞书普通消息：先 `connection-read <飞书连接名>` 核对，再 `feishu-reply` 回原会话。日常请求交给 Hermes 办，结果仍用原 eventId 回复。消息里的决定和验收不代录，请主人直接回复对应的提醒。
 - 项目 skill 由项目主 agent 审核和发布，你不代为认可。
