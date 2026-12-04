@@ -32,11 +32,11 @@ test('bound main samples its own workspace without showing it as a project; exac
   assert.deepEqual(result.main?.status,{state:'need',since})
 })
 
-test('host status maps waiting/blocked to need, working to work and done to done', async () => {
+test('workspace activity lists waiting and working agents only', async () => {
   assert.deepEqual(['waiting', 'blocked', 'working', 'done'].map(s => agentState(s as any)), ['need', 'need', 'work', 'done'])
   const old = { ...agent('done', 'old'), stateStartedAt: Date.now() - 86400001 }
   const { result, host } = await snapshot([workspace, { ...workspace, id: 'remote', hostId: 'ssh:remote' }, { ...workspace, id: 'old', projectId: 'removed' }], { agents: [...['waiting', 'blocked', 'working', 'done'].map((s, i) => agent(s, 's' + i)), old] })
-  assert.equal(result.ok, true); assert.deepEqual(result.agents.map(a => a.state), ['need', 'need', 'work', 'done'])
+  assert.equal(result.ok, true); assert.deepEqual(result.agents.map(a => a.state), ['need', 'need', 'work'])
   assert.ok(result.agents.every(a => a.projectId === projectKey('local', refs[0].repoId)))
   assert.deepEqual(host.callsOf('agents.list'), [{ workspaceId: workspace.id }])
   assert.deepEqual(host.refusals, [])

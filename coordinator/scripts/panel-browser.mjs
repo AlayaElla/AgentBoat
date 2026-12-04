@@ -2237,7 +2237,7 @@ try {
     assert.deepEqual(await structure(body), await structure(own));
     await body.locator('.lead').getByText('Codex · 对方统筹会话 · 工作中 · 5 分钟前开始', { exact: true }).waitFor();
     await body.locator('.pcard .arow').getByText('工作中 · 3 分钟前开始', { exact: true }).waitFor();
-    assert.equal(await body.getByText('✓ 已完成 1 个', { exact: true }).count(), 1);
+    assert.equal(await body.getByText(/已完成/).count(), 0);
     assert.equal(await body.getByText('agent 未全部列出', { exact: true }).count(), 1);
     for (const name of ['全部 agent', '打开主会话', '设为主 agent', '外部连接', '主 agent']) {
       assert.equal(await body.getByRole('button', { name, exact: true }).count(), 0);
@@ -2750,7 +2750,7 @@ try {
     assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 0);
   });
   await setup({ manyProjects: true });
-  await test('fourteen projects keep up to three agent rows and one completion count; empty cards have only a header', async () => {
+  await test('fourteen projects keep up to three active agent rows; completed-only cards have only a header', async () => {
     await page.evaluate(() => {
       const a = fixture.live.agents[0];
       fixture.live.agents.push(...Array.from({ length: 3 }, (_, i) => ({ ...a, id: 'extra' + i, state: 'work' })),
@@ -2758,12 +2758,12 @@ try {
         { ...a, id: 'work-p3', projectId: 'p3', state: 'work', title: '项目三工作' });
       fixture.emitAgents();
     });
-    await page.locator('[data-project=p2]').getByText('✓ 已完成 2 个', { exact: true }).waitFor();
+    await page.locator('[data-project=p3] .arow').waitFor();
     assert.equal(await page.locator('[data-project]').count(), 14);
     assert.equal(await page.locator('[data-project=p1] .arow').count(), 3);
-    assert.equal(await page.locator('[data-project=p1] .pcard-b').innerText().then(t => t.split('✓ 已完成 2 个').length - 1), 1);
+    assert.equal(await page.locator('[data-project=p1] .pcard-b').getByText(/已完成/).count(), 0);
     assert.equal(await page.locator('[data-project=p2] .arow').count(), 0);
-    assert.equal(await page.locator('[data-project=p2] .pcard-b').innerText(), '✓ 已完成 2 个');
+    assert.equal(await page.locator('[data-project=p2] .pcard-b').count(), 0);
     assert.equal(await page.locator('[data-project=p3] .arow').count(), 1);
     assert.equal(await page.locator('[data-project=p1] .dot.need').count(), 1);
     assert.equal(await page.locator('[data-project=p1] .dot.work').count(), 2);
@@ -2810,14 +2810,17 @@ try {
     assert.equal(await input.inputValue(), text); assert.equal(await page.locator('#panel').evaluate(e => e.scrollWidth <= e.clientWidth), true);
   });
   await setup();
-  await test('task/settings pages load, completion page caps twenty cards', async () => {
+  await test('task/settings pages load and agent page shows only current activity', async () => {
     await project(); await page.getByRole('tab', { name: '任务', exact: true }).click(); await page.getByRole('button', { name: '页面交付' }).click(); await page.getByRole('button', { name: '目标', exact: true }).waitFor();
     await page.keyboard.press('Escape'); await page.getByRole('button', { name: '项目设置', exact: true }).click(); await page.getByRole('heading', { name: '分工', exact: true }).waitFor();
     await home(); await page.getByRole('button', { name: '设置', exact: true }).click();
     for (const name of ['主 agent', '外部连接', '工作间连接', '机器', '隐藏的项目']) await currentLayer().getByRole('heading', { name, exact: true }).waitFor();
     await home();
     await page.evaluate(() => { for (let i = 0; i < 25; i++) fixture.live.agents.push({ ...fixture.live.agents[0], id: 'done' + i, state: 'done', rawState: 'done' }); fixture.emitAgents(); });
-    await page.getByRole('button', { name: '全部 agent', exact: true }).click(); await page.waitForFunction(() => document.querySelectorAll('[data-st=done]').length === 20);
+    await page.getByRole('button', { name: '全部 agent', exact: true }).click();
+    await currentLayer().getByRole('heading', { name: '工作中', exact: true }).waitFor();
+    assert.equal(await currentLayer().locator('.acol').count(), 2);
+    assert.equal(await currentLayer().locator('[data-st=done]').count(), 0);
   });
   for (const [dataset, fixture] of [['daily', { inboxBatch: true }], ['busy', { manyProjects: true, longInbox: true }], ['empty', { empty: true, unbound: true }]]) {
     for (const [width, theme] of [[320, 'light'], [400, 'dark'], [1040, 'light'], [1040, 'dark']]) {

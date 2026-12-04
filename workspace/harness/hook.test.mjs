@@ -222,58 +222,18 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     assert.equal(stop(), undefined);
     setTranscript(user('──── From: Worker (dispatch:fixture) (status) ────\n引用之前的消息：\n' + done.message.content));
     assert.equal(stop(), undefined);
-    const question = (id = 'msg_owner', body = '请主人在浏览器登录面板。') => user(
+    const question = (id, body) => user(
       `──── From: Worker (dispatch:fixture) (question) ────\nSubject: Question\n\n${body}\n\n[Reply: orca orchestration reply --id ${id} --body "..."]`);
-    setTranscript(question('msg_code', '测试文件放在哪？'));
-    assert.equal(stop(), undefined);
-    setTranscript(question());
-    assert.match(run('claude_project', { hook_event_name: 'Stop', transcript_path: transcript }).decision.reason,
-      /先用 read.*orca orchestration reply.*沿用原项.*另做操作时，用 submit/);
+    const business = question('msg_business', '[业务决定] Release order?');
+    const ownerQuestion = question('msg_owner', 'Please ask the owner to sign in.');
+    setTranscript(business, ownerQuestion, check, result('check',
+      '{"ok":true,"result":{"messages":[{"id":"msg_owner","type":"question","body":"Owner sign-in needed"}]}}'));
+    assert.equal(stop(), undefined, 'Orca handles question state without blocking on transcript text');
+    setTranscript(business, ownerQuestion, done);
+    assert.equal(stop(), 'block', 'an actual worker report still requires registration');
     assert.equal(stop(true), undefined);
-    for (const [reply, blocked] of [[receipt('working'), true], [receipt('blocked', 'p2'), true],
-      [receipt('blocked'), false], [receipt('working', 'p1', false, true), false]]) {
-      setTranscript(question(), submit, result('call', reply));
-      assert.equal(stop(), blocked ? 'block' : undefined);
-    }
-    const reply = (id = 'msg_owner', body = '--body "处理好了 | > ;"') => assistant('reply', `orca orchestration reply --id ${id} ${body} --json`);
-    const accepted = '{"ok":true,"result":{"messageId":"msg_reply_receipt"}}';
-    for (const [kind, reference] of [['验收', 'car-render / check-render（第 1 版）'], ['决定', 'choose-style / style']]) {
-      const awaiting = question('msg_owner', `请主人处理${kind}后继续。`);
-      setTranscript(awaiting, submit, result('call', receipt('paused')));
-      assert.equal(stop(), 'block');
-      setTranscript(awaiting, submit, result('call', receipt('paused')),
-        reply('msg_owner', `--body "等待原${kind} ${reference} 处理后继续。"`), result('reply', accepted));
-      assert.equal(stop(), undefined);
-    }
-    for (const [id, output, failed, blocked] of [['msg_wrong', accepted, false, true], ['msg_owner', '{"ok":false}', false, true],
-      ['msg_owner', accepted, true, true], ['msg_owner', accepted, false, false], ['msg_owner', 'Replied msg_reply_receipt', false, false]]) {
-      setTranscript(question(), reply(id), result('reply', output, failed));
-      assert.equal(stop(), blocked ? 'block' : undefined);
-    }
-    for (const [args, expected] of [['--body-file "long reply.txt"', undefined], ['--body-file -', undefined],
-      ['--body "重试" --retry-request req_fixture', undefined], ['--body-file - --unknown value', 'block']]) {
-      setTranscript(question(), reply('msg_owner', args), result('reply', accepted));
-      assert.equal(stop(), expected, args);
-    }
-    setTranscript(question(), question('msg_second'), reply(), result('reply', accepted));
-    assert.equal(stop(), 'block');
-    const business = question('msg_business', '[业务决定] 选择发布顺序？');
-    const registered = (questionId, runId = 'run_fixture') => JSON.stringify({ submission: {
-      projectId: 'p1', runId, requestId: 'register', taskId: 'work', phase: 'working', pendingDecision: true, decisionQuestionIds: [questionId]
-    }, ok: true });
-    setTranscript(business, submit, result('call', registered('msg_other')));
-    assert.equal(stop(), 'block');
-    setTranscript(business, submit, result('call', registered('msg_business', 'run_unrelated')));
-    assert.equal(stop(), 'block');
-    setTranscript(business, submit, result('call', registered('msg_business')), business);
+    setTranscript(business, ownerQuestion, done, submit, result('call', receipt('blocked')));
     assert.equal(stop(), undefined);
-    setTranscript(business, question(), submit, result('call', registered('msg_business')));
-    assert.equal(stop(), 'block');
-    setTranscript(question(), done, submit, result('call', receipt('blocked')));
-    assert.equal(stop(), undefined);
-    setTranscript(user('查看收件箱'), assistant('q', 'orca orchestration check --json'), result('q',
-      '{"ok":true,"result":{"messages":[{"id":"msg_owner","type":"question","body":"请主人扫码"}]}}'));
-    assert.equal(stop(), 'block');
     const rollout = payload => ({ type: 'response_item', timestamp: '2026-11-19T00:00:00.000Z', payload });
     const codexMail = rollout({ type: 'message', role: 'user', id: 'msg_codex', content: [{ type: 'input_text', text: done.message.content }] });
     const codexCheck = rollout({ type: 'function_call', name: 'exec_command', call_id: 'codex-check', arguments: '{"cmd":"orca orchestration check --json"}' });

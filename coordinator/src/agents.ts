@@ -1,4 +1,4 @@
-import { isRecentAgent, type Project, type LiveAgent, type AgentsSnapshot, type AgentSession, type MainStatus } from './model'
+import { type Project, type LiveAgent, type AgentsSnapshot, type AgentSession, type MainStatus } from './model'
 import type { HostApi, HostResult } from 'orca/host'
 import type { TargetInventory } from './runtime'
 import { projectKey } from './store'
@@ -57,7 +57,8 @@ export async function readAgents(host: HostApi<'worker'>, read: Read, projects: 
       if (!project) continue
       // Host caps each workspace at 50 without a truncation flag; do not present that boundary as a full count.
       if (result.agents.length >= 50) truncated = true
-      if (!workers.has(projectId) && result.agents.some(a => a.terminalId)) {
+      const active = result.agents.filter(a => a.state !== 'done')
+      if (!workers.has(projectId) && active.some(a => a.terminalId)) {
         let rows: any[] = []
         if (project?.runId && project.tasks.some(t => t.executions.length)) {
           try {
@@ -67,11 +68,10 @@ export async function readAgents(host: HostApi<'worker'>, read: Read, projects: 
         }
         workers.set(projectId, rows)
       }
-      for (const a of result.agents) {
+      for (const a of active) {
         const since = a.stateStartedAt
         if (!Number.isFinite(since) || !['working', 'waiting', 'blocked', 'done'].includes(a.state)) throw Error('实时状态无效')
         const state = agentState(a.state)
-        if (!isRecentAgent({ state, since }, at)) continue
         if (agents.length >= maxAgents) { truncated = true; break workspaces }
         const identity = a.terminalId || a.sessionId
         const matches = (workers.get(projectId) ?? []).filter(d =>

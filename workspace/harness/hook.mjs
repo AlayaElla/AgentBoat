@@ -24,8 +24,6 @@ const rules = {
 };
 const redirect = '你是工作间管理员。已明确归属项目的请求先核对项目身份，再用 client.mjs message 转达用户原话和要求，由项目主会话安排执行。独立工作间事项按 $agentboat-workspace 办理。';
 const stopReason = '执行者已回报。先核对成果。主人明确提出的需求有可核对成果时，用 submit 在原任务登记验收并关联成果，沿用原事项。项目内部步骤按进展或完成记入原任务。';
-const questionReason = '有执行者的问题可能需要主人处理。先用 read 核对待处理事项，用 orca orchestration reply 回复原问题。已有同一验收或决定时沿用原项，在回复里注明原任务和事项编号。确需主人另做操作时，用 submit 登记对应事项。';
-const businessQuestionReason = '有待登记的业务决定。核对项目任务和原问题，用 submit 的 orcaQuestionId 关联这条原问题。收到登记回执后结束等待，主人答复入账后用 reply-decision 回送。';
 const diagnostic = error => console.error('AgentBoat hook：' + (error.code || error.name || '读取失败'));
 const same = (a, b) => path.relative(a, b) === '';
 const inside = (root, file) => {
@@ -195,23 +193,6 @@ async function context(role, includeSummary = true) {
 }
 const workerDone = /^─{4} From: [^\r\n]+ \(worker_done\)(?: ─{4})?\r?$/m;
 const isMail = /^─{4} From: [^\r\n]+ \([a-z_]+\)(?: ─{4})?\r?$/m;
-const ownerAction = /主人|用户|人工|本人|手动|登录|验证码|扫码|到场|授权|\b(?:owner|human|sign[ -]?in|log[ -]?in|mfa|2fa)\b/i;
-function receivedQuestions(text, check = false) {
-  const envelope = /^─{4} From: [^\r\n]+ \(question\)(?: ─{4})?\r?\n([\s\S]*?)^\[Reply: orca orchestration reply --id (msg_[\w-]+)[^\r\n]*\]\r?$/gm;
-  const delivered = /^\s*(msg_[\w-]+) question from [^\r\n]+\r?\n([\s\S]*?)^\s*Reply: orca orchestration reply --id \1\b/gm;
-  return [...text.matchAll(check ? delivered : envelope)].map(([, a, b]) => check ? [a, b] : [b, a]);
-}
-function replyTarget(args) {
-  let id;
-  for (let i = 0; i < args.length; i++) {
-    const [flag, ...value] = args[i].split('=');
-    if (['--json', '--full'].includes(flag)) continue;
-    if (!['--id', '--body', '--body-file', '--from', '--run', '--on', '--environment', '--pairing-code', '--request-id', '--retry-request'].includes(flag)) return;
-    const arg = value.length ? value.join('=') : args[++i];
-    if (flag === '--id') id = arg;
-  }
-  return /^msg_[\w-]+$/.test(id ?? '') ? id : undefined;
-}
 function toolText(block) {
   return typeof block.content === 'string' ? block.content : (block.content ?? []).filter(x => x.type === 'text').map(x => x.text).join('\n');
 }
@@ -295,15 +276,7 @@ async function stopBlocker(input, role, codex) {
   if (input.stop_hook_active || typeof input.transcript_path !== 'string') return;
   const rows = transcriptTail(input.transcript_path);
   const execCalls = new Map();
-  const shells = new Set(), checks = new Map(), replies = new Map(), questions = new Set();
-  const { businessQuestion } = await import('../../coordinator/scripts/orca-questions.mjs');
-  const business = new Set(), handled = new Set();
-  const markQuestion = (id, body, envelope = false) => {
-    if (handled.has(id)) return;
-    const isBusiness = envelope ? /^\[业务决定\]/m.test(body) : businessQuestion.test(body);
-    if (isBusiness) business.add(id);
-    else if (ownerAction.test(body)) questions.add(id);
-  };
+  const shells = new Set(), checks = new Map();
   const seenDone = new Set(), pending = new Map();
   const { workerReport, reportSubmitted } = await import('../../coordinator/scripts/worker-reports.mjs');
   const markDone = message => {
@@ -326,9 +299,7 @@ async function stopBlocker(input, role, codex) {
           from: header.match(/\(([^()]+)\)(?: \[(?:URGENT|HIGH)\])? \(worker_done\)/)?.[1],
           payload: block.text.match(/^\[?Payload: (\{[^\r\n]+\})\]?\s*$/mi)?.[1]
         });
-        for (const [id, body] of receivedQuestions(block.text)) markQuestion(id, body, true);
       } else if (row.type === 'user' && !row.isMeta) {
-        questions.clear();
         // Legacy notifications stay in Orca for review without blocking every later turn.
         for (const report of pending.values()) if (!report.taskId || !report.dispatchId) pending.delete(report.id);
       }
@@ -341,13 +312,8 @@ async function stopBlocker(input, role, codex) {
         if (!bash && tokens[0]?.operator === '&') tokens.shift();
         if (tokens.some(t => t.operator)) continue;
         const values = tokens.map(t => t.value);
-        if (nameOf(values[0]) === 'orca' && values[1] === 'orchestration') {
-          if (['check', 'inbox'].includes(values[2])) checks.set(block.id, values[2]);
-          if (values[2] === 'reply') {
-            const id = replyTarget(values.slice(3));
-            if (id) replies.set(block.id, id);
-          }
-        }
+        if (nameOf(values[0]) === 'orca' && values[1] === 'orchestration' && ['check', 'inbox'].includes(values[2]))
+          checks.set(block.id, values[2]);
       } else if (block.type === 'tool_result' && shells.has(block.tool_use_id) && (row.type === 'user' || row.type === 'system')) {
         const body = toolText(block);
         if (!block.is_error && checks.has(block.tool_use_id)) {
@@ -360,21 +326,6 @@ async function stopBlocker(input, role, codex) {
             for (const [, id, flags] of body.matchAll(/^(msg_[\w-]+) worker_done from ([^\r\n]+)$/gm))
               if (check || flags.includes('[unhandled]')) markDone({ type: 'worker_done', id });
             if (check && workerDone.test(body)) markDone({ type: 'worker_done', id: row.uuid ?? block.tool_use_id });
-          }
-          if (check) {
-            for (const [id, text] of receivedQuestions(body, true)) markQuestion(id, text, true);
-            if (result?.ok && Array.isArray(messages)) for (const m of messages)
-              if (m.type === 'question' && /^msg_[\w-]+$/.test(m.id ?? '') && typeof m.body === 'string') markQuestion(m.id, m.body);
-          }
-        }
-        if (!block.is_error && replies.has(block.tool_use_id)) {
-          const result = jsonResult(body);
-          const id = result?.result?.messageId ?? result?.result?.message?.id;
-          if (result?.ok && /^msg_[\w-]+$/.test(id ?? '') || /^(?:Replied msg_[\w-]+\s*$|.*\bmessageId=msg_[\w-]+\s*$)/m.test(body)) {
-            const target = replies.get(block.tool_use_id);
-            questions.delete(target);
-            business.delete(target);
-            handled.add(target);
           }
         }
         for (const [, receipt] of body.matchAll(/\{"submission":(\{[^\r\n]*?\}),"ok":true[,}]/g)) {
@@ -389,15 +340,11 @@ async function stopBlocker(input, role, codex) {
               if (!report.taskId || !report.dispatchId || reportSubmitted(report, { at: time, executions: submission.executions }, true)) pending.delete(report.id);
             }
           }
-          if (submission.phase === 'blocked' || submission.pendingDecision && !submission.decisionQuestionIds?.length) questions.clear();
-          if (!block.is_error && submission.runId === role.runId && Array.isArray(submission.decisionQuestionIds)) {
-            for (const id of submission.decisionQuestionIds) if (/^msg_[\w-]+$/.test(id)) { business.delete(id); handled.add(id); }
-          }
         }
       }
     }
   }
-  return business.size ? businessQuestionReason : questions.size ? questionReason : pending.size ? stopReason : undefined;
+  if (pending.size) return stopReason;
 }
 const antigravity = process.argv.includes('--antigravity');
 async function run() {

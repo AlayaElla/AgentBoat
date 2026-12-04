@@ -2,7 +2,7 @@
 
 Orca 右侧的工作间是 HTML 面板，首页只有「等你处理」和「组织」。自己的工作间默认展开，主 agent、外部连接和项目都在树里；只显示直接连接的工作间。关系由实线与虚线表示，自己的名字条使用 Orca 主色。界面跟随 Orca 明暗主题，Geist 字体与 OFL 许可随插件打包。
 
-等你处理在宽屏两栏时全部列出，与整页一起滚动；单栏时先列三件，再按需展开。同一个任务的同一类事项合并计数，在等你的 agent 也算一件。实时状态来自宿主采样，执行记录只用于关联任务；读不到时明确显示，已完成只留 24 小时，Agent 页最多列 20 条完成记录。
+等你处理在宽屏两栏时全部列出，与整页一起滚动；单栏时先列三件，再按需展开。同一个任务的同一类事项合并计数，在等你的 agent 也算一件。实时状态来自宿主采样，执行记录只用于关联任务；读不到时明确显示，Agent 页只列当前工作中和需要处理的会话。
 
 项目页提供待处理、任务、Agent、成果、消息。成果按登记时间倒序，同名成果只显示最新版。最新版过期后整组隐藏。任务详情保留旧版本和已过期成果，归档任务的成果随任务归档查看。共享项目展示报告内的成果，可打开其中的网页链接。
 
@@ -30,7 +30,7 @@ Orca 右侧的工作间是 HTML 面板，首页只有「等你处理」和「组
 
 ## 源码开发
 
-实时 agent 状态要求 Orca >=1.4.261，授权时新增「读取 agent 状态」和「读取工作区」；`workspace:write` 不包含读取权限。`workspace.agents` 按工作区调用宿主 `agents.list`，waiting/blocked 显示「需要你」、working 显示「工作中」、done 显示「已完成」。worker 监听 `agent.status.changed`，即使面板关闭也更新状态栏，60 秒兜底刷新；最多读取 256 个本机工作区、2000 条状态，截断会提示且状态栏数量带 `+`，已完成保留 24 小时。宿主每工作区最多返回 50 条且没有截断字段，达到 50 条时也显示数量不完整提示。
+实时 agent 状态要求 Orca >=1.4.261，授权时新增「读取 agent 状态」和「读取工作区」；`workspace:write` 不包含读取权限。`workspace.agents` 按工作区调用宿主 `agents.list`，waiting/blocked 显示「需要你」、working 显示「工作中」。worker 监听 `agent.status.changed`，即使面板关闭也更新状态栏，60 秒兜底刷新；最多读取 256 个本机工作区、2000 条状态，截断会提示且状态栏数量带 `+`。宿主每工作区最多返回 50 条且没有截断字段，达到 50 条时也显示数量不完整提示。
 
 宿主只给任务标题，插件仅对有执行记录的项目补读 `orchestration worker-list`，用精确 terminalId 找到唯一 dispatchId 再关联任务；不能匹配时只归属项目。宿主 sessionId 是提供方会话编号，当前 worker-list 不提供对应字段，不能把它拼成 Orca 会话句柄；结构化会话仅归属项目，不按标题关联任务。项目 CLI 写入自动附带当前 caller 与可读取的 Run，仅在 Run 与项目绑定一致时记录 `mainAgentHandle`；这是会话自报的显示和导航信息，不作为权限判断。`project.openMain` 优先使用该句柄在 `runtime.targets` 中对应的精确工作区，再用项目 `ref.workspace` 兜底，并通过宿主 `workspace.list` 核对本机工作区后调用已有 `workspace:write` 下的 `workspace.open`。`agents.list` 只用于判断是否显示多个对话的标签提示，读取失败不影响打开工作区。主 agent 接管仍保留 `worktree ps` 与 `terminal list`：`agents.list` 的状态不证明存活，也不给父会话信息或 Orca 会话句柄，不能替代既有 `subagentObservation`、可写终端及 Run/会话/一次性凭据核对。项目目录也改用宿主 project.list/workspace.list；删除前的全终端保护仍沿用 CLI。
 

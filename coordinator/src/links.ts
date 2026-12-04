@@ -6,7 +6,7 @@ import { lookup } from 'node:dns'
 import { networkInterfaces } from 'node:os'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { actingMain, blockedRevision, projectCounts, attention, compareAgentActivity, groupedAttention, isProjectShared, isRecentAgent, labels, mainStatus, mainAgentStates, taskState, type AgentActivity, type AgentsSnapshot, type MainAgentActivity, type Project, type Task, type WorkspaceBinding } from './model'
+import { actingMain, blockedRevision, projectCounts, attention, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, mainStatus, mainAgentStates, taskState, type AgentActivity, type AgentsSnapshot, type MainAgentActivity, type Project, type Task, type WorkspaceBinding } from './model'
 import { fail, fingerprint, object, revision, strings, text, type FeedbackItem } from './store'
 import { LinkMessages, type IncomingMessage, type MessageExchange, type WireMessage } from './link-messages'
 import { LinkArtifacts, artifactRef, streamTimeout, type ArtifactExchange, type ArtifactRef } from './link-artifacts'
@@ -162,10 +162,9 @@ export function report(projects: Project[], peer: Sharing, workspaceId: string, 
   for (const p of result.projects) p.activity = { agents: [], truncated: !!live.truncated }
   // Keep additions within the existing sync frame, including unusually long titles.
   let bytes = Math.min(24_000, LIMIT - 2048 - Buffer.byteLength(JSON.stringify(result))), remaining = maxReportAgents
-  const now = Date.now()
   const byProject = new Map(allowed.map((p, i) => [p.ref.id, { project: p, activity: result.projects[i].activity! }]))
-  const recent = live.agents.filter(a => byProject.has(a.projectId) && isRecentAgent(a, now)).sort(compareAgentActivity)
-  for (const a of recent) {
+  const agents = live.agents.filter(a => byProject.has(a.projectId) && isActiveAgent(a)).sort(compareAgentActivity)
+  for (const a of agents) {
     const { project, activity } = byProject.get(a.projectId)!
     if (!remaining || activity.agents.length >= maxProjectAgents) { activity.truncated = true; continue }
     const taskTitle = a.taskId ? project.tasks.find(t => t.id === a.taskId)?.title : undefined

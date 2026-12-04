@@ -259,7 +259,7 @@ export function mainStatus(session: AgentSession | undefined, live?: AgentsSnaps
   return { state: session.online === 'offline' ? 'offline' : 'unknown' }
 }
 export type AgentActivity = Pick<LiveAgent, 'agent' | 'role' | 'state' | 'title' | 'since' | 'taskTitle'>
-export const isRecentAgent = (a: Pick<AgentActivity, 'state' | 'since'>, now = Date.now()) => a.state !== 'done' || now - a.since <= 86_400_000
+export const isActiveAgent = (a: Pick<AgentActivity, 'state'>) => a.state !== 'done'
 const agentPriority = { need: 0, work: 1, done: 2 }
 export const compareAgentActivity = (a: AgentActivity, b: AgentActivity) => agentPriority[a.state] - agentPriority[b.state] || b.since - a.since
 export interface AgentsSnapshot { ok: boolean; at: number; agents: LiveAgent[]; main?: { handle: string; status: MainStatus }; error?: string; truncated?: boolean }

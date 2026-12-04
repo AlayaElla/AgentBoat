@@ -3,7 +3,7 @@ import type { ArchivePage, ProjectArtifactRef } from './protocol'
 import { previewArtifact } from './artifact-preview'
 import { artifactKind, artifactKindLabels } from './artifact-kind'
 import { artifactTitle, latestArtifacts } from './artifact-versions.mjs'
-import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isRecentAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
+import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
 import type { Acceptance, AgentSession, Artifact, Attention, MainTakeover, Overview, Project, ProjectLead, ProjectWorkspace, WorkspaceBinding } from './model'
 import type { ProjectLeadSwitch, SetupPreview, WorkspaceSwitchChoice } from './protocol'
 import type { FeedbackItem } from './store'
@@ -115,7 +115,7 @@ const needs = () => live.ok ? live.agents.filter(a => a.state === 'need' && visi
 const agentInboxKey = (id: string) => JSON.stringify(['agent', id])
 const total = () => inboxRows().length
 const projectCount = (id: string) => pending(id).length + needs().filter(a => a.projectId === id).length
-const projectAgents = (id?: string) => live.ok ? live.agents.filter(a => (!id || a.projectId === id) && visibleProjectIds.has(a.projectId) && isRecentAgent(a)) : []
+const projectAgents = (id?: string) => live.ok ? live.agents.filter(a => (!id || a.projectId === id) && visibleProjectIds.has(a.projectId) && isActiveAgent(a)) : []
 const relative = (at?: number | string) => {
   if (!at) return '未知'
   const n = Date.now() - (typeof at === 'number' ? at : Date.parse(at))
@@ -564,7 +564,6 @@ function removeChoice(projectId: string, itemKey: string) {
 function activityStyle(activity: { state: string; since?: number }) {
   const state = activity.state
   if (state === 'need' || state === 'work') return { label: (state === 'need' ? '等你' : '工作中') + ' · ' + relative(activity.since) + '开始', tone: state }
-  if (state === 'done') return { label: relative(activity.since) + '完成', tone: 'ok' }
   return { label: state === 'offline' ? '离线' : state === 'idle' ? '待命' : '未知', tone: state === 'offline' ? 'bad' : '' }
 }
 function agentRow(a: AgentActivity, projectName?: string, expanded = false) {
@@ -574,14 +573,13 @@ function agentRow(a: AgentActivity, projectName?: string, expanded = false) {
   return projectName ? el('article', { class: 'aitem', 'data-st': a.state }, line, small(`${a.role === 'worker' ? 'worker' : '会话'} · ${projectName}`), task) : line
 }
 function agentColumns<T extends AgentActivity>(list: T[], projectName: (a: T) => string) {
-  return el('div', { class: 'cols3' }, ['need', 'work', 'done'].map(state => {
-    const selected = list.filter(a => a.state === state).sort(compareAgentActivity), visible = state === 'done' ? selected.slice(0, 20) : selected
-    return el('section', { class: 'acol', 'aria-label': ({ need: '需要你', work: '工作中', done: '已完成' } as any)[state] }, row(el('h2', { class: 'h2' }, ({ need: '需要你', work: '工作中', done: '已完成' } as any)[state]), tag(String(selected.length))), visible.map(a => agentRow(a, projectName(a))), !selected.length ? small('暂无') : null, selected.length > visible.length ? small(`另有 ${selected.length - visible.length} 条未列出`) : null)
+  return el('div', { class: 'agent-columns' }, [['need', '需要你'], ['work', '工作中']].map(([state, label]) => {
+    const agents = list.filter(a => a.state === state).sort(compareAgentActivity)
+    return el('section', { class: 'acol', 'aria-label': label }, row(el('h2', { class: 'h2' }, label), tag(String(agents.length))), agents.map(a => agentRow(a, projectName(a))), !agents.length ? small('暂无') : null)
   }))
 }
 const agentStatusText = () => live.at || !readingAgents ? 'agent 状态暂时读不到' : '正在读取 agent 状态…'
 const agentsPage = (id?: string) => live.ok ? [agentColumns(projectAgents(id), a => all.projects.find(p => p.ref.id === a.projectId)?.ref.name || '其他项目'), live.truncated ? small('agent 状态未全部读取') : null] : small(agentStatusText())
-const agentContent = () => [agentsPage(), small('已完成的 agent 保留 24 小时。')]
 function agentNeedContent(id?: string) {
   if (!live.ok) return small(agentStatusText())
   const agent = live.agents.find(a => agentInboxKey(a.id) === id)
@@ -599,10 +597,10 @@ function openAgent(agent: AgentsSnapshot['agents'][number]) {
   })
 }
 function projectCard(p: { id: string; name: string; count: number; agents?: AgentActivity[]; note?: string; summary?: string }, open: () => void) {
-  const agents = p.agents ?? [], unfinished = agents.filter(a => a.state !== 'done').sort(compareAgentActivity).slice(0, 3), done = agents.filter(a => a.state === 'done').length
+  const agents = [...(p.agents ?? [])].sort(compareAgentActivity).slice(0, 3)
   return el('article', { class: 'pcard', 'data-project': p.id, 'data-key': p.id },
     el('button', { type: 'button', class: 'pcard-h', title: p.name, 'aria-label': p.name, 'aria-description': p.summary ?? (p.count ? `待处理 ${p.count}` : undefined), onclick: open }, el('span', { class: 'name grow trunc' }, p.name), pill(p.count), p.summary ? small(p.summary) : null, icon('chevron')),
-    agents.length || p.note ? el('div', { class: 'pcard-b' }, unfinished.map(a => agentRow(a)), done ? small(`✓ 已完成 ${done} 个`) : null, p.note ? small(p.note) : null) : null)
+    agents.length || p.note ? el('div', { class: 'pcard-b' }, agents.map(a => agentRow(a)), p.note ? small(p.note) : null) : null)
 }
 function localMainStyle(session: AgentSession | undefined) {
   const status = mainStatus(session, live)
@@ -631,7 +629,7 @@ function ownProjects() {
   const projects = all.projects.filter(p => !homeFrame.form['找项目'] || p.ref.name.toLowerCase().includes(homeFrame.form['找项目'].toLowerCase()))
   const cardFor = (p: Overview['projects'][number]) => projectCard({ ...p.ref, count: projectCount(p.ref.id), agents: projectAgents(p.ref.id) }, () => { void go({ kind: 'project', projectId: p.ref.id }) })
   return [all.projects.length > 12 ? input('找项目', '', 'search', () => render(), '输入项目名', homeFrame.form) : null, ...(all.machines ?? [{ id: 'local', name: '', role: 'host' }]).map(m => {
-    const list = projects.filter(p => p.ref.hostId === m.id), active = list.filter(p => Object.values(p.counts).some(Boolean) || projectAgents(p.ref.id).some(a => a.state !== 'done')), idle = list.filter(p => !active.includes(p))
+    const list = projects.filter(p => p.ref.hostId === m.id), active = list.filter(p => Object.values(p.counts).some(Boolean) || projectAgents(p.ref.id).length), idle = list.filter(p => !active.includes(p))
     return el('div', { class: 'stack g2' }, (all.machines?.length ?? 0) > 1 ? small(`${m.role === 'host' ? '主机' : '电脑'} · ${m.name}`) : null, el('div', { class: 'cards' }, active.sort((a, b) => projectCount(b.ref.id) - projectCount(a.ref.id)).map(cardFor)), idle.length ? fold('idle-' + m.id, `还没有任务的项目 ${idle.length} 个`, () => el('div', { class: 'cards' }, idle.map(cardFor)), undefined, !!homeFrame.form['找项目']) : null)
   }), !all.projects.length ? small('还没有项目，在 Orca 中添加项目后会显示在这里。') : null]
 }
@@ -644,7 +642,7 @@ function workspaceNode(p?: LinksSnapshot['peers'][number]) {
     : [row(small(active ? `已连接 · ${relative(p.receivedAt)}同步` : `离线 · 最后同步 ${relative(p.lastSyncAt)}`), button('连接设置', () => go({ kind: 'peer', id }), 'text sm')),
       report?.scope === 'details' ? mainAgentLine(report.mainAgent) : report?.scope === 'summary' ? small('对方只开放了项目摘要，看不到 agent') : null,
       section('项目', !active ? small('未知') : !report?.projects.length ? small('对方没有向你开放项目') : el('div', { class: 'cards' }, report.projects.map(pr => {
-        const agents = pr.activity?.agents.filter(a => isRecentAgent(a))
+        const agents = pr.activity?.agents.filter(isActiveAgent)
         const count = report.scope === 'details' ? pr.pending + (agents?.filter(a => a.state === 'need').length ?? 0) : 0
         const summary = report.scope === 'summary' ? pr.counts.working ? `在做 ${pr.counts.working}` : pr.counts.review ? '等对方验收' : '项目进展' : undefined
         return projectCard({ id: pr.id, name: pr.name, count, agents, note: activityNote(pr.activity), summary }, () => { void go({ kind: 'peer-project', id, pid: pr.id }) })
@@ -1424,7 +1422,7 @@ function projectPage() {
       const title = [artifactTitle(a), latest.get(a.url || a) !== a.version && '旧版本', a.expired && '已过期'].filter(Boolean).join(' · ')
       return artifactEntry(button(title, () => openArtifact(p.ref.id, t.id, a, archive?.end), 'sm'), p.ref.id, t.id, a, archive?.end)
     })
-    const workers = projectAgents(p.ref.id).filter(a => a.taskId === t.id && a.state !== 'done')
+    const workers = projectAgents(p.ref.id).filter(a => a.taskId === t.id)
     const messages = archive ? [] : p.events.filter(e => t.sourceIds.includes(e.id) || e.taskId === t.id)
     const historyRow = (title: string, h: Acceptance['history'][number], result: string, item: Pick<FeedbackTarget, 'itemId' | 'kind'>, noteLabel?: string) => {
       const summary = small([title, result, h.source, h.at && new Date(h.at).toLocaleString(), !noteLabel && h.note].filter(Boolean).join(' · '))
@@ -1518,7 +1516,7 @@ function peerPage() {
     }
     if (!report || !pr) return callout('现在看不到这个项目')
     if (report.scope !== 'details') return [small(`来自「${p.name}」，只读`), small(`对方只开放了项目摘要 · ${Object.values(pr.counts).reduce((sum, n) => sum + n, 0)} 个任务 · 待处理 ${pr.pending} 项`)]
-    const rows: DisplayRow[] = inboxRows(key), agents = pr.activity?.agents.filter(a => isRecentAgent(a)) ?? []
+    const rows: DisplayRow[] = inboxRows(key), agents = pr.activity?.agents.filter(isActiveAgent) ?? []
     const addReadOnly = (kind: DisplayRow['kind'], index: number, title: string, details: string[]) => {
       rows.push({ id: JSON.stringify(['readonly', key, kind, index, title]), projectId: key, kind, title, details, count: details.length })
     }
@@ -1861,7 +1859,7 @@ function content(): any {
   if (['peer', 'relation', 'peer-project'].includes(page.kind)) return peerPage()
   if (page.kind === 'links') return all.links || all.linksError ? linksPage() : callout('没有可用的工作间连接设置')
   if (page.kind === 'add-connection') return connectionPage()
-  if (page.kind === 'agents') return agentContent()
+  if (page.kind === 'agents') return agentsPage()
   if (page.kind === 'settings') return settingsPage()
   return null
 }
