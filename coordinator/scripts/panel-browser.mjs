@@ -70,10 +70,6 @@ async function setup(options = {}, hub) {
     const project = options.feedbackProject ?? { version: 1, ref: { id: 'p1', name: '示例项目', hostId: 'local', repoId: 'repo', workspace: 'id:repo', path: '/example' }, revision: 2, runId: 'run_project', roles: { design: 'claude', code: 'codex', review: 'codex' }, tasks: [task], events: [], deliveries: [], requests: [] };
     const projects = options.empty ? [] : [project];
     if (options.empty) project.tasks = [];
-    const archivedTask = { ...task, title: '归档任务', progress: '旧版页面已验收', phase: 'completed',
-      artifacts: [{ id: 'md', label: '验收文档', version: 'v1', url: '/example/review.md' }],
-      acceptance: [{ ...acceptance('版式'), status: 'passed', history: [{ note: '历史原文' }] }],
-      decisions: [{ id: 'd', question: '采用哪个版本？', answer: '第一版', history: [] }] };
     if (options.archive) project.archive = { taskCount: 1, end: 50 };
     if (options.projectUnbound) { project.runId = ''; project.tasks = []; }
     if (options.feedbackDecisions) project.tasks.push({ ...clone(task), id: 'd1', title: '设计决定', phase: 'working', acceptance: [],
@@ -84,7 +80,7 @@ async function setup(options = {}, hub) {
       other.tasks = [{ ...clone(task), id: 't2', title: '移动端交付', acceptance: [acceptance('b1')] }];
       if (options.artifacts) {
         other.tasks[0].artifacts = [
-          { id: 'md', label: '设计文档', version: 'v1', url: '/example/docs/design.md' },
+          { id: 'md', label: '设计文档', version: 'v1', url: '/example/docs/design.md', registeredAt: '2025-03-01' },
           { id: 'html', label: '样稿 v9', version: 'v9', url: '/example/docs/preview.html' },
           { id: 'web', label: '网页预览', version: 'v1', url: 'https://example.com/preview' },
         ];
@@ -260,9 +256,6 @@ async function setup(options = {}, hub) {
         if (name === 'project.task') return clone(p?.tasks.find(t => t.id === input.taskId) ?? null);
         return clone({ project: p ?? null, lead: p ? binding(p) : undefined, projects: projects.map(p => p.ref), workspaceTarget: window.fixture.workspaceTarget });
       }
-      if (name === 'project.archive' && input.projectId === 'p1') return input.end === 25 ?
-        { end: 25, tasks: [], deliveries: 5, events: 0, requests: 4, history: 0 } :
-        { end: 50, previousEnd: 25, tasks: [archivedTask], deliveries: 2, events: 1, requests: 3, history: 4 };
       if (name === 'lead.retry') {
         const target = input.projectId ? projects.find(p => p.ref.id === input.projectId) : workspace;
         if (!input.confirm || target.revision !== input.revision || target.backup?.phase !== 'failed') throw Error('无法重新开备用');
@@ -324,7 +317,6 @@ async function setup(options = {}, hub) {
       if (name === 'project.openArtifact' || name === 'project.openArtifactFolder') {
         const peer = window.fixture.links.peers.find(p => p.id === input.connectionId);
         const target = input.connectionId ? (peer?.report?.projects ?? peer?.offlineFeedback)?.find(p => p.id === input.projectId)?.feedback?.tasks.find(t => t.id === input.taskId) :
-          input.archiveEnd === 50 && input.projectId === 'p1' && input.taskId === archivedTask.id ? archivedTask :
           projects.find(p => p.ref.id === input.projectId)?.tasks.find(t => t.id === input.taskId);
         const artifact = target?.artifacts.find(a => a.id === input.artifactId);
         if (!artifact) throw Error('请选择本项目的本机成果');
@@ -838,14 +830,14 @@ try {
     await project();
     await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
     await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
-    await currentLayer().getByRole('button', { name: /^记录/ }).click();
-    await currentLayer().getByText(/成果 a1.*第 1 版.*需要修改.*请对照截图和修改记录/).waitFor();
+    await currentLayer().getByRole('button', { name: '反馈', exact: true }).click();
+    await currentLayer().getByText(/成果 a1.*需要修改.*请对照截图和修改记录/).waitFor();
     await currentLayer().getByRole('button', { name: '验收截图.png', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('dialog img')?.naturalWidth === 1);
     await page.getByRole('button', { name: '关闭', exact: true }).click();
     await back();
     await currentLayer().getByRole('button', { name: '设计决定', exact: true }).click();
-    await currentLayer().getByRole('button', { name: /^记录/ }).click();
+    await currentLayer().getByRole('button', { name: '反馈', exact: true }).click();
     await currentLayer().getByText(/采用哪个方案.*采用组合方案.*这段文字正常粘贴/).waitFor();
     await currentLayer().getByRole('button', { name: '决定截图.png', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('dialog img')?.naturalWidth === 1);
@@ -1556,8 +1548,8 @@ try {
     if (evidence) await page.screenshot({ path: path.join(evidence, 'acceptance-pass-note-retry.png'), animations: 'disabled' });
     await retrySubmission().click();
     await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
-    await currentLayer().getByRole('button', { name: /^记录/ }).click();
-    await currentLayer().getByText(/核对 Orca 更新建议.*第 1 版.*已通过/).waitFor();
+    await currentLayer().getByRole('button', { name: '反馈', exact: true }).click();
+    await currentLayer().getByText(/核对 Orca 更新建议.*已通过/).waitFor();
     await currentLayer().getByText(`通过留言：${note}`, { exact: true }).waitFor();
     const receipt = await page.evaluate(() => ({
       submissions: fixture.calls.filter(c => c.name === 'project.feedback').map(c => c.input),
@@ -1635,8 +1627,8 @@ try {
     await project();
     await currentLayer().getByRole('tab', {name:'任务', exact:true}).click();
     await currentLayer().getByRole('button', {name:'页面交付', exact:true}).click();
-    await currentLayer().getByRole('button', {name:/^记录/}).click();
-    await currentLayer().getByText(/成果 a1.*第 1 版.*已丢弃.*主人.*改用新版/).waitFor();
+    await currentLayer().getByRole('button', {name: '反馈', exact: true}).click();
+    await currentLayer().getByText(/成果 a1.*已丢弃.*主人.*改用新版/).waitFor();
   });
   await setup();
   await test('expanded narrow row follows the same task into the wide detail', async () => {
@@ -1701,12 +1693,9 @@ try {
       assert.deepEqual(await titles(), ['交付图 · 原稿']);
       await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
       await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
-      await currentLayer().getByRole('button', { name: /^成果 / }).click();
-      await currentLayer().getByRole('button', { name: '原稿 · 已过期', exact: true }).waitFor();
-      await currentLayer().getByRole('button', { name: '原稿 · v9 · 旧版本', exact: true }).click();
+      assert.equal(await currentLayer().getByRole('button', { name: '成果', exact: true }).count(), 0);
       assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').map(c => c.input)), [
-        { projectId: 'p1', taskId: 't1', artifactId: 'new' },
-        { projectId: 'p1', taskId: 't1', artifactId: 'old' }
+        { projectId: 'p1', taskId: 't1', artifactId: 'new' }
       ]);
     });
     await setup({ width, inboxBatch: true, artifacts: true });
@@ -1752,7 +1741,7 @@ try {
       await body.getByRole('button', { name: '任务详情', exact: true }).click();
       const detail = currentLayer();
       await detail.getByRole('button', { name: '打开成果 · 样稿 v9', exact: true }).click();
-      await detail.getByRole('button', { name: /^成果 / }).click();
+      await detail.getByRole('button', { name: '成果', exact: true }).click();
       const taskEntry = detail.getByRole('button', { name: '设计文档 · v1', exact: true });
       assert.equal(await taskEntry.locator('.artifact-kind').textContent(), '文档');
       await rightClickArtifact(taskEntry);
@@ -1765,33 +1754,32 @@ try {
     });
   }
   await setup({ archive: true });
-  await test('project tasks open readable archive batches, task details and their archived artifacts', async () => {
-    await page.locator('[data-project=p1] .pcard-h').click();
-    await currentLayer().getByRole('tab', { name: '成果', exact: true }).click();
-    assert.equal(await currentLayer().getByRole('button', { name: /项已归档/ }).count(), 0);
+  await test('workroom opens only current task data and can still open a referenced artifact', async () => {
+    await page.evaluate(() => {
+      const t = fixture.project.tasks[0], a = t.acceptance[0];
+      t.artifactOrder = ['archived', 'linked', 'current'];
+      t.artifacts = [
+        { id: 'linked', label: 'Referenced', version: 'v1', url: '/example/linked', registeredAt: '2025-01-01' },
+        { id: 'current', label: 'Current', version: 'v2', url: '/example/current' }
+      ];
+      t.artifacts[1].registeredAt = '2025-02-01';
+      a.revision = 2; a.status = 'passed'; a.archivedHistory = 1; a.artifactIds = ['linked'];
+      a.history = [{ revision: 1, result: 'passed', note: 'OLD NOTE' }, { revision: 2, result: 'passed', note: 'CURRENT NOTE' }];
+    });
+    await project();
     await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
-    await currentLayer().getByRole('button', { name: '更早的 1 项已归档' }).click();
-    await currentLayer().getByText('通知 2 条 · 来源消息 1 条 · 请求凭证 3 条 · 历史 4 条').waitFor();
-    const archivedRow = currentLayer().getByRole('button', { name: '归档任务' });
-    assert.match(await archivedRow.getAttribute('aria-description'), /已完成 · .+/);
-    await archivedRow.click();
-    await activeHeader().getByRole('heading', { name: '归档任务' }).waitFor();
-    await currentLayer().getByText('旧版页面已验收').waitFor();
-    await currentLayer().getByRole('region', { name: '验收' }).getByText('已通过').waitFor();
-    await currentLayer().getByRole('region', { name: '决定' }).getByText('第一版').waitFor();
-    assert.doesNotMatch(await currentLayer().innerText(), /历史原文|现在谁在做/);
-    await currentLayer().getByRole('button', { name: /^成果 / }).click();
-    const archiveEntry = currentLayer().getByRole('button', { name: '验收文档 · v1' });
-    const target = { projectId: 'p1', taskId: 't1', artifactId: 'md', archiveEnd: 50 };
-    await rightClickArtifact(archiveEntry);
-    await page.getByRole('menuitem', { name: '打开所在文件夹' }).click();
-    await archiveEntry.click();
-    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name.startsWith('project.openArtifact')).slice(-2).map(c => c.input)), [target, target]);
-    await back();
-    await currentLayer().getByRole('button', { name: '更早一批' }).click();
-    await currentLayer().getByText('这批没有归档任务').waitFor();
-    await currentLayer().getByText('通知 5 条 · 来源消息 0 条 · 请求凭证 4 条 · 历史 0 条').waitFor();
-    assert.equal(await currentLayer().getByRole('button', { name: '更早一批' }).count(), 0);
+    assert.equal(await currentLayer().getByRole('button', { name: /项已归档/ }).count(), 0);
+    await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
+    await currentLayer().getByRole('button', { name: '成果', exact: true }).click();
+    await currentLayer().getByRole('button', { name: 'Current · v2', exact: true }).waitFor();
+    assert.equal(await currentLayer().getByRole('button', { name: /Referenced/ }).count(), 0);
+    await currentLayer().getByRole('button', { name: '反馈', exact: true }).click();
+    await currentLayer().getByText(/CURRENT NOTE/).waitFor();
+    assert.equal(await currentLayer().getByText(/OLD NOTE/).count(), 0);
+    await currentLayer().getByRole('button', { name: /打开成果.*Referenced/ }).click();
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').at(-1).input),
+      { projectId: 'p1', taskId: 't1', artifactId: 'linked' });
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.archive' || c.input?.history)), false);
   });
   await setup({ manyProjects: true, idleProjects: true });
   await test('nested navigation restores tab, scroll, focus and open folds and hides covered content', async () => {
@@ -1961,13 +1949,13 @@ try {
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openMain').length), 1);
   });
   await setup({ projectLead: true });
-  await test('backup lead and dated handover are visible in the project card and settings', async () => {
+  await test('project card and settings show the current backup lead', async () => {
     await page.evaluate(() => { fixture.project.backup = { primary: fixture.project.activeSession.handle, handle: 'backup-test', agent: 'codex', phase: 'active', history: [{ at: Date.now(), text: '备用已接管原 Run' }] }; fixture.emit(); });
     await project();
     await currentLayer().getByText(/备用 Codex · 处理中 · 当前备用负责/).waitFor();
     await page.getByRole('button', { name: '项目设置', exact: true }).click();
-    await currentLayer().getByRole('button', { name: /接管记录/ }).click();
-    await currentLayer().getByText('备用已接管原 Run', { exact: false }).waitFor();
+    await currentLayer().getByText('备用会话 backup-test', { exact: true }).waitFor();
+    assert.equal(await currentLayer().getByText('备用已接管原 Run', { exact: false }).count(), 0);
   });
   await setup({ projectUnbound: true });
   await test('unbound project keeps create and bind in the header and empty inbox', async () => {
@@ -2699,6 +2687,7 @@ try {
     await page.evaluate(() => {
       fixture.removedProjects = ['p1']; fixture.workspaceTarget = { error: '这个项目当前没有工作区' };
       fixture.projects[1].tasks[0].artifacts = [{ id: 'local', label: '本机成果', version: 'v1', url: '/example/file' }, { id: 'link', label: '网页成果', version: 'v1', url: 'https://example.com/' }];
+      fixture.projects[1].tasks[0].acceptance[0].artifactIds = ['local', 'link'];
       fixture.emit();
     });
     await page.getByRole('alert').filter({ hasText: '项目已从 Orca 移除' }).waitFor();
@@ -2713,8 +2702,8 @@ try {
     await page.getByText('这个项目当前没有工作区', { exact: true }).waitFor();
     await page.getByRole('tab', { name: '任务', exact: true }).click();
     await page.getByRole('button', { name: '移动端交付', exact: true }).click();
-    await page.getByRole('button', { name: /^成果 / }).click();
-    await page.getByRole('button', { name: '本机成果 · v1', exact: true }).click();
+    await page.getByRole('button', { name: '成果', exact: true }).click();
+    await page.getByRole('button', { name: '打开成果 · 本机成果 · v1', exact: true }).click();
     await page.getByRole('alert').filter({ hasText: '打不开「本机成果」：此格式无法跨工作区打开' }).waitFor();
     await page.getByRole('button', { name: '网页成果 · v1', exact: true }).click();
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').at(-1).input.artifactId), 'link');

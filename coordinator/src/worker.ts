@@ -944,19 +944,11 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     await requireProject(id)
     const project = await store.get(id)
     if (project.hidden) return null
-    return (input.history === true ? await store.archive.task(project, taskId) : project.tasks.find(t => t.id === taskId)) ?? null
+    return project.tasks.find(t => t.id === taskId) ?? null
   })
   orca.panels.handle('lead.history', async input => {
     const owner = input.projectId === undefined ? await store.workspace() : await ensure(text(input.projectId, '项目编号', 200))
     return store.archive.leadHistory(owner, input.end)
-  })
-  orca.panels.handle('project.archive', async input => {
-    const p = await ensure(input.projectId)
-    const batch = await store.archive.page(p, input.end)
-    return { end: input.end ?? p.archive!.end, ...(batch.previous && { previousEnd: batch.previous.end }), tasks: batch.tasks ?? [],
-      deliveries: batch.deliveries.length, events: batch.events?.length ?? 0, requests: batch.requests.length,
-      ...(batch.artifacts?.length && { artifacts: batch.artifacts.reduce((count, part) => count + part.rows.length, 0) }),
-      history: (batch.history?.reduce((count, part) => count + part.rows.length, 0) ?? 0) + (batch.leadHistory?.length ?? 0) }
   })
   orca.panels.handle('project.lead', input => {
     const id = text(input.projectId, '项目编号', 200)
@@ -1338,14 +1330,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     }
     return result
   })
-  orca.panels.handle('project.deliver', async input => {
-    await ensure(input.projectId)
-    const p = await store.get(input.projectId)
-    const d = p.deliveries.find(x => x.id === input.deliveryId)
-    if (!d || d.state !== 'pending') fail('仅可发送尚未发送的通知；结果待核对的通知不会重复发送')
-    await flush(input.projectId)
-    return snapshot(input.projectId)
-  })
   orca.panels.handle('project.expireArtifact', async input => {
     const { ref, refs } = await projectEntry(input.projectId)
     if (ref.hostId !== 'local') fail('只能将本机项目的成果标为过期')
@@ -1380,8 +1364,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const ref = await requireProject(input.projectId)
     if (ref.hostId !== 'local') fail('请选择本项目的本机成果')
     const p = await store.register(ref)
-    const tasks = input.archiveEnd === undefined ? p.tasks : (await store.archive.page(p, input.archiveEnd)).tasks
-    const task = tasks?.find(x => x.id === input.taskId)
+    const task = await store.archive.storedTask(p, input.taskId)
     if (task) await store.archive.restoreArtifacts(p, task, [input.artifactId])
     const a = task?.artifacts.find(x => x.id === input.artifactId)
     if (!a) fail('请选择本项目的本机成果')
@@ -1600,15 +1583,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     clearTimeout(refreshMain)
     schedulePoll(activityInterval)
     const { refs, error } = await availableProjects(), current = error ? [] : (await store.all()).filter(p => refs.some(ref => ref.id === p.ref.id))
-    let trimmed = false
     for (const p of current) {
-      if (await store.trimCopies(p.ref.id).catch(error => { orca.log(`项目副本清理失败：${String(error)}`); return false })) trimmed = true
       if (needsLeadCompaction(p) || p.takeover?.state === 'sending' || p.deliveries.some(x => x.state === 'sending')) await store.mutate(p.ref.id, undefined, p => {
         recoverTakeover(p.takeover)
         for (const d of p.deliveries.filter(x => x.state === 'sending')) { d.state = 'uncertain'; d.error = '插件重启前通知结果待核对' }
       })
     }
-    if (trimmed) projectChanged('')
     if ((await store.messaging()).deliveries.some(d => d.state === 'sending')) await store.mutateMessaging(m => { for (const d of m.deliveries) if (d.state === 'sending') { d.state = 'uncertain'; d.error = '重启前发送结果待核对' } })
     await syncSources()
     for (const entry of (await store.messaging()).inbox.filter(x => x.state === 'pending')) await processMessage(entry.event.id)

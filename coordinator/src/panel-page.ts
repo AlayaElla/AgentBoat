@@ -1,8 +1,8 @@
 import type {} from 'orca/frame'
-import type { ArchivePage, ProjectArtifactRef } from './protocol'
+import type { ProjectArtifactRef } from './protocol'
 import { previewArtifact } from './artifact-preview'
 import { artifactKind, artifactKindLabels } from './artifact-kind'
-import { artifactTitle, latestArtifacts, latestTaskArtifacts } from './artifact-versions.mjs'
+import { artifactTitle, latestTaskArtifacts } from './artifact-versions.mjs'
 import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
 import type { Acceptance, AgentSession, Artifact, Attention, MainTakeover, Overview, Project, ProjectLead, ProjectWorkspace, WorkspaceBinding } from './model'
 import type { ProjectLeadSwitch, SetupPreview, WorkspaceSwitchChoice } from './protocol'
@@ -10,13 +10,13 @@ import type { FeedbackItem } from './store'
 import type { AgentActivity, AgentsSnapshot, MainAgentActivity } from './model'
 import type { DelegatedFeedback, FeedbackTask, LinksSnapshot, SharedReport, Sharing } from './links'
 
-type Page = { kind: string; projectId?: string; id?: string; pid?: string; inboxRow?: string; end?: number }
+type Page = { kind: string; projectId?: string; id?: string; pid?: string; inboxRow?: string }
 import { applyDelta, delegatedFeedbackFileBytes, emptySheet, feedbackBatchBytes, feedbackFailure, feedbackFileBytes, feedbackFileCount, feedbackFileUnavailable, feedbackPartBytes, versionOf, type Attempt, type Delta, type Draft, type FeedbackAttachment, type FeedbackTarget, type InboxRow, type Sheets } from './feedback-drafts'
 const root = document.getElementById('panel')!
 const req = (name: string, input?: any, timeoutMs?: number): Promise<any> => input === undefined
   ? orca.plugin.request(name as any)
   : orca.plugin.request(name as any, JSON.parse(JSON.stringify(input)), timeoutMs ? { timeoutMs } : undefined)
-type PageData = { current: Project | null; task?: FeedbackTask | null; historyTask?: Project['tasks'][number] | null; lead?: WorkspaceBinding; leadPanel?: ProjectLead; workspace?: ProjectWorkspace; connection?: any; targets?: any; archive?: ArchivePage }
+type PageData = { current: Project | null; task?: FeedbackTask | null; lead?: WorkspaceBinding; leadPanel?: ProjectLead; workspace?: ProjectWorkspace; connection?: any; targets?: any }
 type Frame = { key: string; page: Page; form: Record<string, any>; data?: PageData; error?: string; load?: number; opener?: HTMLElement; dirty?: boolean; mounted?: boolean; approvalMode?: string | null }
 let frameId = 0
 const frameFor = (page: Page): Frame => ({ key: 'page-' + ++frameId, page, form: {} })
@@ -299,16 +299,12 @@ async function loadPage(f = active, taskReads?: Map<string, Promise<FeedbackTask
       taskRead = taskReads?.get(key) ?? req('project.task', { projectId: p.projectId, taskId: p.id })
       taskReads?.set(key, taskRead)
     }
-    const [task, snapshot, connection, sessions, leadPanel, archive] = await Promise.all([
+    const [task, snapshot, connection, sessions, leadPanel] = await Promise.all([
       taskRead, local && !taskRead ? req('project.read', { projectId: p.projectId }) : null,
       p.kind === 'connection' && p.id ? req('workspace.connections', { operation: 'read', connectionId: p.id, includeApprovalMode: false }) : null,
       p.kind === 'main' ? req('workspace.agent.targets', { workspace: f.form['工作区'] }) : null,
-      p.kind === 'project-settings' && p.projectId ? req('project.lead', { projectId: p.projectId }) : undefined,
-      p.kind === 'archive' || (p.kind === 'task' && p.end !== undefined) ? req('project.archive', { projectId: p.projectId, end: p.end }) : undefined
+      p.kind === 'project-settings' && p.projectId ? req('project.lead', { projectId: p.projectId }) : undefined
     ])
-    const shown = p.kind === 'task' && !p.inboxRow ? (archive?.tasks ?? snapshot?.project?.tasks)?.find((t: Project['tasks'][number]) => t.id === p.id) : undefined
-    const historyTask = shown && (shown.artifactOrder || [...shown.acceptance, ...shown.decisions].some(item => item.archivedHistory))
-      ? await req('project.task', { projectId: p.projectId, taskId: p.id, history: true }) : undefined
     if (request !== f.load) return
     if (local && overview && overview === all && !all.error) {
       const project: Project | undefined = snapshot?.project
@@ -325,7 +321,7 @@ async function loadPage(f = active, taskReads?: Map<string, Promise<FeedbackTask
       }
     }
     if (sessions) f.form['工作区'] = sessions.agentWorkspace
-    f.data = { current: snapshot?.project ?? null, task, historyTask, lead: snapshot?.lead, workspace: snapshot?.workspaceTarget, connection, targets: sessions, leadPanel, archive }
+    f.data = { current: snapshot?.project ?? null, task, lead: snapshot?.lead, workspace: snapshot?.workspaceTarget, connection, targets: sessions, leadPanel }
     f.error = undefined
     if (connection?.a2a && f.approvalMode === undefined) {
       f.approvalMode = null
@@ -858,16 +854,16 @@ function organization() {
   return section('组织', button('＋ 连接', () => go({ kind: 'links' }), 'text sm'), el('div', { class: 'org' }, up.length ? el('div', { class: 'org-up', role: 'group', 'aria-label': '上级' }, up.map(p => workspaceNode(p))) : null,
     el('div', { class: `org-in ${up.length || side.length ? 'l1' : ''} ${up.length ? 'up' : ''}` }, el('div', { class: `org-self ${side.length ? 'sib' : ''}` }, workspaceNode(), down.length ? el('div', { class: 'org-kids', role: 'group', 'aria-label': '下级' }, down.length > 8 ? el('div', { class: 'org-tools' }, input('找工作间', '', 'search', () => render(), undefined, homeFrame.form)) : null, down.filter(p => !homeFrame.form['找工作间'] || p.name.includes(homeFrame.form['找工作间'])).map(p => workspaceNode(p))) : null), side.length ? el('div', { class: 'org-side', role: 'group', 'aria-label': '平级' }, side.map(p => workspaceNode(p))) : null), free.length ? el('div', { class: 'org-free', role: 'group', 'aria-label': '还没标关系' }, free.map(p => workspaceNode(p))) : null))
 }
-function openArtifact(projectId: string, taskId: string, artifact: Artifact, archiveEnd?: number) {
+function openArtifact(projectId: string, taskId: string, artifact: Artifact) {
   if (isRemote(projectId) && !artifact.url && artifactKind(artifact) === 'pdf') return previewSharedArtifact(projectId, taskId, artifact)
   return act(async () => {
     try {
       const [connectionId, sourceProject] = isRemote(projectId) ? JSON.parse(projectId) : [undefined, projectId]
-      if (!(await req('project.openArtifact', { projectId: sourceProject, taskId, artifactId: artifact.id, archiveEnd, connectionId }, connectionId ? 120_000 : undefined)).opened) {
+      if (!(await req('project.openArtifact', { projectId: sourceProject, taskId, artifactId: artifact.id, connectionId }, connectionId ? 120_000 : undefined)).opened) {
         throw Error('Orca 未打开文件')
       }
     } catch (e) {
-      toastAction = { label: '重试', run: () => openArtifact(projectId, taskId, artifact, archiveEnd) }
+      toastAction = { label: '重试', run: () => openArtifact(projectId, taskId, artifact) }
       throw Error(`打不开「${artifact.label}」：${e instanceof Error ? e.message : '请在 Orca 桌面应用中重试'}`)
     }
   }, false)
@@ -904,7 +900,7 @@ function closeArtifactMenu(restoreFocus = false) {
   node.remove()
   if (restoreFocus) opener.focus({ preventScroll: true })
 }
-function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, artifact: Artifact, archiveEnd?: number) {
+function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, artifact: Artifact) {
   const kind = artifactKindLabels[artifactKind(artifact)]
   const badge = tag(kind, 'artifact-kind')
   badge.setAttribute('aria-hidden', 'true')
@@ -920,7 +916,7 @@ function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, ar
     closeArtifactMenu()
     const action = (label: string, run: () => void) => el('button', { type: 'button', class: 'btn text', role: 'menuitem', tabIndex: -1,
       onclick: () => { clickedAction = ''; closeArtifactMenu(true); run() } }, label)
-    const extra = reveal ? action('打开所在文件夹', () => openArtifactFolder({ projectId, taskId, artifactId: artifact.id, archiveEnd }, artifact.label)) : web
+    const extra = reveal ? action('打开所在文件夹', () => openArtifactFolder({ projectId, taskId, artifactId: artifact.id }, artifact.label)) : web
       ? action('在系统浏览器打开', () => openArtifactExternal(artifact.url))
       : action('预览或保存共享文件', () => previewSharedArtifact(projectId, taskId, artifact))
     const open = action('打开成果', () => { opener.click() })
@@ -946,6 +942,10 @@ function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, ar
     show(opener, bounds.left, bounds.bottom)
   }
   return entry
+}
+function artifactButtons(projectId: string, t: FeedbackTask, ids?: string[]) {
+  return t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired).map(ar =>
+    artifactEntry(button(`打开成果 · ${artifactTitle(ar)}`, () => openArtifact(projectId, t.id, ar), 'sm'), projectId, t.id, ar))
 }
 const feedbackActions: Record<string, string> = { passed: '通过', changes_requested: '需要修改', discarded: '丢弃' }
 const feedbackNoteLabels: Record<string, string> = { passed: '通过留言（选填）', changes_requested: '修改意见', discarded: '丢弃原因（选填）' }
@@ -1005,10 +1005,6 @@ async function addFeedbackFiles(projectId: string, k: string, draft: Draft, file
 }
 function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你处理', only?: Attention['kind']) {
   const entries = Object.entries(choices(projectId)), remote = isRemote(projectId)
-  function artifactButtons(t: FeedbackTask, ids?: string[]) {
-    return t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired).map(ar =>
-      artifactEntry(button(`打开成果 · ${artifactTitle(ar)}`, () => openArtifact(projectId, t.id, ar), 'sm'), projectId, t.id, ar))
-  }
   function resultButton(base: Draft, draft: Draft | undefined, result: string) {
     const b = button(feedbackActions[result], () => {
       choose(projectId, { ...base, result, note: draft?.result === result ? draft.note : '', attachments: draft?.attachments,
@@ -1067,7 +1063,7 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       }
       // Controls can also be mounted in an inline row of the same task.
       const group = `${active.key}-${projectId}-${k}-${only ?? 'full'}`
-      return keyed(card(el('h3', { class: 'h2 any' }, d.question), artifactButtons(t, d.artifactIds),
+      return keyed(card(el('h3', { class: 'h2 any' }, d.question), artifactButtons(projectId, t, d.artifactIds),
         [...d.options, '其他'].map(option => check(option, option === '其他' ? draft?.answer !== undefined && !d.options.includes(draft.answer) : draft?.answer === option,
           () => answer(option === '其他' ? '' : option), { type: 'radio', name: group, value: option })),
         fileFields(k, draft, draft?.answer !== undefined && !d.options.includes(draft.answer)
@@ -1077,7 +1073,7 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       const base = acceptanceDraft(t.id, a)
       const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
       return keyed(card(el('h3', { class: 'h2 any' }, a.title), el('p', { class: 'any' }, a.details),
-        artifactButtons(t, a.artifactIds),
+        artifactButtons(projectId, t, a.artifactIds),
         row(...Object.keys(feedbackActions).map(result => resultButton(base, draft, result)),
           draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null), fileFields(k, draft, noteField(k, draft))), k)
     }), blocked ? keyed(card(callout(t.progress || t.goal || '任务受阻', 'danger'),
@@ -1396,16 +1392,6 @@ function projectLeadRow(label: string, tone: string, description?: string, contr
 function projectPage() {
   if (!current) return callout('正在读取项目…')
   const p = current
-  const listTasks = (tasks: Project['tasks'], end?: number) => taskList(tasks.map(t => ({ ...t, state: taskState(t),
-    open: () => go({ kind: 'task', projectId: p.ref.id, id: t.id, ...(end !== undefined && { end }) }) })))
-  if (page.kind === 'archive') {
-    const archive = active.data?.archive
-    if (!archive) return small('正在读取归档…')
-    return [archive.tasks.length ? listTasks(archive.tasks, archive.end) : small('这批没有归档任务'),
-      small(`通知 ${archive.deliveries} 条 · 来源消息 ${archive.events} 条 · 请求凭证 ${archive.requests} 条 · 历史 ${archive.history} 条` +
-        (archive.artifacts ? ` · 成果 ${archive.artifacts} 项` : '')),
-      archive.previousEnd ? button('更早一批', () => go({ kind: 'archive', projectId: p.ref.id, end: archive.previousEnd })) : null]
-  }
   const reason = workspaceTarget && 'error' in workspaceTarget ? workspaceTarget.error : !workspaceTarget ? '正在查找项目工作区…' : ''
   const roleAgents = projectLeadPanel?.roleAgents
   if (page.kind === 'project-settings') return [projectLeadSettings(p.ref.id), section('分工', ...(roleAgents?.length ? Object.entries(roles).map(([k, title]) => agentSelect(roleAgents, title, p.roles[k as keyof typeof roles])) : [small(catalogIssue(roleAgents))]), button('保存', () => act(async () => { const s = await req('project.settings', { projectId: p.ref.id, revision: p.revision, roles: { design: form['设计'], code: form['代码'], review: form['审查'] } }); current = s.project; if (projectLeadPanel) projectLeadPanel.binding.revision = s.project.revision; markSaved(); notice = '已保存' }), 'primary', !roleAgents?.length || Object.values(roles).some(label => !form[label]))),
@@ -1413,41 +1399,32 @@ function projectPage() {
     button(p.hidden ? '恢复显示' : '隐藏项目', () => act(async () => { await req('project.visibility', { projectId: p.ref.id, revision: p.revision, hidden: !p.hidden }); await go({ kind: 'home' }, true); await refresh() })),
     section('删除项目', callout('先导出记录，再从 Orca 移除项目并删除工作间记录，磁盘文件保留。有打开的会话时会拒绝。'), check('确认删除这个项目的全部工作间记录', !!form.delete, v => { form.delete = v; render() }), button('删除项目', () => act(async () => { const result = await req('project.delete', { projectId: p.ref.id, revision: p.revision, confirm: p.ref.id }); clearChoices(p.ref.id); await go({ kind: 'home' }, true); await refresh(); notice = `已删除，记录已导出：${result.exportPath}` }), 'danger', !form.delete))]
   if (page.kind === 'task') {
-    const archive = active.data?.archive
-    const t = (archive?.tasks ?? p.tasks).find(t => t.id === page.id)
+    const t = p.tasks.find(t => t.id === page.id)
     if (!t) return callout('任务已不存在，请返回项目。')
-    const latest = new Map(latestArtifacts(archive?.tasks ?? p.tasks, true).map(({ artifact }) => [artifact.url || artifact, artifact.version]))
-    const artifacts = t.artifacts.map(a => {
-      const title = [artifactTitle(a), latest.get(a.url || a) !== a.version && '旧版本', a.expired && '已过期'].filter(Boolean).join(' · ')
-      return artifactEntry(button(title, () => openArtifact(p.ref.id, t.id, a, archive?.end), 'sm'), p.ref.id, t.id, a, archive?.end)
-    })
+    const artifact = latestTaskArtifacts([t])[0]?.[1]
     const workers = projectAgents(p.ref.id).filter(a => a.taskId === t.id)
-    const messages = archive ? [] : p.events.filter(e => e.text && (t.sourceIds.includes(e.id) || e.taskId === t.id))
-    const historyRow = (title: string, h: Acceptance['history'][number], result: string, item: Pick<FeedbackTarget, 'itemId' | 'kind'>, noteLabel?: string) => {
+    const historyRow = (title: string, h: Acceptance['history'][number], result: string, item: Pick<FeedbackTarget, 'itemId' | 'kind'>, artifactIds?: string[], noteLabel?: string) => {
       const summary = small([title, result, h.source, h.at && new Date(h.at).toLocaleString(), !noteLabel && h.note].filter(Boolean).join(' · '))
       const note = noteLabel && h.note ? el('p', { class: 'any' }, `${noteLabel}：${h.note}`) : null
       const files = h.attachments?.length ? row(h.attachments.map(f => button(f.name, () =>
         previewFeedbackFile({ projectId: p.ref.id, taskId: t.id, ...item, itemRevision: h.revision }, f), 'sm'))) : null
-      return note || files ? el('div', {}, summary, note, files) : summary
+      return el('div', {}, summary, note, files, artifactButtons(p.ref.id, t, artifactIds))
     }
-    const history = (kind: 'acceptance' | 'decisions', item: { id: string; history: Acceptance['history']; archivedHistory?: number }) => {
-      const older = item.archivedHistory && active.data?.historyTask?.[kind].find(row => row.id === item.id)?.history.slice(0, item.archivedHistory)
-      return [...(older || []), ...item.history]
-    }
-    const records = [...t.decisions.flatMap(d => history('decisions', d).map(h => historyRow(d.question, h,
-      d.answer === null ? '已丢弃' : h.result, { itemId: d.id, kind: 'decision' }))),
-    ...t.acceptance.flatMap(a => history('acceptance', a).map(h => historyRow(`${a.title} · 第 ${h.revision} 版`, h,
-      acceptanceStatuses[h.result], { itemId: a.id }, h.result === 'passed' ? '通过留言' : undefined)))]
+    const records = [...t.decisions.flatMap(d => {
+      const h = d.history.at(-1)
+      return h ? [historyRow(d.question, h, d.answer === null ? '已丢弃' : h.result, { itemId: d.id, kind: 'decision' }, d.artifactIds)] : []
+    }), ...t.acceptance.flatMap(a => {
+      const h = a.history.at(-1)
+      return h?.revision === a.revision ? [historyRow(a.title, h, acceptanceStatuses[h.result],
+        { itemId: a.id, kind: 'acceptance' }, a.artifactIds, h.result === 'passed' ? '通过留言' : undefined)] : []
+    })]
     return [row(tag(labels[taskState(t)]), small(`${p.ref.name} · ${relative(t.updatedAt)}更新`)),
-      archive ? null : feedbackCards(p.ref.id, [t]),
-      section('进展', el('p', { class: 'any' }, t.progress), archive ? null : [small('现在谁在做'),
+      feedbackCards(p.ref.id, [t]),
+      section('进展', el('p', { class: 'any' }, t.progress), [small('现在谁在做'),
         !live.ok ? small(agentStatusText()) : workers.length ? workers.map(a => agentRow(a, p.ref.name)) : small('没有看到 agent 在做这个任务'), live.ok && live.truncated ? small('agent 状态未全部读取') : null]),
       fold(active.key + '-goal', '目标', () => el('p', { class: 'any' }, t.goal), undefined, true),
-      artifacts.length ? fold(active.key + '-artifacts', '成果', () => artifacts, artifacts.length) : null,
-      messages.length ? fold(active.key + '-sources', '来源消息', () => messages.map(e => card(e.text)), messages.length) : null,
-      archive && t.acceptance.length ? section('验收', t.acceptance.map(a => card(a.title, small(acceptanceStatuses[a.status]), small(a.details)))) : null,
-      archive && t.decisions.length ? section('决定', t.decisions.map(d => card(d.question, small(d.answer === null ? '已丢弃' : d.answer ?? '待决定')))) : null,
-      records.length ? fold(active.key + '-records', '记录', () => records, records.length) : null]
+      artifact ? fold(active.key + '-artifacts', '成果', () => artifactEntry(button(artifactTitle(artifact), () => openArtifact(p.ref.id, t.id, artifact), 'sm'), p.ref.id, t.id, artifact)) : null,
+      records.length ? fold(active.key + '-records', '反馈', () => records) : null]
   }
   const manage = (sectionName: '在线会话' | '新会话') => async () => {
     await go({ kind: 'project-settings', projectId: p.ref.id })
@@ -1475,8 +1452,8 @@ function projectPage() {
         if (emptyUnbound) return waiting ? null : card(el('p', {}, '这个项目还没有主会话'), unboundActions())
         return empty && !p.tasks.length ? small('还没有任务。跟主 agent 说要做什么，它会在这里立项。') : inbox(p.ref.id)
       } },
-      tasks: { count: p.tasks.length, body: () => [listTasks(p.tasks), p.archive?.taskCount ?
-        button(`更早的 ${p.archive.taskCount} 项已归档`, () => go({ kind: 'archive', projectId: p.ref.id, end: p.archive?.end }), 'text sm') : null] },
+      tasks: { count: p.tasks.length, body: () => taskList(p.tasks.map(t => ({ ...t, state: taskState(t),
+        open: () => go({ kind: 'task', projectId: p.ref.id, id: t.id }) }))) },
       artifacts: artifactTab(p.ref.id, p.tasks, p.updatedAt, p.ref.hostId === 'local' ? p.revision : undefined)
     })]
 }
@@ -1640,7 +1617,7 @@ function backupDescription(binding: WorkspaceBinding) {
   const phase = { standby: '待命', probing: '等待主用确认', taking: '正在接管', active: '处理中', handoff: '正在交接', returning: '等待主用接回' }[b.phase]
   return `备用 ${agentName(b.agent)} · ${phase} · 当前${backupInCharge(b) ? '备用' : '主用'}负责`
 }
-function backupHistory(w: WorkspaceBinding, projectId?: string) {
+function backupStatus(w: WorkspaceBinding, projectId?: string) {
   const b = w.backup
   if (!b) return null
   const retry = projectId && b.phase === 'failed' ? [
@@ -1650,8 +1627,7 @@ function backupHistory(w: WorkspaceBinding, projectId?: string) {
       delete form['retry-' + b.cycle]; await refresh(); await loadPage()
     }, false), '', !form['retry-' + b.cycle])
   ] : null
-  return [retry, b.problem && b.phase !== 'unavailable' && b.phase !== 'failed' ? callout(b.problem, 'danger') : null, b.handle ? small('备用会话 ' + b.handle) : null,
-    b.history.length ? fold(active.key + '-lead-history', '接管记录', () => b.history.slice().reverse().map(e => card(new Date(e.at).toLocaleString(), e.text))) : null]
+  return [retry, b.problem && b.phase !== 'unavailable' && b.phase !== 'failed' ? callout(b.problem, 'danger') : null, b.handle ? small('备用会话 ' + b.handle) : null]
 }
 function leadDescription(binding: WorkspaceBinding | undefined, label: string) {
   const s = binding?.session
@@ -1722,7 +1698,7 @@ function projectLeadSettings(id: string) {
     : !('backup' in changes) && !!newPrimary && current?.leadAgents?.backup?.agent === newPrimary
   return section('主会话', el('p', { class: 'any' }, leadDescription(w, '主会话')),
     backupSession && w.takeover?.state !== 'sending' ? button('将当前代管备用转正为主会话', () => choose({ mode: 'promote' }), 'primary') : null,
-    backupHistory(w, id), leadChoices(w, data.sessions.filter(s => s.handle !== backupSession?.handle), choose, true),
+    backupStatus(w, id), leadChoices(w, data.sessions.filter(s => s.handle !== backupSession?.handle), choose, true),
     agents.length ? section('启动偏好', primarySelect,
       select(backupLabel, backupOptions, form[backupLabel], () => render(), missingBackup ? `${agentName(backup.agent)} 已不可用，请选择` : undefined),
       duplicate ? callout('主用与备用需要选择不同的代理', 'danger') : null,
@@ -1778,7 +1754,7 @@ function mainPage() {
     w.switchingBotAgent && !w.botStopped ? callout(`等待 ${agentName(w.switchingBotAgent)} 接管`) : null,
     w.backup ? callout('原接管正在处理，完成后可更换主 agent') : null,
     w.bot?.soul ? el('p', { class: 'any' }, '已写入职责说明', el('br'), w.bot.soul.backup ? '备份位置：' + w.bot.soul.backup : '原文件不存在，无需备份') : null,
-    backupHistory(w),
+    backupStatus(w),
     active.error && targets ? detailReadState('在线会话') : null,
     bots.length ? tabButtons('切换方式', [{ id: 'bot', name: 'bot' }, { id: 'new', name: '新会话' }], mode, id => { form.mainMode = id; render() }) : null,
     targets?.bots?.length === 0 ? callout('在 Orca 左侧 Bots 点 ＋ → New bot → Start from scratch，确认运行在本机并选好代理。') : null,
@@ -1827,9 +1803,8 @@ function settingsPage() {
 function titleOf(f: Frame) {
   const p = f.page, project = f.data?.current, peer = all?.links?.peers.find(x => x.id === p.id)
   switch (p.kind) {
-    case 'archive': return '项目归档'
     case 'project': return project?.ref.name ?? all?.projects.find(x => x.ref.id === p.projectId)?.ref.name ?? '项目'
-    case 'task': return (p.projectId && isRemote(p.projectId) ? remoteFeedback(p.projectId)?.tasks.find(t => t.id === p.id)?.title : undefined) ?? f.data?.task?.title ?? (f.data?.archive?.tasks ?? project?.tasks)?.find(x => x.id === p.id)?.title ?? all?.attention.find(x => x.projectId === p.projectId && x.taskId === p.id)?.title ?? '任务'
+    case 'task': return (p.projectId && isRemote(p.projectId) ? remoteFeedback(p.projectId)?.tasks.find(t => t.id === p.id)?.title : undefined) ?? f.data?.task?.title ?? project?.tasks.find(x => x.id === p.id)?.title ?? all?.attention.find(x => x.projectId === p.projectId && x.taskId === p.id)?.title ?? '任务'
     case 'peer': return peer?.name ?? '工作间连接'
     case 'peer-project': return (peer?.report?.projects ?? peer?.offlineFeedback)?.find(x => x.id === p.pid)?.name ?? '项目'
     case 'connection': return f.data?.connection?.connection?.name ?? all?.connections?.find(c => c.id === p.id)?.name ?? '连接'
@@ -1935,7 +1910,8 @@ async function start() {
     if (Array.isArray(saved?.collapsedInboxGroups)) for (const id of saved.collapsedInboxGroups) collapsedInboxGroups.add(id)
     if (saved?.at && Date.now() - saved.at < 30 * 60_000) {
       opened = saved.opened ?? opened; Object.assign(tabsOf, saved.tabs); more = !!saved.more
-      stack.push(...saved.pages.slice(1).filter((p: Page) => p.kind !== 'question').map((p: Page) => frameFor(p))); useFrame(stack.at(-1)!)
+      const pages = ['project', 'task', 'project-settings', 'agents', 'settings', 'main', 'connection', 'add-connection', 'links', 'relation', 'peer', 'peer-project']
+      stack.push(...saved.pages.slice(1).filter((p: Page) => pages.includes(p.kind)).map(frameFor)); useFrame(stack.at(-1)!)
       if (Array.isArray(saved.inlineInbox)) for (const p of saved.inlineInbox as Page[]) {
         if (p?.kind !== 'task' || typeof p.inboxRow !== 'string') continue
         lastInline = homeFrame.key + p.inboxRow

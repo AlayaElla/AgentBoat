@@ -87,28 +87,25 @@ export function notifyWorkspace(before: Project, after: Project, runId: string):
     body: notices.map(n => `[项目 ${after.ref.id} / 任务 ${n.task.id}]\n${n.action.replace(/\s+/g, ' ').slice(0, 500)}`).join('\n\n') + '\n请读取工作间总览和项目记录后处理，决定与验收由用户作出。', state: 'pending' })
 }
 
-function trimArtifactCopies(task: Task): boolean {
-  if (task.artifacts.length < 2) return false
+function trimArtifactCopies(task: Task) {
+  if (task.artifacts.length < 2) return
   const duplicates = duplicateArtifactIds(task)
-  if (!duplicates.size) return false
+  if (!duplicates.size) return
   task.artifacts = task.artifacts.filter(a => !duplicates.has(a.id))
   if (task.artifactOrder) task.artifactOrder = task.artifactOrder.filter(id => !duplicates.has(id))
-  return true
 }
 
-function trimSourceCopy(event: SourceEvent, task?: Task): boolean {
-  if (!event.text || !event.nativeMail?.messageId || !task?.submittedAt || !task.sourceIds.includes(event.id) ||
-    !(Date.parse(task.submittedAt) >= Date.parse(event.receivedAt))) return false
+function trimSourceCopy(event: SourceEvent, task: Task) {
+  if (!event.text || !event.nativeMail?.messageId || !task.submittedAt || !task.sourceIds.includes(event.id) ||
+    !(Date.parse(task.submittedAt) >= Date.parse(event.receivedAt))) return
   event.text = ''
-  return true
 }
 
-export function trimSentCopy(delivery: Delivery, source?: SourceEvent): boolean {
+export function trimSentCopy(delivery: Delivery, source?: SourceEvent) {
   // An unassigned source can still be needed for quota takeover, and control routes verify their bodies.
   if (delivery.state !== 'sent' || delivery.control || delivery.external || source && !source.taskId ||
-    !(delivery.body || delivery.subject || delivery.error)) return false
+    !(delivery.body || delivery.subject || delivery.error)) return
   delivery.body = ''; delivery.subject = ''; delete delivery.error
-  return true
 }
 
 export class ProjectStore {
@@ -246,19 +243,6 @@ export class ProjectStore {
       const project = fresh(ref)
       await this.storage.set(`project:${ref.id}`, project as any)
       return project
-    })
-  }
-  async trimCopies(id: string): Promise<boolean> {
-    return this.serial(async () => {
-      const project = await this.get(id)
-      const sources = new Map(project.events.map(event => [event.id, event]))
-      const tasks = new Map(project.tasks.map(task => [task.id, task]))
-      let changed = false
-      for (const task of project.tasks) if (trimArtifactCopies(task)) changed = true
-      for (const event of project.events) if (event.taskId && trimSourceCopy(event, tasks.get(event.taskId))) changed = true
-      for (const delivery of project.deliveries) if (trimSentCopy(delivery, sources.get(delivery.id))) changed = true
-      if (changed) await this.storage.set(`project:${id}`, project as any)
-      return changed
     })
   }
   private serial<T>(fn: () => Promise<T>): Promise<T> {

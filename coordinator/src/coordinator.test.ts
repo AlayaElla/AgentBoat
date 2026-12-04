@@ -22,6 +22,7 @@ import { inboxLimit, openRunMail, questionWait, questionMaxAge } from '../script
 import { escalationWait, projectSubmissions, reportSubmitted, reportWait, workerReport } from '../scripts/worker-reports.mjs'
 import { cliBridge } from '../scripts/cli-bridge.mjs'
 import { latestArtifacts } from './artifact-versions.mjs'
+import type { Batch } from './project-archive'
 const mainSession = { handle: 'orca_session_id:test-main', title: '测试主会话', workspace: 'id:test', workspaceName: '测试工作区', path: '/test', agent: 'claude', online: 'online' as const }
 
 test('panel results reject invalid nested fields and log the request and path before transport', async () => {
@@ -920,11 +921,11 @@ test('local artifact actions validate registered paths and archived tasks before
         project.tasks[0].updatedAt = '2020-01-01'
         for (let i = 0; i < 20; i++) submitTask(project, { ...deliverable, id: String(i), phase: 'completed', acceptance: [] })
       })
-      const archived = { projectId: ref.id, taskId: deliverable.id, artifactId: 'a1', archiveEnd: saved.archive!.end }
+      assert.ok(saved.archive?.taskCount)
+      const archived = { projectId: ref.id, taskId: deliverable.id, artifactId: 'a1' }
       assert.deepEqual(await worker.request('project.openArtifact', archived), { opened: true })
       assert.deepEqual(await worker.request('project.openArtifactFolder', archived), { opened: true })
-      await assert.rejects(() => open('a1'), /请选择本项目的本机成果/)
-      await assert.rejects(() => worker.request('project.openArtifact', { ...archived, archiveEnd: 1 }), /归档批次不存在/)
+      await assert.rejects(() => worker.request('project.openArtifact', { ...archived, taskId: 'missing' }), /请选择本项目的本机成果/)
       const file = await realpath(path.join(docs, files[1]))
       assert.deepEqual(browsed, [...await Promise.all([1, 3, 4, 6].map(i => realpath(path.join(docs, files[i])))), 'https://example.com/preview', file, file].map(source => [presentation, source]))
       assert.equal(host.calls.some(c => c.method === 'workspace.open'), false)
@@ -1010,7 +1011,8 @@ test('artifact actions retain old child files only through authoritative local r
         p.tasks[0].updatedAt = '2020-01-01'
         for (let i = 0; i < 20; i++) submitTask(p, { ...deliverable, id: String(i), phase: 'completed', acceptance: [] })
       })
-      const source = { ...request('md'), archiveEnd: archived.archive!.end }
+      assert.ok(archived.archive?.taskCount)
+      const source = request('md')
       await worker.request('project.openArtifact', source)
       await worker.request('project.openArtifactFolder', source)
       assert.equal(host.callsOf('workspace.open').length, 0)
@@ -1191,7 +1193,13 @@ function projectStorage(project: ReturnType<typeof fresh>): ConstructorParameter
     keys: async () => [...values.keys()], delete: async k => { values.delete(k) } }
 }
 
-test('stored duplicate copies are removed without changing acceptance IDs, undecided sends or project revision', async () => {
+async function currentBatch(dir: string, project: ReturnType<typeof fresh>): Promise<Batch> {
+  const { id, start, end } = project.archive!
+  const data = await readFile(path.join(dir, `project-${id}.jsonl`))
+  return JSON.parse(data.subarray(start, end).toString('utf8'))
+}
+
+test('ordinary submission retains acceptance IDs and only removes duplicate artifacts and resolved source text', () => {
   const project = fresh(refs[0])
   submitTask(project, deliverable)
   const task = project.tasks[0], original = task.artifacts[0]
@@ -1202,22 +1210,13 @@ test('stored duplicate copies are removed without changing acceptance IDs, undec
     nativeMail: { runId: 'run_project', messageId: 'msg_retained' } }
   task.sourceIds = [source.id]
   project.events = [source, { ...source, id: 'unassigned', taskId: undefined }, { ...source, id: 'unknown', nativeMail: { runId: 'run_project' } }]
-  project.deliveries = [{ id: 'sent', state: 'sent', subject: '已送达', body: '副本', requestId: 'reply' },
-    { id: 'unassigned', state: 'sent', subject: '仍需匹配', body: '原文' },
-    { id: 'unknown', state: 'uncertain', subject: '待确认', body: '原文' }]
-  const storage = projectStorage(project)
-  let writes = 0
-  const store = new ProjectStore({ ...storage, set: async (key, value) => { writes++; await storage.set(key, value) } })
-  assert.equal(await store.trimCopies('p1'), true)
-  const saved = await store.get('p1')
-  assert.equal(saved.revision, project.revision)
-  assert.deepEqual(saved.tasks[0].acceptance, task.acceptance)
-  assert.deepEqual(saved.tasks[0].artifacts.map(a => a.id), [original.id, 'latest-copy', 'unique'])
-  assert.deepEqual(saved.tasks[0].artifactOrder, ['archived-id', original.id, 'latest-copy', 'unique'])
-  assert.deepEqual(saved.events, [{ ...source, text: '' }, ...project.events.slice(1)])
-  assert.deepEqual(saved.deliveries, [{ ...project.deliveries[0], body: '', subject: '' }, ...project.deliveries.slice(1)])
-  assert.equal(await store.trimCopies('p1'), false)
-  assert.equal(writes, 1)
+  submitTask(project, { id: task.id, phase: task.phase, artifacts: [{ ...original, id: 'latest-copy' }] })
+  const saved = project.tasks[0]
+  assert.deepEqual(saved.acceptance, task.acceptance)
+  assert.deepEqual(saved.artifacts.map(a => a.id), [original.id, 'latest-copy', 'unique'])
+  assert.deepEqual(saved.artifactOrder, ['archived-id', original.id, 'latest-copy', 'unique'])
+  assert.deepEqual(project.events.map(e => e.text), ['', '原文由 Orca 保留', '原文由 Orca 保留'])
+  assert.equal(project.events[0].nativeMail!.messageId, 'msg_retained')
 })
 
 test('failed export never deletes or alters a project', async () => {
@@ -1316,8 +1315,8 @@ test('the first write archives whole completed tasks and submit restores their h
     assert.deepEqual(await c.store.archive.submittedReports({ ...saved, tasks: [] }, [newer]), new Set())
     const shadow = { ...old, submittedAt: '2000-01-01', updatedAt: '2000-01-01' }
     assert.deepEqual(await c.store.archive.submittedReports({ ...saved, tasks: [shadow] }, [report]), new Set())
-    const archive = await worker.request('project.archive', { projectId: 'p1' })
-    assert.deepEqual(archive, { end: saved.archive!.end, tasks: [old], deliveries: 0, events: 1, requests: 0, history: 0 })
+    const archive = await currentBatch(dir, saved)
+    assert.deepEqual(archive.tasks, [old]); assert.equal(archive.events?.length, 1)
     const input = { operation: 'submit' as const, projectId: 'p1', revision: 1, requestId: 'reopen',
       task: { id: old.id, phase: 'working', title: old.title, goal: old.goal, sourceIds: ['old'] } }
     const restored = (await worker.request('project.agent', input)).project!
@@ -1349,7 +1348,7 @@ test('each pressure stage stops as soon as the write fits and old feedback remai
       assert.equal(saved.deliveries.length, 0)
       assert.equal(saved.requests.length, stage < 2 ? 100 : 1)
       assert.equal(saved.tasks.length, stage < 3 ? 2 : 1)
-      assert.equal(saved.archive?.last?.history, stage === 4 ? 2 : 0)
+      assert.equal((await currentBatch(dir, saved)).history?.flatMap(part => part.rows).length ?? 0, stage === 4 ? 2 : 0)
       const reopened = new ProjectStore(storage, dir)
       assert.deepEqual(await reopened.archive.task(saved, active.id), active)
       if (stage === 4) {
@@ -1386,7 +1385,7 @@ test('uncommitted task versions are invisible after a failed storage write and a
     const next = await store.mutate('p1', 1, project => { project.requests = Array.from({ length: 129 }, (_, i) => ({ id: String(i), fingerprint: fingerprint(i) })) })
     const restarted = new ProjectStore(storage, dir)
     assert.deepEqual(await restarted.archive.task(next, '0'), p.tasks[0])
-    assert.equal((await restarted.archive.page(next)).previous!.end, saved.archive!.end)
+    assert.equal((await currentBatch(dir, next)).previous!.end, saved.archive!.end)
     await assert.rejects(() => store.mutate('p1', 2, project => {
       project.tasks[0].phase = 'paused'; project.tasks[0].goal = 'x'.repeat(205000)
     }), /剩余记录用于当前工作.*成果文件/)
@@ -2259,9 +2258,8 @@ test('T62 capacity comparison keeps unresolved sources and archives only unlinke
     assert.equal(saved.tasks.reduce((n, t) => n + t.artifacts.length, 0), 15)
     assert.equal(saved.tasks.reduce((n, t) => n + (t.artifactOrder?.length ?? 0), 0), 75)
     assert.deepEqual(saved.tasks.map(t => t.acceptance), original.tasks.map(t => t.acceptance))
-    const batch = await store.archive.page(saved)
+    const batch = await currentBatch(dir, saved)
     assert.equal(batch.artifacts!.flatMap(part => part.rows).length, 60)
-    assert.equal(saved.archive!.last!.artifacts, 60)
     assert.equal(batch.events!.length, 0)
     const restarted = new ProjectStore(storage, dir)
     for (const t of original.tasks) assert.deepEqual(await restarted.archive.task(saved, t.id), t)
@@ -2301,7 +2299,7 @@ for (const native of [false, true]) test(`T62 capacity real submit and message r
     const receipt = await worker.request('workspace.message.receipt', message)
     await c.flush('p1')
     const saved = await c.store.get('p1'), eventId = `workspace-agent:${fingerprint(['p1', message.requestId])}`
-    assert.equal((await worker.request('project.archive', { projectId: 'p1' })).artifacts, 60)
+    assert.equal((await currentBatch(dir, saved)).artifacts?.flatMap(a => a.rows).length, 60)
     assert.ok(recordBytes(saved) < 200000)
     assert.deepEqual(saved.events.filter(e => e.id !== eventId), original.events)
     assert.equal(saved.events.find(e => e.id === eventId)?.text, message.text)
@@ -2320,7 +2318,8 @@ for (const native of [false, true]) test(`T62 capacity real submit and message r
     await c.flush('p1')
     assert.equal(writes, before); assert.equal(sent.filter(id => id === eventId).length, 1); assert.deepEqual(inspected, [])
     assert.equal(await readFile(path.join(dir, (await readdir(dir))[0]), 'utf8'), archive)
-    assert.equal((await worker.request('project.task', { projectId: 'p1', taskId: 'active-0', history: true }))!.artifacts.length, 5)
+    const prior = await worker.request('project.agent.read', { projectId: 'p1', taskId: 'active-0', full: true })
+    assert.equal('task' in prior && prior.task.artifacts.length, 5)
     console.log('T62 receipt', JSON.stringify({ native, bytes: recordBytes(saved), sends: 1, replayWrites: writes - before,
       receiptRecorded: !native || !!saved.events.find(e => e.id === eventId)?.nativeMail?.messageId }))
   } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
@@ -2370,7 +2369,7 @@ test('T62 capacity artifact IDs retain open, reveal, relink, expiry and whole-ta
     assert.deepEqual(galleryIds(saved.tasks), galleryIds(historicTasks as typeof saved.tasks))
     assert.ok(galleryIds(saved.tasks).includes('art-1-v4'))
     await worker.request('project.expireArtifact', { projectId: 'p1', taskId: 'active-0', artifactId: 'art-0-v3', revision: saved.revision })
-    const full = (await worker.request('project.task', { projectId: 'p1', taskId: 'active-0', history: true }))!
+    const full = (await c.store.archive.task(await c.store.get('p1'), 'active-0'))!
     assert.equal(full.artifacts.find(a => a.id === 'art-0-v3')!.expired, true)
     assert.deepEqual(full.artifacts.map(a => a.id), original.tasks[0].artifacts.map(a => a.id))
     saved = await c.store.mutate('p1', undefined, p => {
@@ -2379,9 +2378,9 @@ test('T62 capacity artifact IDs retain open, reveal, relink, expiry and whole-ta
       for (let i = 0; i < 20; i++) submitTask(p, { ...deliverable, id: `done-${i}`, phase: 'completed', acceptance: [] })
     })
     assert.ok(!saved.tasks.some(t => t.id === 'active-0'))
-    const historic = (await worker.request('project.task', { projectId: 'p1', taskId: 'active-0', history: true }))!
+    const historic = (await c.store.archive.task(saved, 'active-0'))!
     assert.deepEqual(historic.artifacts, full.artifacts)
-    await worker.request('project.openArtifact', { ...target, archiveEnd: saved.archive!.end })
+    await worker.request('project.openArtifact', target)
     await submit('reopen', { id: 'active-0', phase: 'working', artifacts: [{ id: 'art-0-v6', label: '另一名称', version: 'v6', url: 'https://example.com/v6' }],
       decisions: [{ id: 'returned', question: '再次使用原成果？', artifactIds: ['art-0-v1'] }] })
     const reopened = await c.store.get('p1')
@@ -2402,7 +2401,7 @@ test('T62 capacity archive and storage failures preserve committed data and skip
     const failed = new ProjectStore({ ...storage, set: async () => { throw Error('storage offline after archive') } }, dir)
     await assert.rejects(() => failed.mutate('p1', 0, () => {}), /storage offline/)
     assert.deepEqual(await failed.get('p1'), original)
-    await assert.rejects(() => failed.archive.page(original), /归档批次不存在/)
+    assert.equal((await failed.get('p1')).archive, undefined)
     const store = new ProjectStore(storage, dir), saved = await store.mutate('p1', 0, () => {})
     const file = path.join(dir, `project-${saved.archive!.id}.jsonl`), committed = await readFile(file, 'utf8')
     const failAgain = new ProjectStore({ ...storage, set: async () => { throw Error('storage offline again') } }, dir)
@@ -2415,7 +2414,7 @@ test('T62 capacity archive and storage failures preserve committed data and skip
     const next = await store.mutate('p1', saved.revision, p => {
       p.requests = Array.from({ length: 129 }, (_, i) => ({ id: String(i), fingerprint: fingerprint(i) }))
     })
-    assert.equal((await store.archive.page(next)).previous!.end, saved.archive!.end)
+    assert.equal((await currentBatch(dir, next)).previous!.end, saved.archive!.end)
     assert.deepEqual((await new ProjectStore(storage, dir).archive.task(next, 'active-0'))!.artifacts, original.tasks[0].artifacts)
     const below = capacityFixture(190000), ordinaryStorage = projectStorage(below)
     const ordinary = await new ProjectStore(ordinaryStorage, blocked).mutate('p1', 0, () => {})

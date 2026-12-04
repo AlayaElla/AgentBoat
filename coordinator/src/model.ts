@@ -77,7 +77,7 @@ export interface Project {
   takeover?: StoredTakeover
   hidden?: boolean
   updatedAt?: string
-  archive?: { id: string; start: number; end: number; taskCount?: number; last?: { revision: number; tasks: number; events: number; deliveries: number; requests: number; history: number; artifacts?: number } }
+  archive?: { id: string; start: number; end: number; taskCount?: number }
   roles: Record<'design' | 'code' | 'review', string>
   tasks: Task[]; events: SourceEvent[]; deliveries: Delivery[]; requests: { id: string; fingerprint: string; submission?: TaskSubmission }[]
 }
@@ -213,7 +213,6 @@ export function taskAttention(projectId: string, task: Task): Attention[] {
 export function projectCounts(p: Project) {
   const counts: Overview['projects'][number]['counts'] = { working: 0, decision: 0, review: 0, rework: 0, completed: 0, blocked: 0, paused: 0 }
   for (const task of p.tasks) counts[taskState(task)]++
-  counts.completed += p.archive?.taskCount ?? 0
   return counts
 }
 

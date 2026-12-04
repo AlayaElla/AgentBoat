@@ -10,7 +10,7 @@ type Cursor = NonNullable<Project['archive']>
 type Position = Pick<Cursor, 'id' | 'start' | 'end'>
 type History = { taskId: string; kind: 'acceptance' | 'decisions'; itemId: string; start: number; rows: Task['acceptance'][number]['history'] }
 type Owner = Project | Workspace
-type Batch = { projectId?: string; leadHistory?: BackupLead['history']; previous?: Position; deliveries: Project['deliveries']; requests: Project['requests']; tasks?: Task[]; events?: SourceEvent[]; history?: History[]; artifacts?: { taskId: string; rows: Task['artifacts'] }[] }
+export type Batch = { projectId?: string; leadHistory?: BackupLead['history']; previous?: Position; deliveries: Project['deliveries']; requests: Project['requests']; tasks?: Task[]; events?: SourceEvent[]; history?: History[]; artifacts?: { taskId: string; rows: Task['artifacts'] }[] }
 const limit = 200_000
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 function requireFit(p: Project, error?: unknown) {
@@ -70,13 +70,6 @@ export class ProjectArchive {
         cursor = batch.previous
       }
     } finally { await file.close() }
-  }
-
-  async page(p: Project, end?: number) {
-    for await (const row of this.batches(p)) {
-      if (end === undefined || row.end === end) return row.batch
-    }
-    throw Error('归档批次不存在，请重新打开归档')
   }
 
   private async index(p: Project) {
@@ -317,16 +310,13 @@ export class ProjectArchive {
     collectDeliveries(24)
     collectRequests(128)
     collectTasks(20, false)
-    const summary = () => ({ revision: p.revision, tasks: batch.tasks.length, events: batch.events.length,
-      deliveries: batch.deliveries.length, requests: batch.requests.length, history: batch.history.reduce((sum, h) => sum + h.rows.length, 0),
-      ...(batch.artifacts?.length && { artifacts: batch.artifacts.reduce((sum, part) => sum + part.rows.length, 0) }) })
     if (!batch.tasks.length && !batch.events.length && !batch.deliveries.length && !batch.requests.length && bytes(p) <= maximum) return
 
     let target: Awaited<ReturnType<ProjectArchive['appendTarget']>>
     try { target = await this.appendTarget(p) } catch (error) { requireFit(p, error); return }
     batch.previous = target.previous
     const measure = () => {
-      next.archive = { ...target.position(batch), taskCount: (previous?.taskCount ?? 0) + batch.tasks.length, last: summary() }
+      next.archive = { ...target.position(batch), taskCount: (previous?.taskCount ?? 0) + batch.tasks.length }
       return bytes(next)
     }
     const collectHistory = () => {

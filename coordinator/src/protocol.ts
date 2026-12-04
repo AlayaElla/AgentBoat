@@ -5,11 +5,7 @@ export type ProjectLeadSwitch = Omit<LeadSwitch, 'mode'> & { mode: Exclude<LeadS
 export type ProjectLeadRequest = ProjectLeadSwitch & { startOnly?: boolean; template?: string; goal?: string; introduction?: string }
 export type SetupPreview = { paths: string[]; backupRoot: string; codexHooks: string; codexHome?: string; confirmation?: string; error?: string }
 export type WorkspaceSwitchChoice = Omit<LeadSwitch, 'revision'> & { setupConfirmation?: string }
-export interface ArchivePage {
-  end: number; previousEnd?: number; tasks: Project['tasks']
-  deliveries: number; events: number; requests: number; history: number; artifacts?: number
-}
-export type ProjectArtifactRef = import('./link-artifacts').ArtifactRef & { archiveEnd?: number }
+export type ProjectArtifactRef = import('./link-artifacts').ArtifactRef
 declare module 'orca' {
   interface PluginRequests {
     'panel.feedbackState': { input: { change?: import('./feedback-drafts').Delta }; output: import('./feedback-drafts').Sheets }
@@ -43,14 +39,12 @@ declare module 'orca' {
     'workspace.message.receipt': { input: PluginRequests['workspace.message']['input']; output: import('./cli-projection.mjs').MessageReceipt }
     'projects.list': { output: { projects: ProjectRef[]; error?: string } }
     'project.read': { input: { projectId: string }; output: Snapshot }
-    'project.task': { input: { projectId: string; taskId: string; history?: true }; output: Project['tasks'][number] | null }
-    'project.archive': { input: { projectId: string; end?: number }; output: ArchivePage }
+    'project.task': { input: { projectId: string; taskId: string }; output: Project['tasks'][number] | null }
     'project.lead': { input: { projectId: string } | (ProjectLeadRequest & { projectId: string }); output: ProjectLead }
     'project.openMain': { input: { projectId: string }; output: { opened: boolean; multipleConversations?: boolean } }
     'project.settings': { input: { projectId: string; revision: number; roles?: Project['roles']; leadAgents?: Project['leadAgents']; template?: string; runId?: string; caller?: string }; output: Snapshot }
     'project.feedback': { input: { projectId: string; revision?: number; requestId?: string; runId?: string; caller?: string; items: import('./store').FeedbackItem[]; ownerSource?: { eventId: string } | { messageId: string } }; output: Snapshot }
     'project.workerFeedback': { input: { projectId: string; projectTaskId: string; taskId: string; dispatchId: string; sourceId: string; caller: string }; output: { sourceId: string; requestId: string; state: import('./model').Delivery['state'] | 'recorded' } }
-    'project.deliver': { input: { projectId: string; deliveryId: string }; output: Snapshot }
     'project.expireArtifact': { input: { projectId: string; revision: number; taskId: string; artifactId: string }; output: Snapshot }
     'project.openArtifact': { input: ProjectArtifactRef & { connectionId?: string }; output: { opened: boolean } }
     'project.openArtifactFolder': { input: ProjectArtifactRef; output: { opened: boolean } }
