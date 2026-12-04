@@ -3,7 +3,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { Delivery } from './model'
 import { testCoordinator as createCoordinator, testFiles } from './test-runtime'
 import { LinkMessages } from './link-messages'
-import { maxMessageLength } from './store'
+import { fingerprint, maxMessageLength } from './store'
 import { fileChunkBytes, LinkFiles, maxLinkFileBytes, safeNames } from './link-files'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises'
@@ -323,7 +323,7 @@ test('receive quota evicts the oldest artifact copy and preserves message attach
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('the disk journal preserves existing text deduplication and grows past the host per-key limit', async () => {
+test('the disk journal deduplicates received messages while dropping settled text', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'agentboat-t38-'))
   const body = '中文'.repeat(100)
   try {
@@ -334,7 +334,7 @@ test('the disk journal preserves existing text deduplication and grows past the 
       const batch = Array.from({ length: 10 }, (_, n) => ({ requestId: 'message-' + (i + n), text: body }))
       await messages.receive('peer-' + p, { messages: batch, received: [] }, queue)
     }
-    assert.ok((await stat(path.join(root, 'link-messages.json'))).size > 256 * 1024)
+    assert.ok((await stat(path.join(root, 'link-messages.json'))).size < 256 * 1024)
     const restarted = new LinkMessages(new LinkFiles(root))
     assert.deepEqual((await restarted.receive('peer-0', { messages: [{ requestId: 'message-0', text: body }], received: [] }, queue)).received, ['message-0'])
     assert.equal(delivered, 500)
@@ -434,7 +434,7 @@ test('per-link pending cap preserves the queue, and revocation discards it in bo
   } finally { await a.close(); await b.close() }
 })
 
-test('pending, delivered and received previews stay short while the agent receives the full body', async () => {
+test('pending previews disappear on delivery while the agent receives the full body', async () => {
   const a = await workspace('a', true), b = await workspace('b', true)
   try {
     const id = await pair(a, b)
@@ -452,12 +452,12 @@ test('pending, delivered and received previews stay short while the agent receiv
     assert.ok(b.sends.every(({ delivery }) => delivery.body.endsWith(body)))
     for (const [side, state] of [[a, 'delivered'], [b, 'received']] as const) {
       const { recentMessages } = (await side.read()).peers[0]
-      assert.deepEqual(recentMessages?.map(m => [m.state, m.preview, 'text' in m]), [[state, preview, false], [state, preview, false]])
+      assert.deepEqual(recentMessages?.map(m => [m.state, m.preview, 'text' in m]), [[state, '', false], [state, '', false]])
     }
   } finally { await a.close(); await b.close() }
 })
 
-test('receive compacts old history above 200 KB and keeps a bounded dedup window of short previews', async () => {
+test('receive compacts oversized old copies and keeps a bounded receipt window', async () => {
   const files = testFiles()
   await files.saveMessageJournal(Array.from({ length: 1250 }, (_, i) => ({
     peerId: 'peer', requestId: 'old-' + i, hash: 'x'.repeat(64), at: '2026-11-18T00:00:00.000Z', state: 'delivered'
@@ -484,7 +484,7 @@ test('receive compacts old history above 200 KB and keeps a bounded dedup window
   assert.equal(queued.length, 56)
   const records = await messages.data(), history = records.filter(m => m.peerId === 'peer' && m.state !== 'pending')
   assert.equal(history.length, 50)
-  assert.ok(history.every(m => !('text' in m) && m.preview === (m.state === 'received' ? '收' : '发').repeat(200)))
+  assert.ok(history.every(m => !('text' in m) && !('preview' in m)))
   assert.equal(history[0].requestId, 'sent-30')
   assert.ok(Buffer.byteLength(JSON.stringify(records)) < 50_000)
   const before = await messages.data()
@@ -533,7 +533,7 @@ test('old completed mailbox receipts cannot block link traffic and unrelated rec
     assert.equal(sent.peers[0].pendingMessages, 0)
     await a.coordinator.flushMailbox()
     const { deliveries } = await a.coordinator.store.messaging()
-    assert.deepEqual(deliveries.find(d => d.id === unrelated.id), unrelated)
+    assert.deepEqual(deliveries.find(d => d.id === unrelated.id), { ...unrelated, body: '', subject: '', receiptHash: fingerprint([unrelated.body, undefined, undefined]) })
     assert.equal(deliveries.filter(d => d.linkMessageHash).length, 51)
     assert.equal(a.sends.length, 1)
   } finally { await a.close(); await b.close() }

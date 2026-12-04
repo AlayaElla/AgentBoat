@@ -51,10 +51,8 @@ export class LinkMessages {
       if (m.state === 'pending') return true
       const count = recent.get(m.peerId) ?? 0
       if (count >= linkMessageHistory) return false
-      if (m.text !== undefined) {
-        m.preview = preview(m.text)
-        delete m.text
-      }
+      delete m.text
+      delete m.preview
       recent.set(m.peerId, count + 1)
       return true
     }).reverse()

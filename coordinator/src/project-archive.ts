@@ -1,9 +1,8 @@
-import { randomUUID } from 'node:crypto'
-import { mkdir, open, stat } from 'node:fs/promises'
+import { open } from 'node:fs/promises'
 import path from 'node:path'
-import { awaitingLeadControl, taskState, type Project, type Task, type Workspace, type BackupLead, type SourceEvent } from './model'
+import { taskState, type Project, type Task, type Workspace, type BackupLead, type SourceEvent } from './model'
 import { projectSubmissions, reportSubmitted, type WorkerReport } from '../scripts/worker-reports.mjs'
-import { latestArtifacts } from './artifact-versions.mjs'
+import type { FeedbackAttachment, FeedbackTarget } from './feedback-drafts'
 
 type Submissions = Map<string, ReturnType<typeof projectSubmissions>[number]>
 type Cursor = NonNullable<Project['archive']>
@@ -11,31 +10,10 @@ type Position = Pick<Cursor, 'id' | 'start' | 'end'>
 type History = { taskId: string; kind: 'acceptance' | 'decisions'; itemId: string; start: number; rows: Task['acceptance'][number]['history'] }
 type Owner = Project | Workspace
 export type Batch = { projectId?: string; leadHistory?: BackupLead['history']; previous?: Position; deliveries: Project['deliveries']; requests: Project['requests']; tasks?: Task[]; events?: SourceEvent[]; history?: History[]; artifacts?: { taskId: string; rows: Task['artifacts'] }[] }
-const limit = 200_000
-const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
-function requireFit(p: Project, error?: unknown) {
-  if (bytes(p) <= limit) return
-  const parts = `任务 ${bytes(p.tasks)}、来源消息 ${bytes(p.events)}、通知 ${bytes(p.deliveries)}、请求凭证 ${bytes(p.requests)} 字节`
-  const advice = error ? `归档失败（${String(error)}），请检查归档目录权限和磁盘空间后重试`
-    : '剩余记录用于当前工作或最近一次核对，请先处理待办或确认通知状态，缩短本次任务正文并将长文放在成果文件中'
-  throw Object.assign(Error(`项目记录 ${bytes(p)} 字节，超过 ${limit} 字节上限（${parts}）。${advice}。原记录已保留`), { code: 'invalid_request' })
-}
 function fileName(p: Owner, id: string) {
   if (!/^[0-9a-f-]{36}$/.test(id)) throw Error('项目归档编号无效')
   return `${'ref' in p ? 'project' : 'workspace'}-${id}.jsonl`
 }
-
-const recentLeadHistory = 50
-function outstandingControl(p: Owner, deliveries: Project['deliveries']) {
-  return deliveries.filter(d => d.state === 'sent' && d.control && awaitingLeadControl(p.backup, d.control)).at(-1)
-}
-function oldProbes(p: Owner) {
-  if ('ref' in p) return []
-  const sent = (p.retired ?? []).filter(d => d.state === 'sent' && d.control?.action === 'ready')
-  const awaiting = outstandingControl(p, sent)
-  return sent.slice(0, -1).filter(d => d !== awaiting)
-}
-export const needsLeadCompaction = (p: Owner) => (p.backup?.history.length ?? 0) > recentLeadHistory || oldProbes(p).length > 0
 
 export class ProjectArchive {
   private indexes = new Map<string, { end: number; proofs: Map<string, Project['requests'][number]>; taskIds: Set<string>; sourceOwners: Set<string>; questionSources: Set<string> }>()
@@ -185,6 +163,19 @@ export class ProjectArchive {
     if (task.artifacts.length === task.artifactOrder.length) delete task.artifactOrder
   }
 
+  async hasFeedbackFile(p: Project, target: FeedbackTarget, file: FeedbackAttachment) {
+    const kind = target.kind === 'decision' ? 'decisions' : 'acceptance'
+    const references = (rows?: Task['acceptance'][number]['history']) => rows?.some(h =>
+      h.revision === target.itemRevision && (kind === 'acceptance' || h.presentationRevision === target.presentationRevision) &&
+      h.attachments?.some(f => f.id === file.id && f.sha256 === file.sha256 && f.size === file.size))
+    for await (const { batch } of this.batches(p)) {
+      const task = batch.tasks?.find(t => t.id === target.taskId)
+      if (references(task?.[kind].find(item => item.id === target.itemId)?.history) ||
+        batch.history?.some(h => h.taskId === target.taskId && h.kind === kind && h.itemId === target.itemId && references(h.rows))) return true
+    }
+    return false
+  }
+
   async restore(p: Project, id: string, sources: string[]) {
     if (!p.archive) return
     const cached = this.indexes.get(p.archive.id)
@@ -194,7 +185,6 @@ export class ProjectArchive {
     if (archived) {
       task = archived
       p.tasks.push(archived)
-      p.archive.taskCount = (p.archive.taskCount ?? 1) - 1
     }
     const present = new Set(p.events.map(e => e.id))
     const wanted = new Set([...sources, ...(task?.sourceIds ?? [])].filter(key => !present.has(key)))
@@ -211,26 +201,6 @@ export class ProjectArchive {
     }
   }
 
-  private async appendTarget(p: Owner) {
-    const head = p.archive, id = head?.id ?? randomUUID()
-    const previous = head && { id, start: head.start, end: head.end }
-    const filename = path.join(this.directory, fileName(p, id))
-    const size = previous ? (await stat(filename)).size : 0
-    if (size < (previous?.end ?? 0)) throw Error('归档不完整，请恢复备份')
-    const gap = size > (previous?.end ?? 0) ? '\n' : ''
-    const start = size + gap.length
-    return { previous, position: (batch: Batch) => ({ id, start, end: start + bytes(batch) + 1 }),
-      write: async (batch: Batch) => {
-        await mkdir(this.directory, { recursive: true })
-        const file = await open(filename, previous ? 'a' : 'ax')
-        try {
-          if ((await file.stat()).size !== size) throw Error('归档已变化，请重试')
-          await file.appendFile(gap + JSON.stringify(batch) + '\n')
-          await file.sync()
-        } finally { await file.close() }
-      } }
-  }
-
   async leadHistory(p: Owner, end?: number) {
     if (end === undefined) return { history: p.backup?.history ?? [], ...(p.archive && { previousEnd: p.archive.end }) }
     let found = false
@@ -242,115 +212,4 @@ export class ProjectArchive {
     return { history: [] }
   }
 
-  async compactLead(p: Owner) {
-    if (!('ref' in p) && p.retired) {
-      const old = new Set(oldProbes(p))
-      if (old.size) p.retired = p.retired.filter(d => !old.has(d))
-    }
-    const history = p.backup?.history
-    const rows = history?.slice(0, -recentLeadHistory)
-    if (!rows?.length || !history) return
-    try {
-      const target = await this.appendTarget(p)
-      const batch = { projectId: 'ref' in p ? p.ref.id : undefined, previous: target.previous,
-        deliveries: [], requests: [], leadHistory: rows }
-      await target.write(batch)
-      p.archive = { ...p.archive, ...target.position(batch) }
-      history.splice(0, rows.length)
-    } catch { /* Keep the history in storage and retry on the next write. */ }
-  }
-
-  async compact(p: Project, reserveNativeReceipt = false) {
-    // A new native send aims for one later receipt; the hard write limit stays unchanged.
-    const maximum = limit - (reserveNativeReceipt ? 1024 : 0)
-    const awaiting = outstandingControl(p, p.deliveries)
-    const finished = p.deliveries.filter(d => {
-      if (d.state !== 'sent' || d === awaiting) return false
-      const target = d.external?.target
-      if (!target) return true
-      const task = p.tasks.find(t => t.id === target.taskId)
-      return target.kind === 'decision'
-        ? !task?.decisions.some(i => i.id === target.itemId && i.answer === undefined)
-        : !task?.acceptance.some(i => i.id === target.itemId && i.revision === target.itemRevision && i.status === 'pending')
-    })
-    const completed = p.tasks.filter(t => taskState(t) === 'completed').sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
-    const previous = p.archive
-    const batch: Required<Omit<Batch, 'previous' | 'leadHistory' | 'artifacts'>> & Pick<Batch, 'previous' | 'artifacts'> = { projectId: p.ref.id,
-      deliveries: [], requests: [], tasks: [], events: [], history: [] }
-    const next = { ...p }
-    const collectTasks = (keep: number, pressure: boolean) => {
-      batch.tasks = completed.slice(keep)
-      const removed = new Set(batch.tasks)
-      next.tasks = p.tasks.filter(t => !removed.has(t))
-      const active = next.tasks.filter(t => taskState(t) !== 'completed')
-      const activeIds = new Set(active.map(t => t.id))
-      const owners = new Set(next.tasks.map(t => t.id))
-      const pinned = new Set(active.flatMap(t => t.sourceIds))
-      const retained = new Set(next.tasks.flatMap(t => t.sourceIds))
-      const movedSources = new Set(batch.tasks.flatMap(t => t.sourceIds))
-      const eligible = p.events.filter(e => !(e.nativeMail && !e.nativeMail.messageId) && !pinned.has(e.id) && !activeIds.has(e.taskId ?? ''))
-      const unassigned = eligible.filter(e => !e.taskId && !retained.has(e.id) && !movedSources.has(e.id))
-        .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || a.id.localeCompare(b.id))
-      const recent = new Set(unassigned.slice(0, 24))
-      const cutoff = Date.now() - 30 * 86_400_000
-      batch.events = eligible.filter(e => pressure || Date.parse(e.receivedAt) < cutoff ||
-        !(retained.has(e.id) || owners.has(e.taskId ?? '') || recent.has(e)))
-      const events = new Set(batch.events)
-      next.events = p.events.filter(e => !events.has(e))
-    }
-    const collectDeliveries = (keep: number) => {
-      batch.deliveries = finished.slice(0, Math.max(0, finished.length - keep))
-      const removed = new Set(batch.deliveries)
-      next.deliveries = p.deliveries.filter(d => !removed.has(d))
-    }
-    const collectRequests = (keep: number) => {
-      batch.requests = p.requests.slice(0, -keep)
-      next.requests = p.requests.slice(batch.requests.length)
-    }
-    collectDeliveries(24)
-    collectRequests(128)
-    collectTasks(20, false)
-    if (!batch.tasks.length && !batch.events.length && !batch.deliveries.length && !batch.requests.length && bytes(p) <= maximum) return
-
-    let target: Awaited<ReturnType<ProjectArchive['appendTarget']>>
-    try { target = await this.appendTarget(p) } catch (error) { requireFit(p, error); return }
-    batch.previous = target.previous
-    const measure = () => {
-      next.archive = { ...target.position(batch), taskCount: (previous?.taskCount ?? 0) + batch.tasks.length }
-      return bytes(next)
-    }
-    const collectHistory = () => {
-      next.tasks = structuredClone(next.tasks)
-      for (const task of next.tasks) for (const kind of ['acceptance', 'decisions'] as const) for (const item of task[kind]) {
-        if (item.history.length < 2) continue
-        const rows = item.history.splice(0, item.history.length - 1)
-        batch.history.push({ taskId: task.id, kind, itemId: item.id, start: item.archivedHistory ?? 0, rows })
-        item.archivedHistory = (item.archivedHistory ?? 0) + rows.length
-      }
-    }
-    const collectArtifacts = () => {
-      // Exact item links remain live; the existing gallery selector only pins its visible entries.
-      next.tasks = next.tasks.map(task => {
-        const visible = new Set(latestArtifacts([task], true).map(({ artifact }) => artifact))
-        const pinned = new Set([...task.acceptance, ...task.decisions].flatMap(item => item.artifactIds ?? []))
-        const rows = task.artifacts.filter(a => !pinned.has(a.id) && !visible.has(a))
-        if (!rows.length) return task
-        ;(batch.artifacts ??= []).push({ taskId: task.id, rows })
-        const removed = new Set(rows)
-        return { ...task, artifactOrder: task.artifactOrder ?? task.artifacts.map(a => a.id), artifacts: task.artifacts.filter(a => !removed.has(a)) }
-      })
-    }
-    let remaining = measure()
-    for (const stage of [() => collectDeliveries(0), () => collectRequests(1), () => collectTasks(0, true), collectHistory, collectArtifacts]) {
-      if (remaining <= maximum) break
-      stage()
-      remaining = measure()
-    }
-    if (remaining > maximum) {
-      if (bytes(p) <= limit) return
-      requireFit(next)
-    }
-    try { await target.write(batch) } catch (error) { requireFit(p, error); return }
-    Object.assign(p, next)
-  }
 }

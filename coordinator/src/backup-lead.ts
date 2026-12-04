@@ -4,7 +4,7 @@ import { projectLeadAgents } from '../../workspace/agent-launch.mjs'
 import { promptClientPath } from '../scripts/orca-cli.mjs'
 import { awaitingLeadControl, expectedPhases, backupInCharge, workspaceBackupInFlight, type AgentSession, type BackupLead, type BotTarget, type ContactRoutes, type Delivery, type LeadAction, type Project, type Workspace } from './model'
 import { targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
-import { fail, fingerprint, ProjectStore, resetBackup, takeoverActive, text, sourceDelivery } from './store'
+import { fail, fingerprint, ProjectStore, takeoverActive, text, sourceDelivery } from './store'
 import { roleReminder } from './role-registry'
 
 function ownerAlert(w: Workspace, message: string) {
@@ -42,9 +42,7 @@ export const projectBackupBusy = (b?: BackupLead) => !!b && ['opening', 'taking'
 export const projectBackupCanRecover = (b?: BackupLead): b is BackupLead => b?.phase === 'active' || b?.phase === 'returning'
 export const pendingBotSwitch = (w: Workspace) => !w.botStopped || w.botSwitch?.recipient ? w.botSwitch : undefined
 
-function record(r: Binding, message: string, ownerRun: string) {
-  const b = r.backup!
-  b.history.push({ at: Date.now(), text: message })
+function notifyOwner(r: Binding, message: string, ownerRun: string) {
   if (ownerRun) queue(r).push({ id: 'lead-notice:' + randomUUID(), targetRunId: ownerRun, subject: label(r) + ' · 主会话', body: message + '。请告知主人。', state: 'pending' })
 }
 
@@ -132,7 +130,7 @@ export class BackupLeads {
       b.phase = phase
       if (single) delete b.problem
       else b.problem = reason
-      if (notify) { (b.notified ??= []).push(reason); record(row, '没有备用：' + reason, ownerRun) }
+      if (notify) { (b.notified ??= []).push(reason); notifyOwner(row, '没有备用：' + reason, ownerRun) }
     })
     this.changed(key(r))
   }
@@ -208,7 +206,7 @@ export class BackupLeads {
       try { configured = projectLeadAgents(r.leadAgents, session.agent).backup }
       catch { /* Keep an existing backup while its template is unreadable. */ }
       if (b.phase === 'standby' && configured !== undefined && configured?.agent !== b.agent) {
-        await this.updateBinding(r, row => resetBackup(row, session.handle))
+        await this.updateBinding(r, row => { delete row.backup })
         this.changed(id)
         return
       }
@@ -233,7 +231,7 @@ export class BackupLeads {
       await this.updateBinding(r, row => {
         if ('ref' in row) { row.mainSession = session; row.mainAgentHandle = session.handle }
         else row.session = session
-        row.backup = { primary: session.handle, agent, cycle, phase: 'opening', since: now, history: b?.history ?? [], ...(b?.notified ? { notified: b.notified } : {}), generation: run.generation }
+        row.backup = { primary: session.handle, agent, cycle, phase: 'opening', since: now, history: [], ...(b?.notified ? { notified: b.notified } : {}), generation: run.generation }
       })
       let handle: string | undefined
       try {
@@ -348,7 +346,6 @@ export class BackupLeads {
           const b = row.backup!
           b.phase = 'taking'; b.since = now; b.cycle = randomUUID(); delete b.problem
           control(row, 'take', `${cause}。先用 ${id ? 'read ' + id + (quota ? ' --full' : '') : 'overview --brief'} 读插件记录，接管后核对原 Run 收件箱。${recovery}待处理：${pending ? pending.slice(0, 12).map(p => p.title.slice(0, 120)).join('、') || '暂无' : '收件箱待核对'}。进行中的任务和执行者：${context || '暂无已登记任务'}。`)
-          b.history.push({ at: now, text: `请求 ${b.handle} 接管：${cause}` })
         })
       } else if (expired && live.online === 'online' && pending && !stillWaiting) {
         await this.updateBinding(r, row => { row.backup!.phase = 'standby'; delete row.backup!.credential })
@@ -359,7 +356,7 @@ export class BackupLeads {
         await this.updateBinding(r, row => {
           const backup = row.backup
           if (!backup || backup.problem !== b.problem) return
-          if (problem) { backup.problem = problem; record(row, problem, ownerRun) }
+          if (problem) { backup.problem = problem; notifyOwner(row, problem, ownerRun) }
           else delete backup.problem
         }, { deliveryOnly: true })
       } else return
@@ -477,7 +474,7 @@ export class BackupLeads {
     delete b.receiptGeneration
     b.generation = generation
     b.phase = took ? 'active' : 'standby'; b.since = Date.now()
-    record(row, took ? `${b.handle} 已接管 ${b.primary} 的 Run` : `${b.handle} 已交回，${b.primary} 继续处理`, ownerRun)
+    notifyOwner(row, took ? `${b.handle} 已接管 ${b.primary} 的 Run` : `${b.handle} 已交回，${b.primary} 继续处理`, ownerRun)
   }
 
   private launchFailure(r: Binding, ownerRun: string) {
@@ -485,8 +482,8 @@ export class BackupLeads {
     b.phase = 'failed'; b.problem = reason
     if (ownerRun && !b.notified?.includes(reason)) {
       (b.notified ??= []).push(reason)
-      record(r, '没有备用：' + reason, ownerRun)
-    } else if (!b.history.some(e => e.text === '没有备用：' + reason)) record(r, '没有备用：' + reason, '')
+      notifyOwner(r, '没有备用：' + reason, ownerRun)
+    }
   }
 
   // Tokens exist in the addressed session only. A queued prompt contains no reusable credential.

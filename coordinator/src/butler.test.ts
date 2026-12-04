@@ -57,7 +57,7 @@ test('Hermes → main → reply → Hermes: v1 async, blocking, deduplication, a
     const reply = { operation: 'reply' as const, runId: 'run_mock', id: first.id, requestId: 'reply-1', text: '模拟回应，已转告主人' }
     await b.handle(reply); await b.handle(reply)
     const result = (await rpc(b, 'GetTask', { id: first.id })).body.result
-    assert.equal(result.status.state, 'TASK_STATE_COMPLETED'); assert.equal(result.history.length, 2); assert.equal(result.artifacts[0].parts[0].text, reply.text)
+    assert.equal(result.status.state, 'TASK_STATE_COMPLETED'); assert.equal(result.history.length, 0); assert.equal(result.artifacts[0].parts[0].text, reply.text)
     assert.deepEqual((await rpc(b, 'GetTask', { id: first.id, historyLength: 0 })).body.result.history, [])
     assert.equal((await rpc(b, 'GetTask', { id: first.id, historyLength: -1 })).body.error.code, -32602)
     const blocking = rpc(b, 'SendMessage', params('incoming-2', '模拟需要确认', false))

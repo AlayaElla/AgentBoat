@@ -58,9 +58,10 @@ export class Butler {
       const d = await this.data(), result = await fn(d)
       d.revision++
       const finished = d.entries.filter(e => ['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED'].includes(e.task.status.state) && ['sent', 'none'].includes(e.notification) && !e.error)
+      for (const e of finished) e.task.history = []
       for (const e of finished) {
         if (Buffer.byteLength(JSON.stringify(d)) < 150000) break
-        e.task.history = []; delete e.task.artifacts
+        delete e.task.artifacts
       }
       d.entries = retainRecent(d.entries, finished)
       if (Buffer.byteLength(JSON.stringify(d)) > 190000) fail('A2A 记录已达容量上限；原记录已保留')
@@ -131,7 +132,6 @@ export class Butler {
       const hash = fingerprint(value)
       if (e.replyId) { if (e.replyId !== requestId || e.replyHash !== hash) fail(`「${this.name()}」的这项任务已经回复`); return }
       e.replyId = requestId; e.replyHash = hash
-      e.task.history.push(message(requestId, value, 'ROLE_AGENT', e.task.contextId))
       e.task.artifacts = [{ artifactId: requestId, parts: [{ text: value }] }]
       e.task.status = status('TASK_STATE_COMPLETED')
     })

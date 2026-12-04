@@ -223,6 +223,11 @@ export class LinkFiles {
     if (folder) await rm(path.join(folder, this.feedbackKey(target, file)), { force: true })
   }
 
+  async discardFeedback(target: FeedbackTarget, file: FeedbackAttachment) {
+    const folder = await this.existingFolder('feedback', this.feedbackKey(target, file))
+    if (folder) await rm(path.join(folder, safeNames([file.name])[0]), { force: true })
+  }
+
   async stagedFeedback(target: FeedbackTarget, file: FeedbackAttachment) {
     const folder = await this.existingFolder('feedback-drafts'), location = folder && path.join(folder, this.feedbackKey(target, file))
     if (!location || !(await stat(location))?.isFile()) fail(`附件「${file.name}」已找不到，请重新附上文件`)

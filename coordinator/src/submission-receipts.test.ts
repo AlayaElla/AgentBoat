@@ -39,7 +39,7 @@ test('same-task progress freezes legacy proof and only explicit executions confi
   assert.ok(!projectSubmissions(unverified).some(s => reportSubmitted(oldReport, s)))
 })
 
-test('short submit receipts retain original proof across progress, archival and retry; decision replies read one saved answer', async () => {
+test('short submit receipts retain original proof across progress, cleanup and retry; decision replies read one saved answer', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'agentboat-submission-')), originalProfile = process.env.ORCA_USER_DATA_PATH
   process.env.ORCA_USER_DATA_PATH = directory
   const p = fresh(refs[0]), caller = 'orca_session_id:lead'
@@ -97,9 +97,9 @@ test('short submit receipts retain original proof across progress, archival and 
       }
     })
     const restarted = new ProjectStore(storage, directory), archived = await restarted.get('p1')
-    assert.ok(archived.archive?.taskCount)
-    assert.ok(!archived.tasks.some(t => t.id === 'work'))
-    assert.deepEqual(await restarted.archive.receipt(archived, input.requestId), { ...proof, submission: saved.submitted })
+    assert.equal(archived.archive, undefined)
+    assert.ok(archived.tasks.some(t => t.id === 'work'))
+    assert.deepEqual(archived.requests.find(r => r.id === input.requestId), { ...proof, submission: saved.submitted })
     assert.ok((await restarted.archive.submittedReports(archived, [r])).has(r.id))
     assert.ok(!(await restarted.archive.submittedReports(archived, [bReport])).has(bReport.id))
     await restarted.mutate('p1', 0, () => { throw Error('must not run twice') }, { id: input.requestId, input })

@@ -18,16 +18,17 @@ export function latestTaskArtifacts(tasks) {
   return [...newest].filter(([, artifact]) => !artifact.expired);
 }
 
-export function duplicateArtifactIds(task) {
-  const pinned = new Set([...task.acceptance, ...task.decisions].flatMap(item => item.artifactIds ?? []));
+export function currentArtifactIds(task) {
+  const ids = new Set([...task.acceptance, ...task.decisions].flatMap(item => item.artifactIds ?? []));
+  const entries = orderedArtifacts([task]);
+  const newest = entries[0]?.artifact;
   const seen = new Set();
-  const duplicates = new Set();
-  for (const { artifact } of orderedArtifacts([task])) {
-    if (!artifact.url) continue;
-    if (seen.has(artifact.url) && !pinned.has(artifact.id)) duplicates.add(artifact.id);
+  for (const { artifact } of entries) {
+    if (artifact !== newest && (!newest.registeredAt || artifact.registeredAt !== newest.registeredAt)) break;
+    if (!seen.has(artifact.url)) ids.add(artifact.id);
     seen.add(artifact.url);
   }
-  return duplicates;
+  return ids;
 }
 
 export function latestArtifacts(tasks, includeExpired = false) {

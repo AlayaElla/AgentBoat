@@ -1,4 +1,3 @@
-import { needsLeadCompaction } from './project-archive'
 import { BackupLeads, backupView, projectBackupBusy, projectBackupCanRecover } from './backup-lead'
 import { isDeepStrictEqual } from 'node:util'
 import os from 'node:os'
@@ -12,7 +11,7 @@ import { takeoverActive, waitingForProjectLead, actingMain, workspaceBackupInFli
 import type { ProjectLeadRequest } from './protocol'
 import { FeishuSources, notifyFeishu, verifyFeishuDecision, type MessageTransport } from './feishu'
 import { OrcaRuntime, defaultExecutable, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
-import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, resetBackup, retainRecent, receiveEvent, recordSource, submitTask, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice, trimSentCopy } from './store'
+import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, retainRecent, receiveEvent, recordSource, submitTask, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash, linkMessageHistory } from './link-messages'
 import { feedbackAttachment, feedbackBytes, fileType, LinkFiles } from './link-files'
@@ -41,7 +40,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const [workspace, projects] = await Promise.all([store.workspace(), store.all()])
     return { workspace, projects: catalog ? mergeProjects(projects, projectRefs(catalog, workspace)) : projects }
   }) : undefined
-  const store: ProjectStore = new ProjectStore(orca.storage, exportDirectory, refreshRoles)
+  const store: ProjectStore = new ProjectStore(orca.storage, exportDirectory, refreshRoles,
+    ({ target, file }) => linkFiles.discardFeedback(target, file))
   let draftWrites = Promise.resolve()
   const readDrafts = async () => (await orca.storage.get('panel.feedbackState') ?? {}) as unknown as Sheets
   function saveDrafts<T>(work: () => Promise<T>) {
@@ -535,9 +535,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         project.mainSession = session
         if (project.leadAgents?.backup?.agent === session.agent) delete project.leadAgents.backup
         delete project.takeover
-        const name = session.title ? `${session.title}（${session.handle}）` : session.handle
-        backup.history.push({ at: Date.now(), text: `原主会话已不可用，已将代管备用 ${name} 转正为主会话` })
-        resetBackup(project, session.handle)
+        delete project.backup
       })
       changed(id)
       defer(id); deferBackupCheck()
@@ -724,7 +722,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
               const d = p.deliveries.find(x => x.id === delivery.id)!
               d.state = 'sent'; if ('requestId' in receipt && receipt.requestId) d.requestId = receipt.requestId
               if ('messageId' in receipt && d.external) d.external.messageId = receipt.messageId
-              trimSentCopy(d, p.events.find(event => event.id === d.id))
             }, undefined, options)
           } catch {
             await store.mutate(id, undefined, p => {
@@ -1011,7 +1008,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         if (next.backup?.agent === next.primary.agent) fail('默认主用与备用需要选择不同的代理')
         if (choices.backup && choices.backup.agent === primary) fail('备用代理与当前主用相同')
         const changingBackup = 'backup' in choices && !isDeepStrictEqual(choices.backup, projectLeadAgents(p.leadAgents, primary).backup)
-        if (changingBackup && !primaryUnavailable && p.backup?.phase !== 'failed') resetBackup(p, p.mainAgentHandle ?? '')
+        if (changingBackup && !primaryUnavailable && p.backup?.phase !== 'failed') delete p.backup
         p.leadAgents = { ...p.leadAgents, ...choices }
       }
       rememberProjectCaller(p, input)
@@ -1247,14 +1244,14 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
             if (!p.deliveries.some(d => (d.id === event.id || d.id.startsWith(event.id + ':')) && d.state === 'pending' && !d.targetRunId))
               p.deliveries.push(workerFeedbackNotice(p, event, `${event.id}:${t.id}`))
           }
-          resetBackup(p, takeoverSession.handle)
+          delete p.backup
           p.mainSession = takeoverSession
           p.mainAgentHandle = takeoverSession.handle
           delete p.takeover
         } else if (p.runId !== input.runId) {
           if (p.runId || takeoverActive(p.takeover) || p.takeover?.state === 'uncertain' || p.takeover?.state === 'sending') fail('请通过项目设置发起主会话切换，并使用本次接管凭据')
           if (input.caller) await checkProjectLeadTarget(id, text(input.caller, '调用会话', 500))
-          resetBackup(p, '')
+          delete p.backup
           delete p.mainAgentHandle
           delete p.mainSession
           delete p.takeover
@@ -1584,7 +1581,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     schedulePoll(activityInterval)
     const { refs, error } = await availableProjects(), current = error ? [] : (await store.all()).filter(p => refs.some(ref => ref.id === p.ref.id))
     for (const p of current) {
-      if (needsLeadCompaction(p) || p.takeover?.state === 'sending' || p.deliveries.some(x => x.state === 'sending')) await store.mutate(p.ref.id, undefined, p => {
+      if (p.takeover?.state === 'sending' || p.deliveries.some(x => x.state === 'sending')) await store.mutate(p.ref.id, undefined, p => {
         recoverTakeover(p.takeover)
         for (const d of p.deliveries.filter(x => x.state === 'sending')) { d.state = 'uncertain'; d.error = '插件重启前通知结果待核对' }
       })

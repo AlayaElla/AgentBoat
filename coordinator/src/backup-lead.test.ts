@@ -108,8 +108,7 @@ test('转正代管备用沿用原 Run，将同代理的备用偏好改为继承'
     assert.deepEqual(switched.binding.session, actingBackup)
     assert.equal(switched.binding.takeover, undefined)
     assert.deepEqual(switched.leadAgents.backup, { agent: 'codex' })
-    assert.deepEqual(switched.binding.backup?.history.slice(0, 1), p.backup?.history)
-    assert.match(switched.binding.backup!.history.at(-1)!.text, /原主会话已不可用.*代管会话.*转正为主会话/)
+    assert.equal(switched.binding.backup, undefined)
     await poll()
     await c.store.mutate(p.ref.id, undefined, row => { row.deliveries.push({ id: 'still-working', subject: '排队事项', body: '保留 Run', state: 'pending' }) })
     await c.flush(p.ref.id)
@@ -338,7 +337,7 @@ test('终端漏报或写前复核时活性变为未知，仍保留代管和原 R
     const saved = await c.store.get(p.ref.id)
     assert.equal(saved.runId, p.runId)
     assert.equal(saved.mainAgentHandle, old.handle)
-    assert.deepEqual(saved.backup, p.backup)
+    assert.deepEqual(saved.backup, { ...p.backup, history: [] })
     assert.equal(saved.deliveries.length, 0)
   } finally { await close() }
 })
@@ -715,14 +714,14 @@ test('没有备用的原因按角色通知一次，原因修复后自动清除',
     await poll(); await poll()
     let row = await c.store.get(p.ref.id)
     assert.ok(row.backup?.problem?.includes('归属'))
-    assert.equal(row.deliveries.filter(d => d.subject.includes('主会话') && d.targetRunId === w.runId).length, 1)
+    assert.equal(env.sentDeliveries.filter(d => d.subject.includes('主会话') && d.targetRunId === w.runId).length, 1)
     env.spaces = []; await poll(); await poll()
     row = await c.store.get(p.ref.id)
     assert.ok(row.backup?.problem?.includes('工作区'))
-    assert.equal(row.deliveries.filter(d => d.targetRunId === w.runId).length, 2)
+    assert.equal(env.sentDeliveries.filter(d => d.targetRunId === w.runId).length, 2)
     env.spaces = [{ workspace: primary.workspace, name: '项目', path: primary.path }]
     await poll()
-    assert.equal((await c.store.get(p.ref.id)).deliveries.filter(d => d.targetRunId === w.runId).length, 2)
+    assert.equal(env.sentDeliveries.filter(d => d.targetRunId === w.runId).length, 2)
     env.owner = primary.handle; await poll()
     row = await c.store.get(p.ref.id)
     assert.equal(row.backup?.phase, 'standby')
@@ -820,7 +819,7 @@ test('备用漏报和不可核实不会重复记录或发送同一次主备告�
     await poll()
     const alerted = await c.store.get(p.ref.id)
     assert.match(alerted.backup!.problem!, /均停住/)
-    assert.equal(alerted.backup!.history.length, 1)
+    assert.equal(alerted.backup!.history.length, 0)
     assert.equal(env.deliveries.length, 1)
     for (const sessions of [[...missing, standby], missing]) {
       env.sessions = sessions
@@ -833,7 +832,7 @@ test('备用漏报和不可核实不会重复记录或发送同一次主备告�
     assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
     env.sessions = missing
     await poll()
-    assert.equal((await c.store.get(p.ref.id)).backup!.history.length, 2)
+    assert.equal((await c.store.get(p.ref.id)).backup!.history.length, 0)
     assert.equal(env.deliveries.length, 2)
   } finally { await close() }
 })
@@ -851,7 +850,7 @@ test('积压告警及清除不影响项目提交版本，单次收件失败保�
     assert.match(alerted.backup!.problem!, /均停住/)
     assert.equal(alerted.revision, before.revision)
     assert.equal(alerted.updatedAt, before.updatedAt)
-    assert.equal(alerted.backup!.history.length, 1)
+    assert.equal(alerted.backup!.history.length, 0)
     assert.equal(env.deliveries.length, 1)
 
     for (const mailFailed of [true, false]) {
@@ -887,7 +886,7 @@ test('无绑定、隐藏和移除的项目跳过；启动失败记录一次；�
     assert.equal(env.launches.length, 0)
     env.available = true; env.failLaunch = true; await poll(); await poll()
     assert.equal(env.launches.length, 1)
-    assert.ok((await c.store.get(p.ref.id)).backup?.history[0].text.includes('启动回执'))
+    assert.ok((await c.store.get(p.ref.id)).backup?.problem?.includes('启动回执'))
     await c.store.mutate(p.ref.id, undefined, row => { row.backup!.phase = 'standby'; row.backup!.handle = 'missing' })
     env.sessions = []; await poll(); await poll()
     const b = (await c.store.get(p.ref.id)).backup!

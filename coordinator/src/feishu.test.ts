@@ -110,12 +110,12 @@ test('quoted reminders record decisions, changes and acceptance on their exact p
   await f.ingest(pass); await f.ingest(pass)
   p = await f.coordinator.store.get('p1')
   const history = p.tasks.find(t => t.id === 'task-1')!.acceptance[0].history
-  assert.deepEqual(history.map(h => [h.result, h.revision]), [['changes_requested', 1], ['passed', 2]])
+  assert.deepEqual(history.map(h => [h.result, h.revision]), [['passed', 2]])
   assert.equal((await f.coordinator.store.get('p2')).tasks.length, 0)
   // Recovering a saved inbound after the project commit must not record feedback twice.
   await f.coordinator.store.mutateMessaging(m => { m.inbox.find(x => x.event.id === pass.id)!.state = 'pending' })
   await f.coordinator.start()
-  assert.equal((await f.coordinator.store.get('p1')).tasks.find(t => t.id === 'task-1')!.acceptance[0].history.length, 2)
+  assert.equal((await f.coordinator.store.get('p1')).tasks.find(t => t.id === 'task-1')!.acceptance[0].history.length, 1)
   await f.worker.deactivate()
 })
 
@@ -139,7 +139,7 @@ test('old Feishu reminders cannot pass a discarded review or answer a discarded 
 
 test('Feishu answers only the current decision presentation, including when the original artifacts return', async () => {
   const f = await fixture(false)
-  const first = deliverable.artifacts[0], second = { ...first, id: 'comparison', version: 'v2' }
+  const first = deliverable.artifacts[0], second = { ...first, id: 'comparison', version: 'v2', url: 'https://example.com/comparison' }
   const task = { id: 'choose', phase: 'working' }
   const choice = { id: 'style', question: '选哪个？', options: ['浅色', '深色'] }
   const receipt = async () => (await f.coordinator.store.get('p1')).deliveries.filter(d => d.external?.target?.kind === 'decision').at(-1)!
@@ -157,7 +157,7 @@ test('Feishu answers only the current decision presentation, including when the 
     await f.ingest(event('stale', '2', original.external?.messageId))
     assert.match(f.sends.at(-1)!.body, /回复最新提醒/)
     assert.equal((await f.coordinator.store.get('p1')).tasks[0].decisions[0].answer, undefined)
-    await f.submit({ ...task, decisions: [{ id: choice.id, artifactIds: [first.id] }] }, 'restore')
+    await f.submit({ ...task, artifacts: [first], decisions: [{ id: choice.id, artifactIds: [first.id] }] }, 'restore')
     const current = await receipt()
     assert.equal(current.external?.target?.itemId, choice.id)
     assert.notEqual(current.external?.target?.presentation, original.external?.target?.presentation)

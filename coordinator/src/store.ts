@@ -6,10 +6,10 @@ import type { StorageApi } from 'orca'
 import { isDeepStrictEqual } from 'node:util'
 import type { Delivery } from './model'
 import { ProjectArchive } from './project-archive'
-import { duplicateArtifactIds } from './artifact-versions.mjs'
+import { currentArtifactIds } from './artifact-versions.mjs'
 import { projectRoleEntries, workspaceRoleEntries } from './role-registry'
-import type { FeedbackAttachment } from './feedback-drafts'
-import { takeoverActive, blockedRevision, attention, projectSummary, taskState, workspaceBackupInFlight, type Acceptance, type Artifact, type Project, type ProjectRef, type SourceEvent, type Task, type Workspace, type Overview, type Messaging, type AgentSession, type StoredTakeover } from './model'
+import type { FeedbackAttachment, FeedbackTarget } from './feedback-drafts'
+import { awaitingLeadControl, takeoverActive, blockedRevision, attention, projectSummary, taskState, workspaceBackupInFlight, type Acceptance, type Artifact, type Project, type ProjectRef, type SourceEvent, type Task, type Workspace, type Overview, type Messaging, type AgentSession, type StoredTakeover } from './model'
 
 export function retainRecent<T>(rows: T[], finished: T[], limit = 100, pinned?: (row: T) => boolean) {
   const expired = new Set(finished.slice(0, -limit))
@@ -43,11 +43,6 @@ export function verifyTakeover(t: StoredTakeover | undefined, token: unknown, se
   return t
 }
 export const projectKey = (hostId: string, repoId: string) => fingerprint([hostId, repoId]).slice(0, 24)
-export function resetBackup(p: Project | Workspace, primary: string) {
-  const history = p.backup?.history
-  if (history?.length) p.backup = { primary, agent: '', phase: 'unavailable', cycle: randomUUID(), since: Date.now(), history }
-  else delete p.backup
-}
 export function fresh(ref: ProjectRef): Project {
   return { version: 1, ref, revision: 0, runId: '', roles: { design: 'codex', code: 'codex', review: 'codex' },
     tasks: [], events: [], deliveries: [], requests: [] }
@@ -87,25 +82,76 @@ export function notifyWorkspace(before: Project, after: Project, runId: string):
     body: notices.map(n => `[项目 ${after.ref.id} / 任务 ${n.task.id}]\n${n.action.replace(/\s+/g, ' ').slice(0, 500)}`).join('\n\n') + '\n请读取工作间总览和项目记录后处理，决定与验收由用户作出。', state: 'pending' })
 }
 
-function trimArtifactCopies(task: Task) {
+function keepCurrentArtifacts(task: Task) {
   if (task.artifacts.length < 2) return
-  const duplicates = duplicateArtifactIds(task)
-  if (!duplicates.size) return
-  task.artifacts = task.artifacts.filter(a => !duplicates.has(a.id))
-  if (task.artifactOrder) task.artifactOrder = task.artifactOrder.filter(id => !duplicates.has(id))
+  const keep = currentArtifactIds(task)
+  if (task.artifactOrder) {
+    const removed = new Set(task.artifacts.filter(a => !keep.has(a.id)).map(a => a.id))
+    task.artifactOrder = task.artifactOrder.filter(id => !removed.has(id))
+  }
+  task.artifacts = task.artifacts.filter(a => keep.has(a.id))
 }
 
-function trimSourceCopy(event: SourceEvent, task: Task) {
-  if (!event.text || !event.nativeMail?.messageId || !task.submittedAt || !task.sourceIds.includes(event.id) ||
-    !(Date.parse(task.submittedAt) >= Date.parse(event.receivedAt))) return
-  event.text = ''
+function keepCurrentWorkspace(w: Workspace) {
+  if (w.backup?.history.length) w.backup.history = []
+  if (w.retired) {
+    const previous = w.retired.filter(d => d.id.startsWith('retired:')).at(-1)
+    w.retired = w.retired.filter(d => d.state !== 'sent' || d === previous || d.control && awaitingLeadControl(w.backup, d.control))
+    if (previous?.state === 'sent') { previous.subject = ''; previous.body = '' }
+  }
+  w.requests = w.requests.slice(-128)
 }
 
-export function trimSentCopy(delivery: Delivery, source?: SourceEvent) {
-  // An unassigned source can still be needed for quota takeover, and control routes verify their bodies.
-  if (delivery.state !== 'sent' || delivery.control || delivery.external || source && !source.taskId ||
-    !(delivery.body || delivery.subject || delivery.error)) return
-  delivery.body = ''; delivery.subject = ''; delete delivery.error
+type SavedAttachment = { target: FeedbackTarget; file: FeedbackAttachment }
+function savedAttachments(p: Project) {
+  return p.tasks.flatMap(task => (['acceptance', 'decision'] as const).flatMap(kind =>
+    (kind === 'acceptance' ? task.acceptance : task.decisions).flatMap(item => {
+      const h = item.history.at(-1)
+      return h?.attachments?.map(file => ({ target: { projectId: p.ref.id, taskId: task.id, itemId: item.id,
+        kind, itemRevision: h.revision, presentationRevision: h.presentationRevision }, file })) ?? []
+    })))
+}
+
+function keepCurrentProject(p: Project, reserveNativeReceipt: boolean) {
+  if (p.backup?.history.length) p.backup.history = []
+  const tasks = new Map(p.tasks.map(t => [t.id, t])), sources = new Map(p.events.map(e => [e.id, e]))
+  const sent = new Set(p.deliveries.filter(d => d.state === 'sent').map(d => d.id))
+  for (const e of p.events) {
+    const task = e.taskId && tasks.get(e.taskId)
+    if (task && task.sourceIds.includes(e.id) && (e.nativeMail ? e.nativeMail.messageId : sent.has(e.id)) &&
+      Date.parse(task.submittedAt ?? '') >= Date.parse(e.receivedAt)) e.text = ''
+  }
+  p.deliveries = p.deliveries.filter(d => {
+    if (d.state !== 'sent') return true
+    if (d.control) return awaitingLeadControl(p.backup, d.control)
+    const target = d.external?.target
+    if (target) {
+      const task = tasks.get(target.taskId)
+      return target.kind === 'decision' ? task?.decisions.some(i => i.id === target.itemId && i.answer === undefined)
+        : task?.acceptance.some(i => i.id === target.itemId && i.revision === target.itemRevision && i.status === 'pending')
+    }
+    const event = sources.get(d.id)
+    return !!event && !event.taskId
+  })
+  for (const task of p.tasks) {
+    for (const item of [...task.acceptance, ...task.decisions]) if (item.history.length > 1) item.history = item.history.slice(-1)
+    keepCurrentArtifacts(task)
+  }
+  const finished = p.tasks.filter(t => taskState(t) === 'completed' && !t.acceptance.length && !t.decisions.length && !t.executions.length && !t.sourceIds.length)
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
+  p.tasks = retainRecent(p.tasks, finished, 1)
+  // A delivery without a caller revision needs its original fingerprint even after a later task write.
+  const proofs = new Set(p.events.filter(e => e.source === 'workspace-agent').map(e => e.sourceId))
+  const seen = new Set<string>()
+  for (const r of p.requests.slice().reverse()) {
+    if (!r.submission || !tasks.has(r.submission.id)) continue
+    for (const key of [JSON.stringify([r.submission.id]), ...r.submission.executions.map(e => JSON.stringify([e.runId, e.taskId, e.dispatchId]))]) {
+      if (!seen.has(key)) { seen.add(key); proofs.add(r.id) }
+    }
+  }
+  p.requests = retainRecent(p.requests, p.requests, 128, r => proofs.has(r.id))
+  const size = Buffer.byteLength(JSON.stringify(p)), limit = 200_000 - (reserveNativeReceipt ? 1024 : 0)
+  if (size > limit) fail(`当前项目记录 ${size} 字节，超过 ${limit} 字节上限。请缩短任务正文或合并在用事项。原记录已保留`)
 }
 
 export class ProjectStore {
@@ -113,7 +159,8 @@ export class ProjectStore {
   readonly archive: ProjectArchive
   constructor(private storage: Pick<StorageApi, 'get' | 'set' | 'keys' | 'delete'>,
     private exportDirectory = path.join(pluginDataPath(), 'exports'),
-    private updateRoles?: () => Promise<void>) { this.archive = new ProjectArchive(exportDirectory) }
+    private updateRoles?: () => Promise<void>,
+    private retireFeedbackFile?: (attachment: SavedAttachment) => Promise<void>) { this.archive = new ProjectArchive(exportDirectory) }
   async remove(id: string, expected: number, absent: () => Promise<void>): Promise<string> {
     return this.serial(async () => {
       const project = await this.get(id)
@@ -146,13 +193,9 @@ export class ProjectStore {
         .map(d => [JSON.stringify([d.external!.appId, d.external!.replyTo]), d]))
       const replyFor = (entry: Messaging['inbox'][number]) => replies.get(JSON.stringify([entry.appId, entry.event.sourceId.slice(entry.appId.length + 1)]))
       const finished = m.inbox.filter(entry => entry.state === 'done' && replyFor(entry))
-      for (const entry of finished) {
-        if (Buffer.byteLength(JSON.stringify(m)) < 150000) break
-        entry.event.text = ''
-      }
+      for (const entry of finished) entry.event.text = ''
       for (const d of sent) {
         if (!d.body) continue
-        if (Buffer.byteLength(JSON.stringify(m)) < 150000) break
         d.receiptHash = fingerprint([d.body, d.external?.replyTo, d.external?.appId])
         d.body = ''; d.subject = ''; delete d.error
       }
@@ -178,7 +221,7 @@ export class ProjectStore {
       if (expected !== undefined && w.revision !== expected) fail('工作间已更新，请刷新后再提交')
       const roles = this.updateRoles && workspaceRoleEntries(w), directory = w.runId && w.session?.path
       await fn(w); w.revision++
-      await this.archive.compactLead(w)
+      keepCurrentWorkspace(w)
       await this.storage.set('workspace', w as any)
       if (this.updateRoles && (directory !== (w.runId && w.session?.path) || !isDeepStrictEqual(roles, workspaceRoleEntries(w)))) await this.updateRoles()
       return w
@@ -217,10 +260,10 @@ export class ProjectStore {
       if (w.takeover?.bot) w.bot = w.takeover.bot
       else delete w.bot
       delete w.originalBot; delete w.botSwitch; delete w.botQuota; delete w.botStopped; delete w.botReceipt
-      resetBackup(w, session.handle)
-      await this.archive.compactLead(w)
+      delete w.backup
       w.session = session; w.boundAt = new Date().toISOString(); delete w.takeover
       w.runId = runId; w.revision++; w.requests.push({ id: request.id, fingerprint: hash })
+      keepCurrentWorkspace(w)
       await this.storage.set('workspace', w as any)
       await this.updateRoles?.()
       return w
@@ -267,6 +310,7 @@ export class ProjectStore {
       if (expected !== undefined && expected !== project.revision) fail('项目已更新，请刷新后再提交')
       const previous = new Set(project.deliveries.map(d => d.id))
       const roles = this.updateRoles && projectRoleEntries(project)
+      const attachments = this.retireFeedbackFile && savedAttachments(project)
       await fn(project)
       for (const d of project.deliveries) if (d.state === 'pending' && !previous.has(d.id)) d.createdAt ??= Date.now()
       // Delivery bookkeeping must not invalidate a version read for a content write.
@@ -275,9 +319,16 @@ export class ProjectStore {
         project.updatedAt = new Date().toISOString()
       }
       if (request) project.requests.push({ id: request.id, fingerprint: hash!, ...(request.submission && { submission: request.submission }) })
-      await this.archive.compactLead(project)
-      await this.archive.compact(project, options.reserveNativeReceipt)
+      keepCurrentProject(project, options.reserveNativeReceipt === true)
       await this.storage.set(`project:${id}`, project as any)
+      if (attachments?.length) {
+        const retained = new Set(savedAttachments(project).map(fingerprint))
+        for (const entry of attachments) if (!retained.has(fingerprint(entry))) {
+          try {
+            if (!await this.archive.hasFeedbackFile(project, entry.target, entry.file)) await this.retireFeedbackFile?.(entry)
+          } catch { /* Preserve files if a prior reference cannot be checked. */ }
+        }
+      }
       if (this.updateRoles && !isDeepStrictEqual(roles, projectRoleEntries(project))) await this.updateRoles()
       return project
     })
@@ -368,7 +419,8 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     const previous = task.acceptance.find(x => x.id === aid)
     if (previous?.fingerprint === af) continue
     if (artifactIds.some(id => task.artifacts.find(x => x.id === id)?.expired)) fail('验收项不能关联已过期的成果')
-    const item: Acceptance = { ...previous, id: aid, ...fields, revision: (previous?.revision ?? 0) + 1, status: 'pending', history: previous?.history ?? [], fingerprint: af, submittedAt }
+    const item: Acceptance = { ...previous, id: aid, ...fields, revision: (previous?.revision ?? 0) + 1, status: 'pending',
+      history: previous?.history.slice(-1) ?? [], fingerprint: af, submittedAt }
     if (previous) task.acceptance[task.acceptance.indexOf(previous)] = item
     else task.acceptance.push(item)
   }
@@ -421,8 +473,6 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   if (phase === 'completed' && taskState({ ...task, phase: 'ready' }) !== 'completed') fail('仍有待决定、待验收或需修改的事项，不能标记为完成')
   task.updatedAt = submittedAt
   task.submittedAt = task.updatedAt
-  if (artifacts.length || input.acceptance || input.decisions) trimArtifactCopies(task)
-  if (task.sourceIds.length) for (const event of project.events) if (event.taskId === task.id) trimSourceCopy(event, task)
   if (old) project.tasks[project.tasks.indexOf(old)] = task
   else project.tasks.push(task)
 }
@@ -503,8 +553,8 @@ function applyFeedback(project: Project, tasks: Task[], items: unknown, source?:
     if ('status' in v.item) v.item.status = v.result as Acceptance['status']
     else v.item.answer = v.discarded ? null : v.result
     const actor = source ?? (v.discarded ? '主人' : undefined)
-    v.item.history.push({ at, revision: v.revision, result: v.result, note: v.note, ...(actor ? { source: actor } : {}),
-      ...(v.attachments?.length && { attachments: v.attachments, ...(v.presentationRevision !== undefined && { presentationRevision: v.presentationRevision }) }) })
+    v.item.history = [{ at, revision: v.revision, result: v.result, note: v.note, ...(actor ? { source: actor } : {}),
+      ...(v.attachments?.length && { attachments: v.attachments, ...(v.presentationRevision !== undefined && { presentationRevision: v.presentationRevision }) }) }]
   }
   const reported = withdrawal ? validated.filter(v => v.item && 'orcaQuestions' in v.item) : validated
   if (!reported.length) return
@@ -519,7 +569,7 @@ function applyFeedback(project: Project, tasks: Task[], items: unknown, source?:
     const decision = v.item && 'question' in v.item
     let attachments = ''
     if (v.attachments?.length) {
-      attachments = `\n\n${decision ? '决定' : '验收'} ${v.item!.id} 的附件（任务详情 → 记录）\n` + v.attachments.map(f => `- ${f.name}（${f.id}）`).join('\n')
+      attachments = `\n\n${decision ? '决定' : '验收'} ${v.item!.id} 的附件（任务详情 → 反馈）\n` + v.attachments.map(f => `- ${f.name}（${f.id}）`).join('\n')
       if (client) {
         const args = [project.ref.id, v.task.id, v.item!.id, String(v.revision), v.attachments[0].id].map(quote).join(' ')
         attachments += `\n\n项目主会话可在自己的 Orca 会话中执行以下${windows ? ' PowerShell' : ''}命令获取附件位置。${v.attachments.length > 1 ? '其余附件请换用上方对应编号。' : ''}\nnode ${quote(client.split(path.sep).join('/'))} feedback-file ${args}${decision ? ' --decision' : ''}`
