@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { latestArtifacts } from './artifact-versions.mjs';
+import { latestTaskArtifacts } from './artifact-versions.mjs';
 import { taskState } from './task-state.mjs';
 
 export function projectRead({ ref, revision, runId, roles, leadAgents, tasks, events }, lead, runtimeError) {
@@ -20,7 +20,8 @@ export function taskRead(project, task, full, archiveStatus) {
     const recent = 3;
     const keep = new Set(task.acceptance.filter(a => a.status !== 'discarded').flatMap(a => a.artifactIds));
     for (const decision of task.decisions) if (decision.answer !== null) for (const id of decision.artifactIds ?? []) keep.add(id);
-    for (const { artifact } of latestArtifacts([task]).slice(0, recent)) keep.add(artifact.id);
+    const latest = latestTaskArtifacts([task])[0]?.[1];
+    if (latest) keep.add(latest.id);
     const artifacts = task.artifacts.filter(a => !a.expired && keep.has(a.id));
     task.omittedArtifacts = task.artifacts.length - artifacts.length;
     task.artifacts = artifacts;

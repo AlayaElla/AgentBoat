@@ -303,8 +303,8 @@ return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview
       assert.equal(detail.revision, 3);
       assert.equal(detail.task.id, id);
       assert.equal(detail.archiveStatus, id === 'old' ? '已归档' : undefined);
-      assert.deepEqual(detail.task.artifacts.map(a => a.id), ['1','3','4','5','6']);
-      assert.equal(detail.task.omittedArtifacts, 3);
+      assert.deepEqual(detail.task.artifacts.map(a => a.id), ['1','5']);
+      assert.equal(detail.task.omittedArtifacts, 6);
       assert.deepEqual(detail.task.executions, [2,3,4]);
       assert.equal(detail.task.omittedExecutions, 1);
       const all = call('read', 'p1', '--task', id, '--full').result.result.task;

@@ -30,19 +30,3 @@ export function currentArtifactIds(task) {
   }
   return ids;
 }
-
-export function latestArtifacts(tasks, includeExpired = false) {
-  const groups = new Map();
-  const urls = new Map();
-  for (const { task, artifact } of orderedArtifacts(tasks)) {
-    const sameUrl = artifact.url && urls.get(artifact.url);
-    if (sameUrl) {
-      sameUrl.tasks.add(task);
-      continue;
-    }
-    const entry = { artifact, tasks: new Set([task]) };
-    if (artifact.url) urls.set(artifact.url, entry);
-    if (!groups.has(artifact.label)) groups.set(artifact.label, entry);
-  }
-  return [...groups.values()].filter(({ artifact }) => includeExpired || !artifact.expired);
-}
