@@ -29,7 +29,7 @@ node workspace/workspace.mjs templates
 
 ## 模板与立项
 
-默认 [templates/code.json](templates/code.json) 使用 Antigravity 启动项目主会话，负责统筹和派活。Codex 负责备用会话、设计、编码和审查，来源为 `empty`。项目设置可以从对应工作区启用的 Orca 代理中修改主备。立项、自动启动和面板新开会话均按项目设置启动，未设置时使用本机默认模板。模板字段 `mainAgent` 和 `backupAgent` 支持 `agent`、`model`、`effort` 和 `surface`，其中 `effort` 需要 `model`，`backupAgent: null` 停用备用。省略 `backupAgent` 时，模板会选择与主用不同的代理。已绑定项目未保存备用偏好时，默认备用会避开当前主会话的代理。模型、强度和会话类型未填时跟随 Orca。原样保留的旧内置模板在读取时自动采用新默认值，定制模板原样读取。
+默认 [templates/code.json](templates/code.json) 使用 Antigravity 启动项目主会话，负责统筹和派活。Codex 负责备用会话、设计、编码和审查，来源为 `empty`。项目设置可以从对应工作区启用的 Orca 代理中修改主备。立项、自动启动和面板新开会话均按项目设置启动，未设置时使用本机默认模板。模板字段 `mainAgent` 和 `backupAgent` 支持 `agent`、`model`、`effort` 和 `surface`，其中 `effort` 需要 `model`，`backupAgent: null` 停用备用。省略 `backupAgent` 时，模板会选择与主用不同的代理。已绑定项目未保存备用偏好时，默认备用会避开当前主会话的代理。模型、强度和会话类型未填时跟随 Orca。本机模板按文件内容读取；没有本机 `code` 模板时使用内置模板。
 
 保存 UTF-8 JSON 后调用（支持 BOM）：
 
@@ -56,7 +56,7 @@ source 可省略以沿用模板；kind=empty 建不存在的空目录并登记 f
 
 从同一个 AgentBoat 入口再运行 `node workspace/workspace.mjs create create.json`，沿用原文件的全部字段和 requestId。原文件遗失时，用 `$AGENTBOAT_HOME/projects/<requestId>.json` 的 `input` 对象还原。脚本按登记回执核对本机 repoId、目录和唯一项目。已经有人绑定主会话时，日志以 `already-bound` 收尾，记录当前 runId 和分工是否匹配模板，保留现有分工。
 
-已在途时回读原会话。收到 `needs-inspection` 时，按回执在 Orca 核对原目录、登记和启动结果，再用同一请求继续。同一请求并发只执行一次。进程意外退出留下 `projects/<requestId>.lock` 时，核对锁内 PID 已退出后仅移除该锁。
+启动和续做以当前项目绑定及 takeover 状态为准。已在途时回读原会话。收到 `needs-inspection` 时，按回执在 Orca 核对原目录、登记和启动结果，再用同一请求继续。同一请求并发只执行一次。进程意外退出留下 `projects/<requestId>.lock` 时，核对锁内 PID 已退出后仅移除该锁。
 
 ## 项目 skill
 

@@ -1,32 +1,15 @@
 import code from './templates/code.json' with { type: 'json' };
 
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-const sorted = value => value && typeof value === 'object' && !Array.isArray(value)
-  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])]))
-  : value;
-// Exact shipped templates, including installations made before backupAgents existed.
-const legacyCode = new Set([
-  '8daac2a78a9a2ef461a6f9fbb486bbf1160bf97818053cfb7b0e20a4b7971bb7', // v0.1.0–v0.1.6
-  '56f70a0f23bdf928129bc1595e7774ac26c70245beca3218f24b52a0f6bc7d83',
-  'eec41a8178853129932232b33af900a66dace7e22c9c1f04d42a61f433ea5408',
-  'cccc5131c10a09c55a1f0d581504402b32f2bc636c9e7f5d4eb8c6b657abc20d', // v0.1.36
-  'c0d7285a2f691d1ba8cd44af2d78f0bf36c544bb51306fce8337398e393db555', // v0.1.37
-  '08c81d9ef3ff6edefaec30c9c872640122050e915966632c350d2d91879bf81e', // v0.1.38–v0.1.42
-]);
-
 export function projectTemplate(id) {
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new Error('模板编号只允许字母、数字、下划线和连字符');
   const directory = process.env.AGENTBOAT_HOME || path.join(os.homedir(), '.agentboat');
-  let value;
-  try { value = JSON.parse(readFileSync(path.join(directory, 'templates', id + '.json'), 'utf8').replace(/^\uFEFF/, '')); }
+  try { return JSON.parse(readFileSync(path.join(directory, 'templates', id + '.json'), 'utf8').replace(/^\uFEFF/, '')); }
   catch (error) { if (id === 'code' && error.code === 'ENOENT') return structuredClone(code); throw error; }
-  if (id === 'code' && legacyCode.has(createHash('sha256').update(JSON.stringify(sorted(value))).digest('hex'))) return structuredClone(code);
-  return value;
 }
 
 export const validAgentId = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(value);

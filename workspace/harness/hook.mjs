@@ -243,7 +243,7 @@ function codexRow(row, execCalls, role, cwd) {
     } catch { return; }
     const submission = receipt?.submission, persisted = receipt?.result?.result, project = persisted?.project;
     if (receipt?.ok !== true || receipt.error || receipt.is_error || receipt.isError || receipt.exit_code !== undefined && receipt.exit_code !== 0 ||
-        receipt.result?.pluginKey !== pluginKey || !['project.agent', 'project.agent.submit'].includes(receipt.result?.name) ||
+        receipt.result?.pluginKey !== pluginKey || receipt.result?.name !== 'project.agent.submit' ||
         submission?.projectId !== role.projectId || persisted?.projectId !== role.projectId || project?.ref?.id !== role.projectId ||
         project.runId !== role.runId || submission.runId !== undefined && submission.runId !== role.runId ||
         !Number.isInteger(submission.revision) || submission.revision < 0 || persisted.revision !== submission.revision || project.revision !== submission.revision ||

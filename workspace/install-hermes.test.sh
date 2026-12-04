@@ -37,11 +37,11 @@ def probe(self, address):
         raise OSError('fixture port busy')
 socket.socket.bind = probe
 PY
-cat > "$temp/repo/coordinator/scripts/client.mjs" <<'JS'
+cat > "$temp/repo/coordinator/scripts/cli-bridge.mjs" <<'JS'
 import assert from 'node:assert/strict';
 import {appendFileSync, readFileSync} from 'node:fs';
-assert.deepEqual(process.argv.slice(2), ['--workspace-request', 'workspace.connections']);
-const data = JSON.parse(readFileSync(0, 'utf8'));
+export async function installedRequest(name, data) {
+assert.equal(name, 'workspace.connections');
 let result = process.env.EXISTING_CONNECTION ? [{name:'Hermes', type:'a2a'}] : [];
 if (data.operation === 'save') {
   assert.equal(data.name, 'Hermes');
@@ -61,7 +61,8 @@ if (data.operation === 'save') {
     result = {a2a:{error:'', listening:'http://127.0.0.1:9901'}};
   }
 } else assert.deepEqual(data, {operation:'read'});
-console.log(JSON.stringify({result:{result}}));
+return {ok:true, result:{result}};
+}
 JS
 echo '{"existing":"keep"}' > "$HERMES_HOME/config.yaml"
 bash "$workspace/install-hermes.sh" > "$temp/output"

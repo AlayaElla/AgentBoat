@@ -262,7 +262,7 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     const execSubmit = rollout({ type: 'custom_tool_call', name: 'exec', status: 'completed', call_id: 'exec-submit',
       input: execInput(`node "${client}" submit fixture.json`) });
     const persisted = JSON.parse(codexReceipt('orca-task', '2026-11-19T00:01:00.000Z').payload.output);
-    Object.assign(persisted.result, { pluginKey: 'alayaella.agentboat', name: 'project.agent' });
+    Object.assign(persisted.result, { pluginKey: 'alayaella.agentboat', name: 'project.agent.submit' });
     const execReceipt = value => rollout({ type: 'custom_tool_call_output', call_id: 'exec-submit', output: [
       { type: 'input_text', text: 'Script completed\nWall time 0.5 seconds\nOutput:\n' },
       { type: 'input_text', text: JSON.stringify(value) }
@@ -273,9 +273,8 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     };
     assert.equal(replay(), undefined, 'actual single-shell wrapper and complete persisted receipt');
     const upgraded = structuredClone(persisted);
-    upgraded.result.name = 'project.agent.submit';
     upgraded.submission.executions[0].submittedAt = upgraded.submission.submittedAt;
-    assert.equal(replay(execSubmit, execReceipt(upgraded)), undefined, 'paired client and hook accept the compact handler');
+    assert.equal(replay(execSubmit, execReceipt(upgraded)), undefined, 'paired client and hook accept the persisted execution time');
     const progressOnly = structuredClone(upgraded);
     progressOnly.submission.executions = [];
     assert.equal(replay(execSubmit, execReceipt(progressOnly)), 'block', 'same business task progress does not acknowledge A');
@@ -372,6 +371,7 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       ['missing persistence', value => { delete value.result; }],
       ['different plugin', value => { value.result.pluginKey = 'other'; }],
       ['different operation', value => { value.result.name = 'project.read'; }],
+      ['removed aggregate operation', value => { value.result.name = 'project.agent'; }],
       ['revision mismatch', value => { value.result.result.revision++; }],
       ['missing request', value => { value.submission.requestId = ''; }],
       ['different execution Run', value => { value.submission.executions[0].runId = 'run_other'; }],

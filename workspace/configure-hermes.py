@@ -106,9 +106,16 @@ if not attach:
 elif env and not env.endswith(('\r', '\n')):
     env_bytes += b'\n'
 env_bytes += ''.join(f'{k}={v}\n' for k, v in overrides.items()).encode()
-client = root.parent / 'coordinator/scripts/client.mjs'
+bridge = root.parent / 'coordinator/scripts/cli-bridge.mjs'
+connection_request = """import { readFileSync } from 'node:fs';
+const { installedRequest } = await import(process.argv[1]);
+const reply = await installedRequest('workspace.connections', JSON.parse(readFileSync(0, 'utf8')));
+if (!reply.ok) process.exit(1);
+console.log(JSON.stringify(reply));
+"""
+
 def request(data):
-    proc = subprocess.run(['node', str(client), '--workspace-request', 'workspace.connections'], input=json.dumps(data), capture_output=True, text=True, encoding='utf-8', timeout=90)
+    proc = subprocess.run(['node', '--input-type=module', '-e', connection_request, bridge.as_uri()], input=json.dumps(data), capture_output=True, text=True, encoding='utf-8', timeout=90)
     if proc.returncode:
         raise SystemExit('Orca Hermes settings request failed; local credentials were not printed, inspect plugin logs')
     return json.loads(proc.stdout)['result']['result']

@@ -27,9 +27,7 @@ function call(args, cwd) {
   return reply.result;
 }
 function bridge(operation, input) {
-  // Orca reads ORCA_ENVIRONMENT as a saved remote's name, so drop it to reach this machine's Orca.
-  const { ORCA_ENVIRONMENT, ORCA_PAIRING_CODE, ...env } = process.env;
-  const reply = JSON.parse(run(process.execPath, [client, operation, ...(input ? [input] : [])], root, env));
+  const reply = JSON.parse(run(process.execPath, [client, operation, ...(input ? [input] : [])]));
   if (!reply.ok) throw new Error(JSON.stringify(reply.error));
   return reply.result.result;
 }
@@ -124,18 +122,6 @@ function startProjectLead(p, templateId, goal) {
   if (p.runId) return alreadyBound(p);
   const pending = pendingSwitch(p);
   if (pending) return pending;
-  // Only old launches without a native takeover still need the former journal as evidence.
-  const logDir = path.join(home, 'projects', 'auto', key(p.ref.id));
-  if (!p.pendingLead && existsSync(logDir)) {
-    const attempts = readdirSync(logDir).filter(f => /^\d+\.json$/.test(f)).sort((a, b) => Number(b.slice(0, -5)) - Number(a.slice(0, -5)));
-    if (attempts.length) {
-      const file = path.join(logDir, attempts[0]);
-      let prior;
-      try { prior = json(file); } catch { throw new Error(`旧启动日志未完整写入，请核对 ${file}`); }
-      if (!['delegated-to-takeover', 'already-bound'].includes(prior.stage))
-        throw new Error(`旧项目主会话启动结果待核对，请先核对 ${file} 和 Orca 原回执`);
-    }
-  }
   initIfNeeded();
   const t = template(templateId), { ref, revision } = p;
   try {
@@ -221,8 +207,6 @@ export function create(input) {
     if (resume) {
       if (ref.name !== name || (!j.record.projectId && base && (!repo.worktreeBasePath || path.relative(base, repo.worktreeBasePath))))
         throw new Error('请在 Orca 核对并完成原请求的项目显示名和工作树目录设置，再用原请求续做');
-      if (!current.pendingLead && (j.record.launchAttempted || j.record.launched))
-        throw new Error('已有启动记录，请核对并绑定已有项目主会话，再用原请求收尾');
     } else {
       call(['project', 'setup-update', '--setup', repo.id, '--host', 'local', '--display-name', name,
         ...(base ? ['--worktree-base-path', base] : [])], destination);

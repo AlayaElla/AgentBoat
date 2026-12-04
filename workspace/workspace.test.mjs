@@ -26,7 +26,7 @@ after(() => {
   rmSync(resolved, { recursive: true, force: true });
 });
 
-test('code 模板提供默认主备和分工，旧原版读取时升级，定制模板原样保留', () => {
+test('code 模板提供默认主备和分工，本机模板按保存内容读取', () => {
   const expectedLeads = { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } };
   assert.deepEqual(projectLeadAgents(), expectedLeads);
   assert.deepEqual(projectLeadAgents({}, 'codex').backup, { agent: 'antigravity' });
@@ -40,42 +40,14 @@ test('code 模板提供默认主备和分工，旧原版读取时升级，定制
     design: { agent: 'codex' }, code: { agent: 'codex' }, review: { agent: 'codex' },
   });
 
-  const v036 = {
-    id: 'code',
-    name: '代码项目：Claude 设计，Codex 编码和审查',
-    mainAgent: { agent: 'codex' },
-    backupAgent: { agent: 'antigravity' },
-    backupAgents: {
-      codex: { agent: 'codex', model: 'gpt-6.2-astra', effort: 'xhigh', surface: 'chat' },
-      claude: { agent: 'claude', model: 'claude-opus-5-5', effort: 'xhigh', surface: 'chat' },
-    },
-    roles: { design: { agent: 'claude' }, code: { agent: 'codex' }, review: { agent: 'codex' } },
-    source: { kind: 'empty' },
-    firstMessage: '开启项目协作。先核对当前项目与目标，按模板分工；只在有明确工作时派工，用户的决定与验收必须保留原话。项目 skill 的编辑源为 .agents/skills，提议放 .agentboat/skill-proposals，由项目主 agent 审核发布并合并后共享；Claude 副本由 project-skills.mjs 生成。',
-  };
-  const { id, name, roles, source, firstMessage, backupAgents } = v036;
-  const v010 = { id, name, roles, source, firstMessage, mainAgent: { agent: 'claude', surface: 'chat' } };
-  const v038 = {
-    id, name: '代码项目：Antigravity 设计，Codex 编码和审查', source, firstMessage,
-    mainAgent: { agent: 'antigravity' }, backupAgent: { agent: 'codex' },
-    roles: { ...roles, design: { agent: 'antigravity' } },
-  };
-  for (const old of [v036, { ...v010, backupAgents }, v010, { ...v010, mainAgent: backupAgents.claude }, { ...v038, backupAgents }, v038]) {
-    const contents = '\uFEFF' + JSON.stringify(old);
-    writeFileSync(local, contents);
-    assert.deepEqual(api.template('code'), code);
-    assert.equal(templateLeadPreferences(api.template('code')), undefined);
-    assert.deepEqual(projectLeadAgents(), expectedLeads);
-    assert.equal(readFileSync(local, 'utf8'), contents);
-  }
-
-  const customized = { ...v038, backupAgent: null };
-  const contents = JSON.stringify(customized);
+  assert.equal(templateLeadPreferences(api.template('code')), undefined);
+  const customized = { ...code, name: '本机模板', mainAgent: { agent: 'claude' }, backupAgent: null };
+  const contents = '\uFEFF' + JSON.stringify(customized);
   writeFileSync(local, contents);
   api.init();
   assert.deepEqual(api.template('code'), customized);
-  assert.deepEqual(projectLeadAgents(), { primary: v038.mainAgent, backup: null });
-  assert.deepEqual(templateLeadPreferences(api.template('code')), { primary: v038.mainAgent, backup: null });
+  assert.deepEqual(projectLeadAgents(), { primary: customized.mainAgent, backup: null });
+  assert.deepEqual(templateLeadPreferences(api.template('code')), { primary: customized.mainAgent, backup: null });
   assert.equal(readFileSync(local, 'utf8'), contents);
   assert.throws(() => api.template('../escape'));
 });
@@ -318,8 +290,6 @@ test('installed create resumes settings and reads the native pending binding thr
   const file = path.join(f.home, 'projects', input.requestId + '.json');
   const failed = JSON.parse(readFileSync(file));
   assert.equal(failed.stage, 'needs-inspection');
-  delete failed.projectId; // v0.1.20 recorded only the registration receipt.
-  writeFileSync(file, JSON.stringify(failed));
   const state = f.read(); state.failSettings = false; f.set(state);
   const created = await workspace('create', input);
   assert.equal(created.stage, 'awaiting-project-binding');
@@ -339,9 +309,9 @@ test('installed create resumes settings and reads the native pending binding thr
   assert.equal(calls.filter(call => call === 'installed project.settings').length, 2);
 });
 
-test('legacy create journal closes against a manually bound folder project', async t => {
+test('registered create closes against a manually bound folder project', async t => {
   const f = await fakeWorkspace(t);
-  const input = { requestId: 'legacy-create', path: f.projectDir, name: 'agentboat-demo-folder', source: { kind: 'existing' } };
+  const input = { requestId: 'bound-create', path: f.projectDir, name: 'agentboat-demo-folder', source: { kind: 'existing' } };
   f.state.ref.name = input.name;
   f.state.repos[0].kind = 'folder';
   f.state.project.runId = 'run_manually_bound';
@@ -406,22 +376,21 @@ test('a lost startup reply and a binding race are resolved from native state', a
   assert.equal(f.calls().filter(args => args[0] === 'agent').length, 1);
 });
 
-test('only the last old auto journal without native proof blocks a new launch', async t => {
+test('automatic launches use native takeover state and leave local archives untouched', async t => {
   const f = await fakeWorkspace(t);
   const logDir = path.join(f.home, 'projects/auto/p1');
   mkdirSync(logDir, { recursive: true });
   const file = path.join(logDir, '1.json');
-  const original = JSON.stringify({ stage: 'needs-inspection', at: '2000-01-01T00:00:00Z', mainAgent: { agent: 'codex' } });
+  const original = 'archived local launch evidence';
   writeFileSync(file, original);
-  assert.match((await f.message('legacy-unconfirmed')).autoLaunch.reason, /旧项目主会话启动结果待核对/);
-  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 0);
-  writeFileSync(path.join(logDir, '2.json'), JSON.stringify({ stage: 'delegated-to-takeover' }));
-  assert.equal((await f.message('legacy-settled')).autoLaunch.status, 'awaiting-project-binding');
-  assert.deepEqual(readdirSync(logDir), ['1.json', '2.json']);
+  assert.equal((await f.message('current-launch')).autoLaunch.status, 'awaiting-project-binding');
+  assert.equal((await f.message('pending-launch')).autoLaunch.reused, true);
+  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 1);
+  assert.deepEqual(readdirSync(logDir), ['1.json']);
   assert.equal(readFileSync(file, 'utf8'), original);
 });
 
-test('an old create launch without native proof is retained and never resent', async t => {
+test('resumed creates use native takeover state instead of archived launch fields', async t => {
   const f = await fakeWorkspace(t);
   const input = { requestId: 'old-launch', path: f.projectDir, name: 'agentboat-demo-old-launch', source: { kind: 'existing' } };
   f.state.ref.name = input.name; f.set();
@@ -429,9 +398,9 @@ test('an old create launch without native proof is retained and never resent', a
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify({ input, requestId: input.requestId, projectId: 'p1', stage: 'needs-inspection',
     registered: { repo: f.state.repos[0] }, launchAttempted: true }));
-  await assert.rejects(f.workspace('create', input), /已有启动记录/);
-  assert.equal(JSON.parse(readFileSync(file)).launchAttempted, true);
-  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 0);
+  assert.equal((await f.workspace('create', input)).stage, 'awaiting-project-binding');
+  assert.equal((await f.workspace('create', input)).reused, true);
+  assert.equal(f.calls().filter(args => args[0] === 'agent').length, 1);
 });
 
 test('init preserves old dispatch provenance while the removed command cannot start work', async t => {
