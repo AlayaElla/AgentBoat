@@ -60,7 +60,7 @@ test('short submit receipts retain original proof across progress, cleanup and r
     task: { id: 'work', phase: 'completed', progress: '已核对 A', executions: [a] } }
   try {
     await bridge.start()
-    const full = await installedRequest('project.agent', { operation: 'read', projectId: 'p1' })
+    const full = await installedRequest('project.agent.read', { projectId: 'p1', full: true })
     const first = await installedRequest('project.agent.submit', input)
     assert.equal(first.ok, true)
     const saved = first.result.result, proof = saved.project.requests[0]

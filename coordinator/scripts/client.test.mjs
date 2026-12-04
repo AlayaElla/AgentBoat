@@ -62,7 +62,7 @@ syncBuiltinESMExports();`);
     const promotion = { projectId:'p1', revision:2, mode:'promote' };
     assert.deepEqual(projectLead('project-lead-switch', promotion), { ok:true, handler:'workspace.projectLead', input:{ ...promotion, runId:'run_self' } });
     const bindInput = { projectId:'p1', revision:3, requestId:'project-bind', runId:'run_self', token:'test-only' };
-    assert.deepEqual(projectLead('project-lead-bind', bindInput), { ok:true, handler:'project.agent', input:{
+    assert.deepEqual(projectLead('project-lead-bind', bindInput), { ok:true, handler:'project.bind', input:{
       ...bindInput, operation:'bind', caller:'orca_session_id:project-chat', currentRunId:'run_self' } });
     const attachmentId = '24778cb9-0028-4bbd-b12a-90dce6316d51';
     const locate = (...args) => JSON.parse(execFileSync(process.execPath,
@@ -263,7 +263,7 @@ test('brief and single-task reads preserve the bridge envelope and omit unrelate
   const dir = mkdtempSync(path.join(os.tmpdir(), 'compact-client-')), fixture = path.join(dir, 'orca-fixture.mjs');
   writeFixture(fixture, `import {projectRead, taskRead, briefOverview} from ${JSON.stringify(new URL('../src/cli-projection.mjs', import.meta.url).href)};
 const ref={id:'p1',name:'示例',path:'/private/path',repoId:'repo',hostId:'local',workspace:'id:workspace'}, counts={working:2};
-const hidden='history-marker', backup={phase:'taking',history:[hidden.repeat(4096),'a','b','c']};
+const hidden='history-marker', backup={phase:'taking'};
 const project={ref, revision:3, runId:'run_project',roles:{design:'codex',code:'codex',review:'codex'},leadAgents:{primary:{agent:'codex'},backup:null},archive:{id:hidden}, backup, requests:[], deliveries:[{state:'sent',body:'live'}],
   tasks:[{id:'t1',title:'一',phase:'ready',updatedAt:'today',decisions:[{id:'d',artifactIds:['5'],history:['current'],archivedHistory:12},{id:'closed',answer:null,artifactIds:['2']}],
     acceptance:[{id:'a',status:'pending',artifactIds:['1']},{id:'old',status:'discarded',artifactIds:['2']},{id:'done',status:'passed',artifactIds:['8']}],
@@ -279,7 +279,7 @@ const task=archived?{...project.tasks[0],id:'old',goal:'archived-body'}:project.
 return task?{ok:true,id:'fixture',result:{result:taskRead(project,task,input.full,archived?'已归档':undefined)}}:{ok:false,error:{message:'找不到任务 '+input.taskId}};
 }
 if(name==='project.agent.read' && !input.full) return {ok:true,id:'fixture',result:{result:projectRead(project,{backup})}};
-return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview:name==='lead.history'?{history:[hidden]}:name==='workspace.agent'?overview.workspace:name==='project.lead'?{binding:{backup}}:{project,lead:{backup},...(archived?{task:{...project.tasks[0],id:'old',goal:'archived-body'},archiveStatus:'已归档'}:{})}}};};
+return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview:name==='workspace.agent'?overview.workspace:name==='project.lead'?{binding:{backup}}:{project,lead:{backup},...(archived?{task:{...project.tasks[0],id:'old',goal:'archived-body'},archiveStatus:'已归档'}:{})}}};};
 `);
   const call = (...args) => JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', ...args],
     { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
@@ -319,10 +319,9 @@ return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview
     assert.equal(read.project.archive, undefined);
     for (const binding of [read.project, read.lead, summary.lead, call('overview').result.result.workspace,
       call('main-read').result.result, call('project-lead','p1').result.result.binding]) {
-      assert.deepEqual(binding.backup, {phase:'taking',history:['a','b','c'],historyTotal:4});
+      assert.deepEqual(binding.backup, {phase:'taking'});
     }
     assert.deepEqual(read.project.deliveries, [{state:'sent',body:'live'}]);
-    assert.deepEqual(call('lead-history','p1','--end','42').result.result.history, ['history-marker']);
     assert.throws(() => call('read', 'p1', '--task', 'absent'), /找不到任务 absent/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

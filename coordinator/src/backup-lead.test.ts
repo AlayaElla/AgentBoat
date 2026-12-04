@@ -84,7 +84,7 @@ const closedChat = 'Agent session codex_original has ended: its chat was closed.
 const activeProject = (): Project => ({ ...bound(), mainAgentHandle: codexLead.handle, mainSession: codexLead,
   leadAgents: { primary: { agent: 'codex' }, backup: { agent: 'antigravity' } }, backup: {
     primary: codexLead.handle, handle: actingBackup.handle, agent: actingBackup.agent, phase: 'active', cycle: 'active-cycle', since: now, generation: 2,
-    history: [{ at: now, text: '备用已接管原 Run' }], contact: { id: 'contact', workspace: primary.workspace, primary: codexLead.handle, projectId: refs[0].id }
+    contact: { id: 'contact', workspace: primary.workspace, primary: codexLead.handle, projectId: refs[0].id }
   } })
 
 test('转正代管备用沿用原 Run，将同代理的备用偏好改为继承', async () => {
@@ -331,13 +331,13 @@ test('终端漏报或写前复核时活性变为未知，仍保留代管和原 R
     let reads = 0
     // The recipient stays visible for identify, then the original terminal reappears during binding.
     env.inventory = () => reads++ < 2 ? missing : anonymous
-    await assert.rejects(() => worker.request('project.agent', { ...input, operation: 'bind', revision: switched.binding.revision,
+    await assert.rejects(() => worker.request('project.bind', { ...input, operation: 'bind', revision: switched.binding.revision,
       requestId: 'stale-recovery', runId: 'run_next', currentRunId: 'run_next', caller: next, token }), /原主会话仍可能接回/)
     assert.equal(reads, 3)
     const saved = await c.store.get(p.ref.id)
     assert.equal(saved.runId, p.runId)
     assert.equal(saved.mainAgentHandle, old.handle)
-    assert.deepEqual(saved.backup, { ...p.backup, history: [] })
+    assert.deepEqual(saved.backup, { ...p.backup })
     assert.equal(saved.deliveries.length, 0)
   } finally { await close() }
 })
@@ -470,7 +470,7 @@ for (const kind of ['原生', '旧队列', '旧提示词队列'] as const) test(
   const p: Project = { ...bound(), mainAgentHandle: main.handle, mainSession: main,
     leadAgents: { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } },
     backup: { primary: main.handle, handle: standby.handle, agent: standby.agent, phase: 'standby', cycle: 'standby-cycle',
-      since: now - minute, history: [], generation: 1 } }
+      since: now - minute, generation: 1 } }
   const sourceId = 'workspace-agent:' + fingerprint('first-request')
   receiveEvent(p, { id: sourceId, source: 'workspace-agent', sourceId: 'first-request', threadId: sourceId,
     chatId: '', senderId: 'run_workspace', text: '第一条请求', receivedAt: new Date(now - 500).toISOString() })
@@ -614,7 +614,7 @@ test('无任务的超时投递保留旧 Run 回执，换 Run 后不触发探活'
     const switched = await worker.request('project.lead', { projectId: p.ref.id, mode: 'existing', revision: old.revision, handle: next.handle })
     const token = /一次性接管凭据：([^\n]+)/.exec(env.controls[0].prompt)![1]
     env.owner = next.handle; env.launchHandle = 'orca_session_id:next_backup'
-    await worker.request('project.agent', { projectId: p.ref.id, operation: 'bind', revision: switched.binding.revision,
+    await worker.request('project.bind', { projectId: p.ref.id, operation: 'bind', revision: switched.binding.revision,
       requestId: 'switch-run', runId: 'run_next', currentRunId: 'run_next', caller: next.handle, token })
     await c.refreshQuestions()
     await poll(); await poll()
@@ -666,7 +666,7 @@ test('聊天 Run 的空 handle 使用已有绑定，接管和交回都核对本�
 test('联络只在接管成功后建立，重启延用原编号，取消、切换、隐藏和删除时撤销', async () => {
   const p = bound()
   const b = { primary: primary.handle, agent: 'codex', handle: 'orca_session_id:backup', phase: 'active' as const,
-    since: now, cycle: 'take-cycle', history: [], contact: { id: 'f15efee8-33d0-4655-b50f-2c427d2c5c10', workspace: primary.workspace, primary: primary.handle } }
+    since: now, cycle: 'take-cycle', contact: { id: 'f15efee8-33d0-4655-b50f-2c427d2c5c10', workspace: primary.workspace, primary: primary.handle } }
   const exports = mkdtempSync(path.join(os.tmpdir(), 'agentboat-contact-'))
   const { c, env, poll, close } = await fixture({ ...p, backup: b }, undefined, exports)
   try {
@@ -694,7 +694,7 @@ test('联络只在接管成功后建立，重启延用原编号，取消、切�
 test('联络路由恢复前交回通知保留在队列，恢复后只发送一次', async () => {
   const p = bound()
   const backup = { primary: primary.handle, agent: 'codex', handle: 'orca_session_id:backup', phase: 'returning' as const,
-    since: now, cycle: 'cycle', history: [], contact: { id: 'contact', workspace: primary.workspace, primary: primary.handle } }
+    since: now, cycle: 'cycle', contact: { id: 'contact', workspace: primary.workspace, primary: primary.handle } }
   const { c, env, poll, close } = await fixture({ ...p, backup, deliveries: [{ id: 'resume', subject: '', body: '', state: 'pending',
     targetRunId: p.runId, control: { action: 'resume', cycle: backup.cycle, handle: primary.handle } }] })
   try {
@@ -741,7 +741,7 @@ for (const agent of ['claude', 'codex', 'antigravity']) test('默认项目备用
     const other = agent === 'codex' ? 'antigravity' : 'codex'
     assert.equal(row.backup?.phase, 'unavailable')
     assert.match(row.backup?.problem ?? '', new RegExp('未启用备用代理 ' + other))
-    assert.deepEqual(row.backup?.history, [])
+    assert.ok(row.backup && !Object.hasOwn(row.backup, 'history'))
     assert.equal(row.deliveries.length, 0)
     assert.equal(env.launches.length, 0)
     env.installed.push(other)
@@ -770,7 +770,7 @@ test('失败后仅在主人确认当前版本时重新开一次', async () => {
 
 test('空闲项目每轮只读取一次项目目录', async () => {
   const p = bound(), { c, env, close } = await fixture({ ...p, backup: { primary: primary.handle, agent: 'codex',
-    handle: 'spare', phase: 'standby', cycle: 'c', since: now, history: [] } })
+    handle: 'spare', phase: 'standby', cycle: 'c', since: now } })
   try {
     await c.checkBackups()
     assert.equal(env.catalogReads, 1)
@@ -819,7 +819,7 @@ test('备用漏报和不可核实不会重复记录或发送同一次主备告�
     await poll()
     const alerted = await c.store.get(p.ref.id)
     assert.match(alerted.backup!.problem!, /均停住/)
-    assert.equal(alerted.backup!.history.length, 0)
+    assert.ok(!Object.hasOwn(alerted.backup!, 'history'))
     assert.equal(env.deliveries.length, 1)
     for (const sessions of [[...missing, standby], missing]) {
       env.sessions = sessions
@@ -832,7 +832,7 @@ test('备用漏报和不可核实不会重复记录或发送同一次主备告�
     assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
     env.sessions = missing
     await poll()
-    assert.equal((await c.store.get(p.ref.id)).backup!.history.length, 0)
+    assert.ok(!Object.hasOwn((await c.store.get(p.ref.id)).backup!, 'history'))
     assert.equal(env.deliveries.length, 2)
   } finally { await close() }
 })
@@ -850,7 +850,7 @@ test('积压告警及清除不影响项目提交版本，单次收件失败保�
     assert.match(alerted.backup!.problem!, /均停住/)
     assert.equal(alerted.revision, before.revision)
     assert.equal(alerted.updatedAt, before.updatedAt)
-    assert.equal(alerted.backup!.history.length, 0)
+    assert.ok(!Object.hasOwn(alerted.backup!, 'history'))
     assert.equal(env.deliveries.length, 1)
 
     for (const mailFailed of [true, false]) {
@@ -906,7 +906,7 @@ test('普通工作间不打开备用，旧探测保留且停止发出', async ()
     await c.checkBackups()
     assert.equal((await c.store.workspace()).backup, undefined)
     await c.store.mutateWorkspace(w => {
-      w.backup = { primary: primary.handle, handle: 'orca_session_id:spare', phase: 'probing', agent: 'claude', cycle: 'old', since: now, history: [] }
+      w.backup = { primary: primary.handle, handle: 'orca_session_id:spare', phase: 'probing', agent: 'claude', cycle: 'old', since: now }
       w.retired = [{ id: 'old-probe', targetRunId: w.runId, subject: '旧探测', body: '未发出', state: 'pending', control: { action: 'ready', cycle: 'old', handle: primary.handle } }]
     })
     await c.checkBackups()
@@ -923,7 +923,7 @@ test('升级时已发出的工作间接管保留原 Run 和消息，交回后不
   const p = fresh(refs[0]), spare = { ...primary, handle: 'orca_session_id:codex_spare', agent: 'codex' }
   const { c, env, worker, close } = await fixture(p, {
     version: 1, revision: 0, requests: [], runId: 'run_workspace', session: primary,
-    backup: { primary: primary.handle, handle: spare.handle, phase: 'taking', agent: spare.agent, cycle: 'legacy', since: now, history: [], generation: 1, credential: fingerprint('take') },
+    backup: { primary: primary.handle, handle: spare.handle, phase: 'taking', agent: spare.agent, cycle: 'legacy', since: now, generation: 1, credential: fingerprint('take') },
     retired: [{ id: 'matter', targetRunId: 'run_workspace', state: 'uncertain', subject: '原业务消息', body: '消息正文' }]
   })
   try {

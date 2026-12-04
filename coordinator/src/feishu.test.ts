@@ -29,7 +29,7 @@ async function fixture(main = true) {
   }, transport) } }, { host })
   const submit = async (task: unknown, requestId: string, projectId = 'p1') => {
     const p = await coordinator.store.get(projectId)
-    await worker.request('project.agent', { operation: 'submit', projectId, revision: p.revision, requestId, task })
+    await worker.request('project.agent.submit', { operation: 'submit', projectId, revision: p.revision, requestId, task })
     await coordinator.flush(projectId)
   }
   const ingest = async (e: SourceEvent) => { await coordinator.ingest('app_demo', e); await coordinator.flushMailbox(); await coordinator.flush('p1') }

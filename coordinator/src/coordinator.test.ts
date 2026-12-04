@@ -85,7 +85,7 @@ test('project content and client receipts return while background session invent
   try {
     const [panel, receipt] = await Promise.all([
       worker.request('project.read', { projectId: 'p1' }),
-      worker.request('project.agent', { operation: 'submit', projectId: 'p1', requestId: 'slow', revision: 0, task: deliverable })
+      worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', requestId: 'slow', revision: 0, task: deliverable })
     ])
     const elapsed = Math.round(performance.now() - start)
     console.log('slow inventory / project.read + submit receipt:', elapsed, 'ms')
@@ -1004,7 +1004,7 @@ test('artifact actions retain old child files only through authoritative local r
       spaces = owned; truncated = false
       await assert.rejects(() => open('escape'), /不属于当前项目/)
       await assert.rejects(() => reveal('escape'), /不属于当前项目/)
-      const submit = async (artifacts: typeof project.tasks[number]['artifacts']) => worker.request('project.agent', {
+      const submit = async (artifacts: typeof project.tasks[number]['artifacts']) => worker.request('project.agent.submit', {
         projectId: id, operation: 'submit', revision: (await c.store.get(id)).revision, requestId: randomUUID(),
         task: { id: deliverable.id, phase: 'ready', artifacts, acceptance: [{ ...deliverable.acceptance[0], artifactIds: ['md'] }] }
       })
@@ -1105,7 +1105,7 @@ test('inbox task reads only the selected registered project task without a sessi
     const read = (projectId: string, taskId: string) => worker.request('project.task', { projectId, taskId })
     assert.deepEqual(await read('p1', 'task-1'), project.tasks[0])
     assert.equal(await read('p1', 'missing'), null)
-    assert.ok(!Object.hasOwn(await worker.request('project.agent', { operation: 'read', projectId: 'p1', taskId: 'missing' }), 'task'))
+    await assert.rejects(() => worker.request('project.agent.read', { projectId: 'p1', taskId: 'missing' }), /找不到任务/)
     await assert.rejects(() => read('p2', 'task-1'), /项目已从 Orca 移除/)
     assert.equal(sessionReads, 0)
   } finally { await worker.deactivate() }
@@ -1133,7 +1133,7 @@ test('hide preserves project records and agent writes, excludes all workspace su
     assert.deepEqual(all.projects.map(p => p.ref.id), ['p2']); assert.deepEqual(all.hidden, [refs[0]])
     assert.deepEqual(all.attention, [])
     assert.deepEqual(report([hidden], { scope: 'details', allProjects: true, projectIds: ['p1'] }, 'own', 'own').projects, [])
-    await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: hidden.revision, requestId: 'hidden-submit', task: {
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: hidden.revision, requestId: 'hidden-submit', task: {
       id: 'hidden-task', title: '隐藏中继续工作', goal: '目标', phase: 'blocked', decisions: [{ id: 'ask', question: '隐藏中的问题' }]
     } })
     await c.flush('p1')
@@ -1150,7 +1150,7 @@ test('hide preserves project records and agent writes, excludes all workspace su
     assert.equal(visible.attention.length, 3)
     assert.equal(report([restored], { scope: 'details', allProjects: false, projectIds: ['p1'] }, 'own', 'own').projects.length, 1)
     const current = await c.store.get('p1')
-    await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: current.revision, requestId: 'visible-submit', task: {
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: current.revision, requestId: 'visible-submit', task: {
       id: 'visible-task', title: '恢复后提醒', goal: '目标', phase: 'blocked'
     } })
     await c.flush('p1'); assert.equal(sends.length, 2)
@@ -1304,14 +1304,17 @@ test('existing archived tasks, their sources and retry proofs stay readable with
     assert.deepEqual(saved.events, p.events)
     assert.equal(saved.archive?.taskCount, 1)
     c.stop(); await worker.deactivate(); worker = await mount()
-    const read = () => worker.request('project.agent', { operation: 'read', projectId: 'p1', taskId: old.id })
+    const read = async () => {
+      const detail = await worker.request('project.agent.read', { projectId: 'p1', taskId: old.id, full: true })
+      assert.ok('task' in detail)
+      return detail
+    }
     const result = await read()
     assert.equal(result.archiveStatus, '已归档')
-    assert.deepEqual(result.task, old)
-    const receipt = (await worker.request('project.agent', original)).submitted!
-    assert.equal(receipt.id, old.id)
-    assert.deepEqual(receipt.executions, old.executions)
-    assert.ok(!Object.hasOwn(receipt, 'submittedAt'))
+    assert.equal(result.task.id, old.id)
+    assert.deepEqual(result.task.acceptance, old.acceptance)
+    assert.equal(result.task.decisions[0].answer, old.decisions[0].answer)
+    await assert.rejects(() => worker.request('project.agent.submit', original), /旧提交缺少本次回执/)
     const report = { id: 'm', from: '', body: '', at: Date.parse(old.updatedAt) }
     assert.deepEqual(await c.store.archive.submittedReports({ ...saved, tasks: [] }, [report]), new Set())
     // An in-memory version supersedes its archived proof even when the cursor is unchanged.
@@ -1321,14 +1324,16 @@ test('existing archived tasks, their sources and retry proofs stay readable with
     assert.deepEqual(await c.store.archive.submittedReports({ ...saved, tasks: [shadow] }, [report]), new Set())
     const input = { operation: 'submit' as const, projectId: 'p1', revision: 1, requestId: 'reopen',
       task: { id: old.id, phase: 'working', title: old.title, goal: old.goal, sourceIds: ['old'] } }
-    const restored = (await worker.request('project.agent', input)).project!
+    await worker.request('project.agent.submit', input)
+    const restored = await c.store.get('p1')
     assert.equal(restored.archive?.end, saved.archive?.end)
     assert.equal(await readFile(file, 'utf8'), baseline)
     const task = restored.tasks.find(t => t.id === old.id)!
     assert.deepEqual(task, { ...old, phase: 'working', updatedAt: task.updatedAt, submittedAt: task.submittedAt })
     assert.deepEqual(restored.events.find(e => e.id === 'old'), event)
     assert.equal((await read()).archiveStatus, undefined)
-    assert.equal((await worker.request('project.agent', input)).project!.tasks.filter(t => t.id === old.id).length, 1)
+    await worker.request('project.agent.submit', input)
+    assert.equal((await c.store.get('p1')).tasks.filter(t => t.id === old.id).length, 1)
   } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -1355,18 +1360,18 @@ test('concurrent requests, replay and project boundaries preserve records', asyn
   assert.deepEqual((await worker.request('project.lead', { projectId: 'p1' })).leadAgents,
     { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } })
   const input = { operation: 'submit' as const, projectId: 'p1', revision: 0, requestId: 'r1', task: deliverable }
-  const a = await worker.request('project.agent', input)
+  const a = await worker.request('project.agent.submit', input)
   assert.equal(a.project!.revision, 1)
-  assert.equal((await worker.request('project.agent', input)).project!.revision, 1)
-  await assert.rejects(() => worker.request('project.agent', { ...input, task: { ...deliverable, title: 'changed' } }))
-  await assert.rejects(() => worker.request('project.agent', { ...input, requestId: 'stale' }))
+  assert.equal((await worker.request('project.agent.submit', input)).project!.revision, 1)
+  await assert.rejects(() => worker.request('project.agent.submit', { ...input, task: { ...deliverable, title: 'changed' } }))
+  await assert.rejects(() => worker.request('project.agent.submit', { ...input, requestId: 'stale' }))
   const settings = { projectId: 'p1', revision: 1, roles: fresh(refs[0]).roles }
   const writes = await Promise.allSettled([worker.request('project.settings', settings), worker.request('project.settings', settings)])
   assert.equal(writes.filter(x => x.status === 'fulfilled').length, 1)
   assert.equal(JSON.stringify(host.data().storage).includes('private'), false)
   const second = await worker.request('project.read', { projectId: 'p2' })
   assert.equal(second.project!.tasks.length, 0)
-  await assert.rejects(() => worker.request('project.agent', { ...input, projectId: 'not-here' }))
+  await assert.rejects(() => worker.request('project.agent.submit', { ...input, projectId: 'not-here' }))
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
@@ -1420,9 +1425,10 @@ test('lead and owner expire artifacts only after pending reviews are resolved', 
   try {
     await assert.rejects(() => worker.request('project.expireArtifact', input), /请先撤下或处理/)
     await assert.rejects(() => worker.request('project.expireArtifact', { ...input, projectId: remote.id }), /本机项目/)
-    await assert.rejects(() => worker.request('project.agent', submit), /请先撤下或处理/)
-    const saved = (await worker.request('project.agent', { ...submit, task: { ...task, phase: 'working',
-      acceptance: [{ id: original.id, discarded: true, reason: '已取代' }] } })).project!
+    await assert.rejects(() => worker.request('project.agent.submit', submit), /请先撤下或处理/)
+    await worker.request('project.agent.submit', { ...submit, task: { ...task, phase: 'working',
+      acceptance: [{ id: original.id, discarded: true, reason: '已取代' }] } })
+    const saved = await c.store.get('p1')
     assert.deepEqual(saved.tasks[0].artifacts[0], { ...p.tasks[0].artifacts[0], expired: true, expiryReason: marker.reason })
     assert.equal(saved.tasks[0].acceptance[0].fingerprint, original.fingerprint)
     assert.deepEqual(saved.tasks[0].acceptance[0].artifactIds, original.artifactIds)
@@ -1457,7 +1463,7 @@ test('decision artifact patches preserve the question, existing feedback and rep
   const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => refs }) } }, { host })
   const read = () => c.store.get('p1')
   const patch = { id: original.id, artifactIds: [artifact.id] }
-  const submit = (requestId: string, rev: number, decision: object, artifacts?: object[]) => worker.request('project.agent', {
+  const submit = (requestId: string, rev: number, decision: object, artifacts?: object[]) => worker.request('project.agent.submit', {
     projectId: 'p1', operation: 'submit', revision: rev, requestId, runId: p.runId,
     task: { id: task.id, phase: task.phase, decisions: [decision], ...(artifacts && { artifacts }) }
   })
@@ -1664,7 +1670,7 @@ test('overview reads registered projects with closed workspaces without writing 
   assert.equal(all.projects.length, 2)
   assert.equal(all.projects[0].counts.review, 1)
   assert.equal(all.projects[0].agents, 1)
-  assert.deepEqual((await worker.request('project.agent', { operation: 'read', projectId: 'p1' })).project, p)
+  assert.deepEqual((await worker.request('project.read', { projectId: 'p1' })).project, p)
   assert.deepEqual({ ...host.data().storage, 'workspace.connections': undefined }, { ...before, 'workspace.connections': undefined })
   const answered = await worker.request('project.feedback', { projectId: 'p1', revision: p.revision, requestId: 'legacy-decision-reply',
     items: [{ taskId: blocked.id, kind: 'decision', itemId: legacy.id, answer: '沿用', fingerprint: fingerprint([legacy.question, legacy.options]) }] })
@@ -1696,7 +1702,7 @@ test('workspace binding validates Runs, revisions, occupied project Runs and req
   assert.deepEqual(await worker.request('workspace.agent', input), bound)
   await assert.rejects(() => worker.request('workspace.agent', { ...input, runId: 'run_other' }))
   await assert.rejects(() => worker.request('workspace.agent', { ...input, requestId: 'stale' }))
-  await assert.rejects(() => worker.request('project.agent', { operation: 'bind', projectId: 'p2', revision: 0, requestId: 'reuse', runId: 'run_project' }))
+  await assert.rejects(() => worker.request('project.bind', { operation: 'bind', projectId: 'p2', revision: 0, requestId: 'reuse', runId: 'run_project' }))
   assert.ok(verified.includes('run_project'))
   assert.deepEqual((await worker.request('workspace.overview')).workspace, { ...bound, session: { ...bound.session, online: 'unknown' } })
   await worker.deactivate()
@@ -1763,7 +1769,7 @@ test('chat feedback preserves the reviewed version and forwards worker sources a
     const revised = (id: string) => ({ id, phase: 'ready',
       artifacts: [{ ...deliverable.artifacts[0], id: 'v2', version: 'v2' }],
       acceptance: [{ ...deliverable.acceptance[0], artifactIds: ['v2'] }] })
-    const submit = async (task: unknown, requestId: string) => worker.request('project.agent', {
+    const submit = async (task: unknown, requestId: string) => worker.request('project.agent.submit', {
       operation: 'submit', projectId: 'p1', revision: (await read()).revision, requestId, task
     })
     // The original source was recorded before the revised acceptance was submitted.
@@ -1806,7 +1812,7 @@ test('an original business ask has one attention card and card or chat answers r
     send: async (_run, delivery) => { receipt.push(delivery.body); return { requestId: 'receipt' } },
   }) } }, { host: mockHost({ storage: { 'project:p1': p as any, workspace } }) })
   const state = () => c.store.get('p1')
-  const submit = async (requestId: string, id: string, questionId: string, phase = 'working') => worker.request('project.agent', {
+  const submit = async (requestId: string, id: string, questionId: string, phase = 'working') => worker.request('project.agent.submit', {
     operation: 'submit', projectId: 'p1', runId, caller, requestId, revision: (await state()).revision, task: { id: 'work', phase,
       decisions: [{ id, question: '选择路线？\n已有补充条件', options: first.options, artifactIds: [deliverable.artifacts[0].id], orcaQuestionId: questionId }] }
   })
@@ -1869,10 +1875,10 @@ test('main messages use the existing source queue and retries never duplicate a 
   } }
   const worker = await mountWorker({ default: (orca: OrcaWorkerApi) => { coordinator = createCoordinator(orca, runtime) } }, { host })
   const input = { projectId: 'p1', revision: 0, requestId: 'message-1', runId: 'run_main', text: '请核对本项目进展' }
-  await assert.rejects(() => worker.request('workspace.message', { ...input, runId: 'run_unknown' }))
-  await assert.rejects(() => worker.request('workspace.message', { ...input, projectId: 'p2', runId: 'run_unknown' }))
-  await worker.request('workspace.message', input)
-  await worker.request('workspace.message', input)
+  await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, runId: 'run_unknown' }))
+  await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, projectId: 'p2', runId: 'run_unknown' }))
+  await worker.request('workspace.message.receipt', input)
+  await worker.request('workspace.message.receipt', input)
   await coordinator.flush('p1')
   const saved = await coordinator.store.get('p1')
   assert.equal(saved.events.length, 1)
@@ -1884,17 +1890,17 @@ test('main messages use the existing source queue and retries never duplicate a 
   assert.ok(sends[0].body.includes('工作间主 agent 转来'))
   assert.equal((await coordinator.store.get('p2')).events.length, 0)
   const unbound = { projectId: 'p2', requestId: input.requestId, runId: input.runId, text: input.text }
-  const queued = await worker.request('workspace.message', unbound)
+  const queued = await worker.request('workspace.message.receipt', unbound)
   assert.equal(queued.queued, '项目还没有主会话，已排队')
-  await worker.request('workspace.message', unbound)
+  await worker.request('workspace.message.receipt', unbound)
   await coordinator.flush('p2')
   assert.equal(sends.length, 1)
   assert.equal((await coordinator.store.get('p2')).events.length, 1)
   assert.equal((await coordinator.store.get('p2')).deliveries[0].state, 'pending')
-  await worker.request('project.agent', { operation: 'bind', projectId: 'p2', revision: queued.project!.revision, requestId: 'bind-p2', runId: 'run_new' })
+  await worker.request('project.bind', { operation: 'bind', projectId: 'p2', revision: queued.project!.revision, requestId: 'bind-p2', runId: 'run_new' })
   await Promise.race([afterBinding, new Promise((_, reject) => { setTimeout(() => reject(Error('绑定后没有启动投递')), 2000).unref() })])
   await coordinator.flush('p2')
-  await worker.request('workspace.message', unbound)
+  await worker.request('workspace.message.receipt', unbound)
   await coordinator.flush('p2')
   assert.deepEqual(sends.map(s => s.runId), ['run_project', 'run_new'])
   assert.equal((await coordinator.store.get('p2')).deliveries[0].state, 'sent')
@@ -1909,7 +1915,7 @@ test('project transitions notify main once, including new acceptance versions an
   const worker = await mountWorker({ default: (orca: OrcaWorkerApi) => { coordinator = createCoordinator(orca, runtime) } }, { host })
   const submit = async (task: unknown, requestId: string) => {
     const p = await worker.request('project.read', { projectId: 'p1' })
-    await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: p.project!.revision, requestId, task })
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: p.project!.revision, requestId, task })
     await coordinator.flush('p1')
   }
   await submit({ ...deliverable, phase: 'working' }, 'working')
@@ -1946,10 +1952,10 @@ test('waiting on an existing review or decision adds no action or notice, while 
     state: () => ({ state: 'connected', message: '' }), sync: async () => {}, stop() {},
     send: async ({ body }) => { feishu.push(body); return `mock-${feishu.length}` }
   }) } }, { host })
-  const read = (projectId: string, taskId?: string) => worker.request('project.agent', { operation: 'read', projectId, taskId })
+  const read = (projectId: string) => worker.request('project.read', { projectId })
   const submit = async (projectId: string, task: unknown, requestId: string) => {
     const { project } = await read(projectId)
-    await worker.request('project.agent', { operation: 'submit', projectId, task, requestId, revision: project!.revision })
+    await worker.request('project.agent.submit', { operation: 'submit', projectId, task, requestId, revision: project!.revision })
     await coordinator.flush(projectId)
   }
   const pending = async (projectId: string) => (await worker.request('workspace.overview')).attention
@@ -1960,7 +1966,7 @@ test('waiting on an existing review or decision adds no action or notice, while 
     const reviewProgress = '等待原任务 task-1 的验收 page-check（第 1 版）通过后接入。'
     await submit('p1', { id: 'integrate', phase: 'paused', progress: reviewProgress }, 'wait-review')
     assert.deepEqual(await pending('p1'), [['review', 'task-1', 'page-check']])
-    const reviewWait = (await read('p1', 'integrate')).task!
+    const reviewWait = (await worker.request('project.task', { projectId: 'p1', taskId: 'integrate' }))!
     assert.equal(reviewWait.phase, 'paused'); assert.equal(reviewWait.progress, reviewProgress)
     assert.equal(reviewWait.blockedRevision, undefined)
     assert.equal(sends.length, 1); assert.match(sends[0].body, /请用户验收.*首页布局/)
@@ -1972,7 +1978,7 @@ test('waiting on an existing review or decision adds no action or notice, while 
     const decisionProgress = '等待原任务 choose 的决定 style 后制作。'
     await submit('p2', { id: 'design', title: '制作首页', goal: '制作首页设计', phase: 'paused', progress: decisionProgress }, 'wait-decision')
     assert.deepEqual(await pending('p2'), [['decision', 'choose', 'style']])
-    const decisionWait = (await read('p2', 'design')).task!
+    const decisionWait = (await worker.request('project.task', { projectId: 'p2', taskId: 'design' }))!
     assert.equal(decisionWait.phase, 'paused'); assert.equal(decisionWait.progress, decisionProgress)
     assert.equal(decisionWait.blockedRevision, undefined)
     assert.equal(sends.length, 2); assert.match(sends[1].body, /请向用户确认.*首页采用哪种风格/)
@@ -1992,14 +1998,14 @@ test('unbound main produces no notifications; restart keeps uncertain main deliv
   let coordinator!: ReturnType<typeof createCoordinator>, sends = 0
   const runtime: Partial<CoordinatorRuntime> = { projects: async () => refs, identify: async () => mainSession, verifyRun: async () => {}, send: async () => { sends++; throw new Error('timeout') } }
   const worker = await mountWorker({ default: (orca: OrcaWorkerApi) => { coordinator = createCoordinator(orca, runtime) } }, { host })
-  await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'unbound', task: deliverable })
+  await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'unbound', task: deliverable })
   assert.equal((await coordinator.store.get('p1')).deliveries.length, 0)
   await worker.request('workspace.agent', { operation: 'bind', revision: 0, requestId: 'main', runId: 'run_main', caller: mainSession.handle })
   // Binding and restarting never backfill old pending acceptance.
   await coordinator.start(); await coordinator.flush('p1')
   assert.equal(sends, 0)
   const p = await coordinator.store.get('p1')
-  await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: p.revision, requestId: 'block', task: { id: 'block', title: '阻塞', goal: '处理依赖', phase: 'blocked' } })
+  await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: p.revision, requestId: 'block', task: { id: 'block', title: '阻塞', goal: '处理依赖', phase: 'blocked' } })
   await coordinator.flush('p1')
   assert.equal(sends, 1)
   const saved = await coordinator.store.get('p1')

@@ -93,7 +93,6 @@ function keepCurrentArtifacts(task: Task) {
 }
 
 function keepCurrentWorkspace(w: Workspace) {
-  if (w.backup?.history.length) w.backup.history = []
   if (w.retired) {
     const previous = w.retired.filter(d => d.id.startsWith('retired:')).at(-1)
     w.retired = w.retired.filter(d => d.state !== 'sent' || d === previous || d.control && awaitingLeadControl(w.backup, d.control))
@@ -113,7 +112,6 @@ function savedAttachments(p: Project) {
 }
 
 function keepCurrentProject(p: Project, reserveNativeReceipt: boolean) {
-  if (p.backup?.history.length) p.backup.history = []
   const tasks = new Map(p.tasks.map(t => [t.id, t])), sources = new Map(p.events.map(e => [e.id, e]))
   const sent = new Set(p.deliveries.filter(d => d.state === 'sent').map(d => d.id))
   for (const e of p.events) {
@@ -213,6 +211,8 @@ export class ProjectStore {
     if (value == null) return { version: 1, revision: 0, runId: '', requests: [] }
     const w = structuredClone(object(value)) as Workspace
     if (w.version !== 1 || !Number.isSafeInteger(w.revision) || w.revision < 0 || typeof w.runId !== 'string' || !Array.isArray(w.requests)) fail('工作间记录格式不兼容，请保留数据并检查插件版本')
+    if (w.backup) Reflect.deleteProperty(w.backup, 'history')
+    Reflect.deleteProperty(w, 'archive')
     return w
   }
   async mutateWorkspace(fn: (w: Workspace) => void | Promise<void>, expected?: number): Promise<Workspace> {
@@ -272,9 +272,10 @@ export class ProjectStore {
   async get(id: string): Promise<Project> {
     const value = await this.storage.get(`project:${id}`)
     if (!value) fail('项目尚未绑定，请先在项目列表选择项目')
-    const project = object(value) as Project
+    const project = structuredClone(object(value)) as Project
     if (project.version !== 1 || !Array.isArray(project.tasks) || project.ref?.id !== id) fail('项目记录格式不兼容，请保留数据并检查插件版本')
-    return structuredClone(project)
+    if (project.backup) Reflect.deleteProperty(project.backup, 'history')
+    return project
   }
   async all(): Promise<Project[]> {
     return Promise.all((await this.storage.keys()).filter(key => key.startsWith('project:')).map(key => this.get(key.slice(8))))

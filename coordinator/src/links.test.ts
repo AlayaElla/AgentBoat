@@ -840,7 +840,7 @@ test('details sync shares current main and scoped live agents without local iden
     assert.equal(updated.projects[0].activity?.agents[0].title, '等你回复')
     assert.equal(updated.projects[0].activity?.truncated, true)
 
-    await coordinator.store.mutateWorkspace(w => { w.backup = { agent: 'gemini', primary: session.handle, handle: 'private-spare', phase: 'active', since: now, cycle: 'test', history: [] } })
+    await coordinator.store.mutateWorkspace(w => { w.backup = { agent: 'gemini', primary: session.handle, handle: 'private-spare', phase: 'active', since: now, cycle: 'test' } })
     online = true
     live = [{ ...visible, title: '保存项目后更新' }]
     await worker.request('project.settings', { projectId: p.ref.id, revision: p.revision, roles: p.roles })
@@ -941,10 +941,10 @@ test('Orca catalog controls project visibility, pending counts, writes, notices 
 
     catalog = [closed]
     const input = { projectId: 'p1', revision: p.revision }
-    await assert.rejects(() => worker.request('project.agent', { ...input, operation: 'submit', requestId: 'submit' }), /项目已从 Orca 移除/)
-    await assert.rejects(() => worker.request('project.agent', { ...input, operation: 'bind', requestId: 'bind' }), /项目已从 Orca 移除/)
+    await assert.rejects(() => worker.request('project.agent.submit', { ...input, operation: 'submit', requestId: 'submit', task: {} }), /项目已从 Orca 移除/)
+    await assert.rejects(() => worker.request('project.bind', { ...input, operation: 'bind', requestId: 'bind', runId: 'run_p1' }), /项目已从 Orca 移除/)
     await assert.rejects(() => worker.request('project.feedback', { ...input, items: [] }), /项目已从 Orca 移除/)
-    await assert.rejects(() => worker.request('workspace.message', { ...input, requestId: 'message', runId: 'run_main', text: '测试' }), /项目已从 Orca 移除/)
+    await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, requestId: 'message', runId: 'run_main', text: '测试' }), /项目已从 Orca 移除/)
     await assert.rejects(() => worker.request('project.visibility', { ...input, hidden: true }), /项目已从 Orca 移除/)
     await assert.rejects(() => worker.request('project.read', { projectId: 'p1' }), /项目已从 Orca 移除/)
     await coordinator.flush('p1')

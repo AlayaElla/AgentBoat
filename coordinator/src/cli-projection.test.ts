@@ -42,15 +42,13 @@ test('compact worker reads cross the real bridge for live and archived tasks ove
   try {
     await bridge.start()
     for (const taskId of [target.id, archived.id]) {
-      const input = { operation: 'read' as const, projectId: 'p1', taskId }
-      const legacy = await worker.request('project.agent', input)
-      assert.ok(bytes(legacy) > 1024 * 1024)
-      assert.match((await installedRequest('project.agent', input)).error.message, /回执超过 1 MiB/)
+      const expected = await c.store.archive.task(p, taskId)
+      assert.ok(expected)
       for (const full of [false, true]) {
         const workspaceReads = host.callsOf('workspace.list').length
         const response = await installedRequest('project.agent.read', { projectId: 'p1', taskId, full })
         assert.equal(response.ok, true)
-        assert.deepEqual(response.result.result, taskRead(legacy.project!, legacy.task!, full, legacy.archiveStatus))
+        assert.deepEqual(response.result.result, taskRead(p, expected, full, taskId === archived.id ? '已归档' : undefined))
         const detail = response.result.result
         assert.equal(detail.task.acceptance[0].history[0].note, history.note)
         assert.equal(detail.task.decisions[0].fingerprint, fingerprint(['方向？', ['甲', '乙']]))
@@ -59,14 +57,14 @@ test('compact worker reads cross the real bridge for live and archived tasks ove
         assert.ok(detail.task.artifacts.some((a: any) => a.id === 'page-v1'))
         assert.equal(detail.project, undefined)
         assert.equal(host.callsOf('workspace.list').length, workspaceReads)
-        console.log('task bridge bytes', JSON.stringify({ taskId, full, before: bridgeBytes('project.agent', legacy), after: bytes(response) }))
+        assert.ok(bytes(response) < 15000)
       }
     }
     const workspaceReads = host.callsOf('workspace.list').length
     const summary = await installedRequest('project.agent.read', { projectId: 'p1' })
     assert.equal(summary.ok, true)
     assert.equal(host.callsOf('workspace.list').length, workspaceReads)
-    assert.deepEqual(summary.result.result, projectRead(p, (await worker.request('project.agent', { operation: 'read', projectId: 'p1' })).lead!))
+    assert.deepEqual(summary.result.result, projectRead(p, (await worker.request('project.read', { projectId: 'p1' })).lead!))
     assert.ok(bytes(summary) < 15000)
     console.log('project summary bridge bytes', JSON.stringify({ after: bytes(summary) }))
     assert.match((await installedRequest('project.agent.read', { projectId: 'p1', full: true })).error.message, /回执超过 1 MiB/)
@@ -128,54 +126,45 @@ test('summary uses the current Orca ref and retains lead identity without worksp
 })
 
 test('compact message receipts skip the snapshot without changing delivery, deduplication or queuing', async () => {
-  const measurements: unknown[] = []
-  for (const compact of [false, true]) {
-    const p = fresh(refs[0]); p.runId = 'run_project'
-    let c!: ReturnType<typeof createCoordinator>, reads = 0, workspaces = 0, agents = 0
-    const writes: string[] = [], sent: string[] = []
-    const host = mockHost({ storage: { 'project:p1': p as any, workspace: { version: 1, revision: 1, runId: 'run_main', requests: [] } },
-      results: { 'workspace.list': () => { workspaces++; return { workspaces: [] } } } })
-    const worker = await mountWorker({ default: api => {
-      const storage = { ...api.storage, set: async (key: string, value: Parameters<OrcaWorkerApi['storage']['set']>[1]) => {
-        if (key === 'project:p1') writes.push((value as any).deliveries[0]?.state)
-        await api.storage.set(key, value)
-      } }
-      c = createCoordinator({ ...api, storage }, { projects: async () => { reads++; return refs }, installedAgents: async () => { agents++; return [] },
-        send: async (run, d) => { assert.match(d.body, /原话/); sent.push(run); if (d.body.includes('uncertain')) throw Error('unknown delivery'); return { requestId: 'delivered' } } })
-    } }, { host })
-    const input = { projectId: 'p1', requestId: 'same', runId: 'run_main', text: '原话' }
-    try {
-      const result = compact ? await worker.request('workspace.message.receipt', input) : await worker.request('workspace.message', input)
-      await c.flush('p1')
-      // Settle the existing status refresh before comparing equivalent request work.
-      await new Promise(resolve => setImmediate(resolve))
-      measurements.push({ compact, directoryReads: reads, workspaceReads: workspaces, availableAgents: agents, writes: [...writes], sends: sent.length, bytes: bytes(result) })
-      assert.deepEqual(compact ? result : messageReceipt(result.project!), messageReceipt({ ...p, revision: 1 }))
-      await worker.request('workspace.message.receipt', input)
-      await worker.request('workspace.message', input)
-      await c.flush('p1')
-      assert.deepEqual(sent, ['run_project'])
-      assert.deepEqual(writes, ['pending', 'sending', 'sent'])
-      assert.equal((await c.store.get('p1')).requests[0].fingerprint, fingerprint(input))
-      await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, text: 'different' }), /不同内容/)
-      await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, runId: 'unknown', requestId: 'invalid' }), /已绑定的工作间/)
-      const queued = await worker.request('workspace.message.receipt', { ...input, projectId: 'p2' })
-      assert.equal(queued.queued, '项目还没有主会话，已排队')
-      await c.flush('p2')
-      assert.equal((await c.store.get('p2')).deliveries[0].state, 'pending')
-      assert.deepEqual(sent, ['run_project'])
-      assert.ok(workspaces === (compact ? 1 : 2)) // The second call above intentionally exercises the old panel route.
-      const unknown = { ...input, requestId: 'uncertain', text: '原话 uncertain' }
-      await worker.request('workspace.message.receipt', unknown)
-      await c.flush('p1')
-      await worker.request('workspace.message.receipt', unknown)
-      await c.flush('p1')
-      assert.equal((await c.store.get('p1')).deliveries.at(-1)!.state, 'uncertain')
-      assert.deepEqual(sent, ['run_project', 'run_project'])
-    } finally { c.stop(); await worker.deactivate() }
-  }
-  console.log('message work', JSON.stringify(measurements))
-  const [before, after] = measurements as any[]
-  assert.ok(after.directoryReads <= before.directoryReads)
-  assert.equal(before.workspaceReads - after.workspaceReads, 1)
+  const p = fresh(refs[0]); p.runId = 'run_project'
+  let c!: ReturnType<typeof createCoordinator>, workspaces = 0
+  const writes: string[] = [], sent: string[] = []
+  const host = mockHost({ storage: { 'project:p1': p as any, workspace: { version: 1, revision: 1, runId: 'run_main', requests: [] } },
+    results: { 'workspace.list': () => { workspaces++; return { workspaces: [] } } } })
+  const worker = await mountWorker({ default: api => {
+    const storage = { ...api.storage, set: async (key: string, value: Parameters<OrcaWorkerApi['storage']['set']>[1]) => {
+      if (key === 'project:p1') writes.push((value as any).deliveries[0]?.state)
+      await api.storage.set(key, value)
+    } }
+    c = createCoordinator({ ...api, storage }, { projects: async () => refs,
+      send: async (run, d) => { assert.match(d.body, /原话/); sent.push(run); if (d.body.includes('uncertain')) throw Error('unknown delivery'); return { requestId: 'delivered' } } })
+  } }, { host })
+  const input = { projectId: 'p1', requestId: 'same', runId: 'run_main', text: '原话' }
+  try {
+    const result = await worker.request('workspace.message.receipt', input)
+    await c.flush('p1')
+    // Settle the existing status refresh before comparing equivalent request work.
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(result, messageReceipt({ ...p, revision: 1 }))
+    await worker.request('workspace.message.receipt', input)
+    await c.flush('p1')
+    assert.deepEqual(sent, ['run_project'])
+    assert.deepEqual(writes, ['pending', 'sending', 'sent'])
+    assert.equal((await c.store.get('p1')).requests[0].fingerprint, fingerprint(input))
+    await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, text: 'different' }), /不同内容/)
+    await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, runId: 'unknown', requestId: 'invalid' }), /已绑定的工作间/)
+    const queued = await worker.request('workspace.message.receipt', { ...input, projectId: 'p2' })
+    assert.equal(queued.queued, '项目还没有主会话，已排队')
+    await c.flush('p2')
+    assert.equal((await c.store.get('p2')).deliveries[0].state, 'pending')
+    assert.deepEqual(sent, ['run_project'])
+    assert.equal(workspaces, 0)
+    const unknown = { ...input, requestId: 'uncertain', text: '原话 uncertain' }
+    await worker.request('workspace.message.receipt', unknown)
+    await c.flush('p1')
+    await worker.request('workspace.message.receipt', unknown)
+    await c.flush('p1')
+    assert.equal((await c.store.get('p1')).deliveries.at(-1)!.state, 'uncertain')
+    assert.deepEqual(sent, ['run_project', 'run_project'])
+  } finally { c.stop(); await worker.deactivate() }
 })

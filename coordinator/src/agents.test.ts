@@ -211,7 +211,10 @@ test('matching project writes fill missing display identity and preserve the rec
     targets: async () => ({ workspaces: [], sessions: [{ handle: caller, workspace: 'id:lead-workspace', workspaceName: 'Lead', path: '/lead', title: 'Main', agent: legacyAgent, online: 'unknown' }] }),
     verifyRun: async run => { if (run === 'run_forbidden') throw Error('existing Run check refused') }
   }) } }, { host })
-  const submit = (handle: string, runId = 'run_project') => worker.request('project.agent', { operation: 'submit', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: crypto.randomUUID(), runId, caller: handle, task: { id: 't', title: 'Task', goal: 'Goal', phase: 'working' } })
+  const submit = async (handle: string, runId = 'run_project') => {
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: crypto.randomUUID(), runId, caller: handle, task: { id: 't', title: 'Task', goal: 'Goal', phase: 'working' } })
+    return worker.request('project.read', { projectId: ref.id })
+  }
   try {
     assert.equal((await worker.request('project.read', { projectId: ref.id })).mainAgent, undefined)
     const result = await submit(caller)
@@ -225,14 +228,14 @@ test('matching project writes fill missing display identity and preserve the rec
     assert.equal((await submit(caller)).mainAgent, legacyAgent)
     host.respond('workspace.list', { workspaces: [own], truncated: false })
     assert.deepEqual((await worker.request('project.read', { projectId: ref.id })).workspaceTarget, { workspaceId: own.id })
-    await assert.rejects(() => worker.request('project.agent', { operation: 'bind', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: 'refused', runId: 'run_forbidden', caller }), /existing Run check refused/)
-    await assert.rejects(() => worker.request('project.agent', { operation: 'bind', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: 'rebind', runId: 'run_next' }), /接管凭据/)
-    const bound = await worker.request('project.agent', { operation: 'bind', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: 'same-run', runId: 'run_project', caller: 'orca_session_id:claude_bound' })
+    await assert.rejects(() => worker.request('project.bind', { operation: 'bind', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: 'refused', runId: 'run_forbidden', caller }), /existing Run check refused/)
+    await assert.rejects(() => worker.request('project.bind', { operation: 'bind', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: 'rebind', runId: 'run_next' }), /接管凭据/)
+    const bound = await worker.request('project.bind', { operation: 'bind', projectId: ref.id, revision: (host.data().storage['project:p1'] as any).revision, requestId: 'same-run', runId: 'run_project', caller: 'orca_session_id:claude_bound' })
     assert.equal(bound.mainAgent, legacyAgent)
     const settings = await worker.request('project.settings', { projectId: ref.id, revision: bound.project!.revision, roles: bound.project!.roles, runId: 'run_project', caller: 'orca_session_id:codex_settings' })
     assert.equal(settings.mainAgent, legacyAgent)
     const before = structuredClone(host.data().storage['project:p1'])
-    await assert.rejects(() => worker.request('project.agent', { operation: 'submit', projectId: ref.id, revision: (before as any).revision, requestId: 'invalid', runId: 'run_next', caller, task: {} }), /./)
+    await assert.rejects(() => worker.request('project.agent.submit', { operation: 'submit', projectId: ref.id, revision: (before as any).revision, requestId: 'invalid', runId: 'run_next', caller, task: {} }), /./)
     assert.deepEqual(host.data().storage['project:p1'], before)
   } finally { c.stop(); await worker.deactivate() }
 })

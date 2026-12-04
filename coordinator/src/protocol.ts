@@ -27,7 +27,6 @@ declare module 'orca' {
     'workspace.overview': { output: Overview }
     'workspace.overview.brief': { output: import('./cli-projection.mjs').BriefOverview }
     'workspace.agent': { input: { operation: 'read' | 'bind'; revision?: number; requestId?: string; runId?: string; caller?: string; currentRunId?: string; token?: string; checkOnly?: boolean }; output: WorkspaceBinding }
-    'lead.history': { input: { projectId?: string; end?: number }; output: { history: import('./model').BackupLead['history']; previousEnd?: number } }
     'lead.retry': { input: { projectId?: string; revision: number; confirm: boolean }; output: { accepted: boolean } }
     'lead.control': { input: { runId: string; action: import('./model').LeadAction; caller: string; token: string; confirm?: boolean; currentRunId?: string; generation?: number; standbyRunId?: string; note?: string }; output: { useRun?: string; checkRun?: string; park?: string; done?: boolean } }
     'workspace.agent.targets': { input: { workspace?: string } | undefined; output: { agentWorkspace: string; availableAgents: import('./model').InstalledAgent[] | null; bots?: import('./model').BotTarget[]; sessions: import('./model').AgentSession[]; workspaces: { workspace: string; name: string; path: string }[]; setup?: SetupPreview; projectUsesCodex?: boolean } }
@@ -35,8 +34,7 @@ declare module 'orca' {
     'workspace.setup': { input: { confirmation: string }; output: { completed: string[]; backup?: string } }
     'workspace.setup.codexHome': { input: { path: string }; output: { path: string } }
     'workspace.projectLead': { input: ProjectLeadSwitch & { projectId: string; runId: string }; output: ProjectLead }
-    'workspace.message': { input: { projectId: string; revision?: number; requestId: string; runId: string; text: string; caller?: string; ownerDecision?: NonNullable<import('./model').SourceEvent['ownerDecision']> }; output: Snapshot & { queued?: string; nativeMail?: import('./cli-projection.mjs').MessageReceipt['nativeMail'] } }
-    'workspace.message.receipt': { input: PluginRequests['workspace.message']['input']; output: import('./cli-projection.mjs').MessageReceipt }
+    'workspace.message.receipt': { input: { projectId: string; revision?: number; requestId: string; runId: string; text: string; caller?: string; ownerDecision?: NonNullable<import('./model').SourceEvent['ownerDecision']> }; output: import('./cli-projection.mjs').MessageReceipt }
     'projects.list': { output: { projects: ProjectRef[]; error?: string } }
     'project.read': { input: { projectId: string }; output: Snapshot }
     'project.task': { input: { projectId: string; taskId: string }; output: Project['tasks'][number] | null }
@@ -48,9 +46,9 @@ declare module 'orca' {
     'project.expireArtifact': { input: { projectId: string; revision: number; taskId: string; artifactId: string }; output: Snapshot }
     'project.openArtifact': { input: ProjectArtifactRef & { connectionId?: string }; output: { opened: boolean } }
     'project.openArtifactFolder': { input: ProjectArtifactRef; output: { opened: boolean } }
-    'project.agent': { input: { operation: 'read' | 'bind' | 'submit'; projectId: string; revision?: number; requestId?: string; runId?: string; caller?: string; currentRunId?: string; token?: string; task?: unknown; taskId?: string }; output: Snapshot & { task?: import('./model').Task; submitted?: Pick<import('./model').Task, 'id' | 'phase' | 'submittedAt' | 'executions'> & { pendingAcceptance: boolean; pendingDecision: boolean; decisionQuestionIds?: string[] }; archiveStatus?: '已归档' } }
+    'project.bind': { input: { operation: 'bind'; projectId: string; revision: number; requestId: string; runId: string; caller?: string; currentRunId?: string; token?: string }; output: Snapshot }
     'project.agent.read': { input: { projectId: string; taskId?: string; full?: boolean }; output: import('./cli-projection.mjs').ProjectRead | import('./cli-projection.mjs').TaskRead | Snapshot }
-    'project.agent.submit': { input: PluginRequests['project.agent']['input'] & { operation: 'submit' }; output: {
+    'project.agent.submit': { input: { operation: 'submit'; projectId: string; revision: number; requestId: string; runId?: string; caller?: string; task: unknown }; output: {
       project: Pick<Project, 'ref' | 'revision' | 'runId' | 'requests'>; submitted: import('./model').TaskSubmission
     } }
     'project.decisionReply': { input: { projectId: string; taskId: string; decisionId: string; runId: string; caller: string }; output: {

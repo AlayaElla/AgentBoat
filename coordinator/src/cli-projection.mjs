@@ -9,7 +9,7 @@ export function projectRead({ ref, revision, runId, roles, leadAgents, tasks, ev
       pendingDecisions: task.decisions.filter(item => item.answer === undefined).map(item => item.id) })),
     events: events.filter(event => !event.taskId).map(({ id, source, receivedAt, text, worker }) =>
       ({ id, source, receivedAt, text: text.slice(0, 120), ...(worker && { worker }) })) },
-    lead: { ...lead, ...(lead.backup && { backup: { ...lead.backup, historyTotal: lead.backup.history.length, history: lead.backup.history.slice(-3) } }) },
+    lead,
     ...(runtimeError && { runtimeError }), hint: `详情用 read ${ref.id} --task <任务>，全量用 --full。` };
 }
 

@@ -814,7 +814,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       connections => ({ connections }), error => ({ connectionsError: connectionRecovery('外部连接', error) }))])
     return { ...view, versionLabel, workspace: await main.read(live, list), ...linkSection, ...connectionSection, machines: [{ id: 'local', name: os.hostname(), role: 'host' as const, online: true }] }
   })
-  async function recordMessage(input: import('orca').PluginRequests['workspace.message']['input']) {
+  async function recordMessage(input: import('orca').PluginRequests['workspace.message.receipt']['input']) {
     const id = text(input.projectId, '项目编号', 200)
     while (busy.has(id)) await busy.get(id)
     const work = recordMessageOne(input, id), held = work.then(() => {}, () => {})
@@ -826,7 +826,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if (!written || written.deliveries.some(d => d.state === 'pending')) defer(id)
     }
   }
-  async function recordMessageOne(input: import('orca').PluginRequests['workspace.message']['input'], id: string) {
+  async function recordMessageOne(input: import('orca').PluginRequests['workspace.message.receipt']['input'], id: string) {
     await ensure(id)
     const requestId = text(input.requestId, '请求编号', 200), message = text(input.text, '消息', maxMessageLength)
     const owner = input.ownerDecision === undefined ? undefined : object(input.ownerDecision)
@@ -879,12 +879,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     return written
   }
   orca.panels.handle('workspace.message.receipt', async input => messageReceipt(await recordMessage(input), `workspace-agent:${fingerprint([input.projectId.trim(), input.requestId.trim()])}`))
-  orca.panels.handle('workspace.message', async input => {
-    const written = await recordMessage(input)
-    const result = await snapshot(written.ref.id, written)
-    const { nativeMail } = messageReceipt(written, `workspace-agent:${fingerprint([written.ref.id, input.requestId.trim()])}`)
-    return { ...result, ...(nativeMail && { nativeMail }), ...(!result.project?.runId ? { queued: '项目还没有主会话，已排队' } : {}) }
-  })
   orca.panels.handle('project.workerFeedback', async input => {
     const id = text(input.projectId, '项目编号', 200), projectTaskId = text(input.projectTaskId, '项目任务编号', 200)
     const taskId = text(input.taskId, 'Orca 任务编号', 200), dispatchId = text(input.dispatchId, '派工编号', 200)
@@ -942,10 +936,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const project = await store.get(id)
     if (project.hidden) return null
     return project.tasks.find(t => t.id === taskId) ?? null
-  })
-  orca.panels.handle('lead.history', async input => {
-    const owner = input.projectId === undefined ? await store.workspace() : await ensure(text(input.projectId, '项目编号', 200))
-    return store.archive.leadHistory(owner, input.end)
   })
   orca.panels.handle('project.lead', input => {
     const id = text(input.projectId, '项目编号', 200)
@@ -1206,91 +1196,89 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (!task) fail(`项目 ${id} 中找不到任务 ${taskId}。`)
     return taskRead(project, task, input.full === true, project.tasks.some(t => t.id === taskId) ? undefined : '已归档')
   })
-  async function recordAgent(input: import('orca').PluginRequests['project.agent']['input']) {
-    const id = text(input.projectId, '项目编号', 200)
-    const { ref, refs } = await projectEntry(id)
+  orca.panels.handle('project.bind', async input => {
+    if (input.operation !== 'bind') fail('此入口仅用于项目绑定')
+    const id = text(input.projectId, '项目编号', 200), runId = text(input.runId, 'Run 编号', 200)
+    const ref = await requireProject(id), requestId = text(input.requestId, '请求编号', 200)
     await store.register(ref)
-    if (!['bind', 'submit'].includes(input.operation)) fail('不支持的协作操作')
-    const rawTask = input.operation === 'submit' ? object(input.task) : undefined
-    const links = Array.isArray(rawTask?.decisions) ? rawTask.decisions.filter(d => d?.orcaQuestionId !== undefined).map(d => {
+    const caller = input.caller === undefined && input.token === undefined ? undefined : text(input.caller, '调用会话', 500)
+    await runtime.verifyRun(runId, caller)
+    const takeoverSession = caller && input.token !== undefined ? await runtime.identify(caller, runId, input.currentRunId) : undefined
+    const written = await store.mutate(id, revision(input.revision), async p => {
+      if ((await store.workspace()).runId === runId) fail('请在目标会话创建独立的项目 Run')
+      if ((await store.all()).some(x => x.ref.id !== id && x.runId === runId)) fail('该主会话 Run 已绑定其他项目')
+      if (takeoverSession) {
+        const t = verifyTakeover(p.takeover, input.token, takeoverSession, p.runId, runId)
+        await checkProjectLeadTarget(id, takeoverSession.handle)
+        const workspace = await projectWorkspace(await requireProject(id), takeoverSession)
+        if (!('workspaceId' in workspace) || workspace.workspaceId !== workspaceId(takeoverSession.workspace)) fail('目标会话已经离开项目工作区')
+        if (projectBackupBusy(p.backup) && !await confirmProjectRecovery(p)) fail('原主会话仍可能接回 Run，请先核对项目主会话')
+        if (p.runId) p.deliveries.push({ id: `retired:${t.id}`, targetRunId: p.runId, subject: '项目主会话已切换',
+          body: `项目「${p.ref.name}」的主会话已换成「${takeoverSession.title || takeoverSession.handle}」。你不再是主会话。请停止派活，把进行中的情况交给新主会话。`, state: 'pending' })
+        for (const event of p.events.filter(e => e.worker && !e.taskId)) {
+          if (!p.deliveries.some(d => (d.id === event.id || d.id.startsWith(event.id + ':')) && d.state === 'pending' && !d.targetRunId))
+            p.deliveries.push(workerFeedbackNotice(p, event, `${event.id}:${t.id}`))
+        }
+        delete p.backup
+        p.mainSession = takeoverSession
+        p.mainAgentHandle = takeoverSession.handle
+        delete p.takeover
+      } else if (p.runId !== runId) {
+        if (p.runId || takeoverActive(p.takeover) || p.takeover?.state === 'uncertain' || p.takeover?.state === 'sending') fail('请通过项目设置发起主会话切换，并使用本次接管凭据')
+        if (input.caller) await checkProjectLeadTarget(id, text(input.caller, '调用会话', 500))
+        delete p.backup
+        delete p.mainAgentHandle
+        delete p.mainSession
+        delete p.takeover
+      }
+      p.runId = runId
+      rememberProjectCaller(p, input)
+    }, { id: requestId, input })
+    changed(id)
+    if (written.deliveries.some(d => d.state === 'pending')) defer(id)
+    deferBackupCheck()
+    return snapshot(id, written)
+  })
+  orca.panels.handle('project.agent.submit', async input => {
+    if (input.operation !== 'submit') fail('此入口仅用于提交任务')
+    const id = text(input.projectId, '项目编号', 200), requestId = text(input.requestId, '请求编号', 200)
+    const ref = await requireProject(id), task = object(input.task), taskId = text(task.id, '任务编号', 200)
+    await store.register(ref)
+    const links = Array.isArray(task.decisions) ? task.decisions.filter(d => d?.orcaQuestionId !== undefined).map(d => {
       const messageId = text(d.orcaQuestionId, 'Orca 原问题编号', 100)
       if (!/^msg_[\w-]+$/.test(messageId) || d.discarded) fail('请使用原生 Orca ask 的问题编号关联决定')
       return { itemId: text(d.id, '决定编号', 200), messageId }
     }) : []
     const authorize = links.length ? await projectLeadAuthorization(text(input.runId, 'Run 编号', 200), text(input.caller, '项目主会话', 500)) : undefined
-    const request: { id: string; input: typeof input; authorize: typeof authorize; submission?: import('./model').TaskSubmission } = { id: text(input.requestId, '请求编号', 200), input, authorize }
-    let takeoverSession: AgentSession | undefined
-    let activityChanged = input.operation === 'bind', progressOnly = false
-    if (input.operation === 'bind') {
-      const runId = text(input.runId, 'Run 编号', 200)
-      const caller = input.caller === undefined && input.token === undefined ? undefined : text(input.caller, '调用会话', 500)
-      await runtime.verifyRun(runId, caller)
-      if (caller && input.token !== undefined) takeoverSession = await runtime.identify(caller, runId, input.currentRunId)
-    }
+    const request: { id: string; input: typeof input; authorize: typeof authorize; submission?: import('./model').TaskSubmission } = { id: requestId, input, authorize }
+    let activityChanged = false, progressOnly = false
     const written = await store.mutate(id, revision(input.revision), async p => {
-      if (input.operation === 'bind') {
-        if ((await store.workspace()).runId === input.runId) fail('请在目标会话创建独立的项目 Run')
-        if ((await store.all()).some(x => x.ref.id !== id && x.runId === input.runId)) fail('该主会话 Run 已绑定其他项目')
-        if (takeoverSession) {
-          const t = verifyTakeover(p.takeover, input.token, takeoverSession, p.runId, input.runId!)
-          await checkProjectLeadTarget(id, takeoverSession.handle)
-          const ref = await requireProject(id)
-          const workspace = await projectWorkspace(ref, takeoverSession)
-          if (!('workspaceId' in workspace) || workspace.workspaceId !== workspaceId(takeoverSession.workspace)) fail('目标会话已经离开项目工作区')
-          if (projectBackupBusy(p.backup) && !await confirmProjectRecovery(p)) fail('原主会话仍可能接回 Run，请先核对项目主会话')
-          if (p.runId) p.deliveries.push({ id: `retired:${t.id}`, targetRunId: p.runId, subject: '项目主会话已切换',
-            body: `项目「${p.ref.name}」的主会话已换成「${takeoverSession.title || takeoverSession.handle}」。你不再是主会话。请停止派活，把进行中的情况交给新主会话。`, state: 'pending' })
-          for (const event of p.events.filter(e => e.worker && !e.taskId)) {
-            if (!p.deliveries.some(d => (d.id === event.id || d.id.startsWith(event.id + ':')) && d.state === 'pending' && !d.targetRunId))
-              p.deliveries.push(workerFeedbackNotice(p, event, `${event.id}:${t.id}`))
-          }
-          delete p.backup
-          p.mainSession = takeoverSession
-          p.mainAgentHandle = takeoverSession.handle
-          delete p.takeover
-        } else if (p.runId !== input.runId) {
-          if (p.runId || takeoverActive(p.takeover) || p.takeover?.state === 'uncertain' || p.takeover?.state === 'sending') fail('请通过项目设置发起主会话切换，并使用本次接管凭据')
-          if (input.caller) await checkProjectLeadTarget(id, text(input.caller, '调用会话', 500))
-          delete p.backup
-          delete p.mainAgentHandle
-          delete p.mainSession
-          delete p.takeover
-        }
-        p.runId = input.runId!
-      } else {
-        const task = rawTask!, taskId = text(task.id, '任务编号', 200)
-        await store.archive.restore(p, taskId, [...strings(task.sourceIds ?? [], '来源编号'), ...links.map(q => questionSourceId(p.runId, q.messageId))])
-        const previous = p.tasks.find(t => t.id === taskId)
-        progressOnly = !!previous && previous.phase === task.phase && Object.keys(task).every(key => ['id', 'phase', 'progress'].includes(key))
-        const before = progressOnly ? undefined : structuredClone(p)
-        await submitArtifactTask(p, task, ref, previous)
-        const taskAfter = p.tasks.find(t => t.id === taskId)!
-        activityChanged = !!previous?.executions.length || !!taskAfter.executions.length
-          ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
-          : false
-        if (links.length) await linkWorkerQuestions(p, taskId, links)
-        const registered = new Set((task.executions ?? []).map((e: { dispatchId: string }) => e.dispatchId.trim()))
-        request.submission = { id: taskAfter.id, phase: taskAfter.phase, submittedAt: taskAfter.submittedAt,
-          runId: p.runId, revision: p.revision + 1, executions: taskAfter.executions.filter(e => registered.has(e.dispatchId)),
-          pendingAcceptance: taskAfter.acceptance.some(a => a.status === 'pending'), pendingDecision: taskAfter.decisions.some(d => d.answer === undefined),
-          decisionQuestionIds: links.map(q => q.messageId).filter(id => taskAfter.decisions.some(d => d.answer === undefined && d.orcaQuestions?.some(q => q.runId === p.runId && q.id === id))) }
-        if (before) await notify(before, p)
-      }
+      await store.archive.restore(p, taskId, [...strings(task.sourceIds ?? [], '来源编号'), ...links.map(q => questionSourceId(p.runId, q.messageId))])
+      const previous = p.tasks.find(t => t.id === taskId)
+      progressOnly = !!previous && previous.phase === task.phase && Object.keys(task).every(key => ['id', 'phase', 'progress'].includes(key))
+      const before = progressOnly ? undefined : structuredClone(p)
+      await submitArtifactTask(p, task, ref, previous)
+      const taskAfter = p.tasks.find(t => t.id === taskId)!
+      activityChanged = !!previous?.executions.length || !!taskAfter.executions.length
+        ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
+        : false
+      if (links.length) await linkWorkerQuestions(p, taskId, links)
+      const registered = new Set((task.executions ?? []).map((e: { dispatchId: string }) => e.dispatchId.trim()))
+      request.submission = { id: taskAfter.id, phase: taskAfter.phase, submittedAt: taskAfter.submittedAt,
+        runId: p.runId, revision: p.revision + 1, executions: taskAfter.executions.filter(e => registered.has(e.dispatchId)),
+        pendingAcceptance: taskAfter.acceptance.some(a => a.status === 'pending'), pendingDecision: taskAfter.decisions.some(d => d.answer === undefined),
+        decisionQuestionIds: links.map(q => q.messageId).filter(id => taskAfter.decisions.some(d => d.answer === undefined && d.orcaQuestions?.some(q => q.runId === p.runId && q.id === id))) }
+      if (before) await notify(before, p)
       rememberProjectCaller(p, input)
     }, request)
     for (const q of links) actionableRunMail.delete(fingerprint([written.runId, q.messageId]))
     if (progressOnly) projectChanged(id)
     else changed(id, activityChanged)
     if (written.deliveries.some(d => d.state === 'pending')) defer(id)
-    return { written, refs }
-  }
-  orca.panels.handle('project.agent.submit', async input => {
-    if (input.operation !== 'submit') fail('此入口仅用于提交任务')
-    const { written } = await recordAgent(input)
-    const proof = written.requests.find(r => r.id === input.requestId!.trim())
+    const proof = written.requests.find(r => r.id === requestId)
     if (!proof?.submission) fail('旧提交缺少本次回执，请读取原任务核对；原记录已保留')
-    const { revision, runId } = proof.submission
-    return { project: { ref: written.ref, revision, runId, requests: [{ id: proof.id, fingerprint: proof.fingerprint }] }, submitted: proof.submission }
+    const { revision: committedRevision, runId } = proof.submission
+    return { project: { ref: written.ref, revision: committedRevision, runId, requests: [{ id: proof.id, fingerprint: proof.fingerprint }] }, submitted: proof.submission }
   })
   orca.panels.handle('project.decisionReply', async input => {
     const id = text(input.projectId, '项目编号', 200), taskId = text(input.taskId, '任务编号', 200), decisionId = text(input.decisionId, '决定编号', 200)
@@ -1301,31 +1289,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (decision?.answer === undefined || !decision.orcaQuestions?.length) fail('没有可回送的已入账决定')
     return { projectId: id, taskId, runId: project.runId, decision: { id: decision.id, answer: decision.answer,
       history: decision.history.slice(-1), orcaQuestions: decision.orcaQuestions } }
-  })
-  orca.panels.handle('project.agent', async (input, context) => {
-    const id = text(input.projectId, '项目编号', 200)
-    if (input.operation === 'read') {
-      const result = await snapshot(id)
-      if (input.taskId === undefined || !result.project) return result
-      const taskId = text(input.taskId, '任务编号', 200)
-      const task = await store.archive.task(result.project, taskId)
-      if (!task) return result
-      return { ...result, task, ...(!result.project.tasks.some(t => t.id === taskId) ? { archiveStatus: '已归档' as const } : {}) }
-    }
-    const { written, refs } = await recordAgent(input)
-    const result = input.operation === 'submit' && context.panel.id === 'orca-cli'
-      ? { projects: refs, project: projectView(written) } : await snapshot(id, written)
-    if (input.operation === 'bind') deferBackupCheck()
-    if (input.operation === 'submit') {
-      const taskId = text(object(input.task).id, '任务编号', 200)
-      if (!written.tasks.some(t => t.id === taskId)) {
-        const task = await store.archive.storedTask(written, taskId)
-        if (task) return { ...result, submitted: { id: task.id, phase: task.phase, executions: task.executions, ...(task.submittedAt !== undefined && { submittedAt: task.submittedAt }),
-          pendingAcceptance: task.acceptance.some(a => a.status === 'pending'), pendingDecision: task.decisions.some(d => d.answer === undefined),
-          decisionQuestionIds: task.decisions.filter(d => d.answer === undefined).flatMap(d => d.orcaQuestions?.map(q => q.id) ?? []) } }
-      }
-    }
-    return result
   })
   orca.panels.handle('project.expireArtifact', async input => {
     const { ref, refs } = await projectEntry(input.projectId)
@@ -1347,10 +1310,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         ...items.flatMap(item => Array.isArray(item?.artifactIds) ? item.artifactIds : [])]
         .filter((id): id is string => typeof id === 'string').map(id => id.trim())
       await store.archive.restoreArtifacts(p, existing, ids)
-      // Renaming a displayed entry can reveal an older entry under its original label.
-      if (Array.isArray(task.artifacts) && task.artifacts.some(a => typeof a?.id === 'string' && typeof a.label === 'string' &&
-        existing.artifacts.some(previous => previous.id === a.id.trim() && previous.label !== a.label.trim())))
-        await store.archive.restoreArtifacts(p, existing)
     }
     for (const artifact of Array.isArray(task.artifacts) ? task.artifacts : []) {
       if (!artifact?.expired) roots.add((await projectArtifactLocation(orca.host, ref, artifact?.url)).root)

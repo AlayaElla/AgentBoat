@@ -5,7 +5,7 @@ export interface ProjectRead {
     tasks: (Pick<Task, 'id' | 'title' | 'updatedAt'> & { state: ReturnType<typeof import('./model').taskState>; pendingAcceptance: string[]; pendingDecisions: string[] })[]
     events: Pick<Project['events'][number], 'id' | 'source' | 'receivedAt' | 'text' | 'worker'>[]
   }
-  lead: WorkspaceBinding & { backup?: NonNullable<WorkspaceBinding['backup']> & { historyTotal: number } }; runtimeError?: string; hint: string
+  lead: WorkspaceBinding; runtimeError?: string; hint: string
 }
 
 export interface TaskRead { projectId: string; revision: number; task: Omit<Task, 'decisions'> & {

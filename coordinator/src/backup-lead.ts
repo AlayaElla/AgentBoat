@@ -126,7 +126,7 @@ export class BackupLeads {
     const notify = !single && !!ownerRun && !r.backup?.notified?.includes(reason)
     if (r.backup?.phase === phase && r.backup.problem === (single ? undefined : reason) && !notify) return
     await this.updateBinding(r, row => {
-      const b = row.backup ??= { primary: ('ref' in row ? row.mainAgentHandle : row.session?.handle) ?? '', agent: '', phase, since: Date.now(), cycle: randomUUID(), history: [] }
+      const b = row.backup ??= { primary: ('ref' in row ? row.mainAgentHandle : row.session?.handle) ?? '', agent: '', phase, since: Date.now(), cycle: randomUUID() }
       b.phase = phase
       if (single) delete b.problem
       else b.problem = reason
@@ -231,7 +231,7 @@ export class BackupLeads {
       await this.updateBinding(r, row => {
         if ('ref' in row) { row.mainSession = session; row.mainAgentHandle = session.handle }
         else row.session = session
-        row.backup = { primary: session.handle, agent, cycle, phase: 'opening', since: now, history: [], ...(b?.notified ? { notified: b.notified } : {}), generation: run.generation }
+        row.backup = { primary: session.handle, agent, cycle, phase: 'opening', since: now, ...(b?.notified ? { notified: b.notified } : {}), generation: run.generation }
       })
       let handle: string | undefined
       try {

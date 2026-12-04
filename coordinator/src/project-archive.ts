@@ -1,6 +1,6 @@
 import { open } from 'node:fs/promises'
 import path from 'node:path'
-import { taskState, type Project, type Task, type Workspace, type BackupLead, type SourceEvent } from './model'
+import { taskState, type Project, type Task, type SourceEvent } from './model'
 import { projectSubmissions, reportSubmitted, type WorkerReport } from '../scripts/worker-reports.mjs'
 import type { FeedbackAttachment, FeedbackTarget } from './feedback-drafts'
 
@@ -8,12 +8,7 @@ type Submissions = Map<string, ReturnType<typeof projectSubmissions>[number]>
 type Cursor = NonNullable<Project['archive']>
 type Position = Pick<Cursor, 'id' | 'start' | 'end'>
 type History = { taskId: string; kind: 'acceptance' | 'decisions'; itemId: string; start: number; rows: Task['acceptance'][number]['history'] }
-type Owner = Project | Workspace
-export type Batch = { projectId?: string; leadHistory?: BackupLead['history']; previous?: Position; deliveries: Project['deliveries']; requests: Project['requests']; tasks?: Task[]; events?: SourceEvent[]; history?: History[]; artifacts?: { taskId: string; rows: Task['artifacts'] }[] }
-function fileName(p: Owner, id: string) {
-  if (!/^[0-9a-f-]{36}$/.test(id)) throw Error('项目归档编号无效')
-  return `${'ref' in p ? 'project' : 'workspace'}-${id}.jsonl`
-}
+export type Batch = { projectId?: string; previous?: Position; deliveries: Project['deliveries']; requests: Project['requests']; tasks?: Task[]; events?: SourceEvent[]; history?: History[]; artifacts?: { taskId: string; rows: Task['artifacts'] }[] }
 
 export class ProjectArchive {
   private indexes = new Map<string, { end: number; proofs: Map<string, Project['requests'][number]>; taskIds: Set<string>; sourceOwners: Set<string>; questionSources: Set<string> }>()
@@ -25,10 +20,11 @@ export class ProjectArchive {
   }
 
   // Only committed cursors are followed. Failed writes may leave unused bytes at EOF.
-  private async *batches(p: Owner, stop = 0) {
+  private async *batches(p: Project, stop = 0) {
     if (!p.archive) return
     const head = p.archive
-    const file = await open(path.join(this.directory, fileName(p, head.id)), 'r')
+    if (!/^[0-9a-f-]{36}$/.test(head.id)) throw Error('项目归档编号无效')
+    const file = await open(path.join(this.directory, `project-${head.id}.jsonl`), 'r')
     try {
       const { size } = await file.stat()
       let cursor: Position | undefined = head
@@ -43,7 +39,7 @@ export class ProjectArchive {
           offset += bytesRead
         }
         const batch: Batch = JSON.parse(data.toString())
-        if (batch.projectId !== ('ref' in p ? p.ref.id : undefined) || (batch.previous && batch.previous.end > start)) throw Error('项目归档记录不匹配')
+        if (batch.projectId !== p.ref.id || (batch.previous && batch.previous.end > start)) throw Error('项目归档记录不匹配')
         yield { end, batch }
         cursor = batch.previous
       }
@@ -199,17 +195,6 @@ export class ProjectArchive {
       }
       if (!byOwner && !wanted.size) break
     }
-  }
-
-  async leadHistory(p: Owner, end?: number) {
-    if (end === undefined) return { history: p.backup?.history ?? [], ...(p.archive && { previousEnd: p.archive.end }) }
-    let found = false
-    for await (const row of this.batches(p)) {
-      if (row.end === end) found = true
-      if (found && row.batch.leadHistory?.length) return { history: row.batch.leadHistory, ...(row.batch.previous && { previousEnd: row.batch.previous.end }) }
-    }
-    if (!found) throw Error('归档批次不存在，请重新读取接管记录')
-    return { history: [] }
   }
 
 }

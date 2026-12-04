@@ -83,7 +83,7 @@ test('role registry mirrors active bindings, replaces old roles and drops delete
     assert.equal(read()[agy], undefined)
     assert.equal(read()['orca_session_id:claude_next'], undefined)
     assert.equal(read()['orca_session_id:codex_next'].runId, 'run_codex')
-    await c.store.mutate('p1', undefined, p => { p.backup = { primary: p.mainAgentHandle!, handle: 'orca_session_id:claude_spare', agent: 'claude', phase: 'active', since: 1, cycle: 'test', history: [] } })
+    await c.store.mutate('p1', undefined, p => { p.backup = { primary: p.mainAgentHandle!, handle: 'orca_session_id:claude_spare', agent: 'claude', phase: 'active', since: 1, cycle: 'test' } })
     assert.equal(read()['orca_session_id:codex_next'].standby, true)
     assert.equal(read()['orca_session_id:claude_spare'].standby, undefined)
     const old = main.handle
@@ -95,7 +95,7 @@ test('role registry mirrors active bindings, replaces old roles and drops delete
     await c.store.mutateWorkspace(w => { w.session = main })
     assert.equal(read()[main.handle], undefined)
     const spare = 'orca_session_id:codex_old_standby'
-    await c.store.mutateWorkspace(w => { w.backup = { primary: main.handle, handle: spare, agent: 'codex', phase: 'standby', cycle: 'old', since: 1, history: [] } })
+    await c.store.mutateWorkspace(w => { w.backup = { primary: main.handle, handle: spare, agent: 'codex', phase: 'standby', cycle: 'old', since: 1 } })
     assert.equal(read()[spare], undefined)
     await c.store.mutateWorkspace(w => { w.backup!.phase = 'taking'; w.backup!.credential = 'issued' })
     assert.equal(read()[spare].standby, true)

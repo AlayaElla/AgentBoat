@@ -57,11 +57,11 @@ test('project lead switches only within its workspace and preserves tasks and qu
   }) } }, { host })
   const read = () => worker.request('project.lead', { projectId: 'p1' })
   const choose = async (handle: string) => worker.request('project.lead', { projectId: 'p1', revision: (await read()).binding.revision, mode: 'existing', handle })
-  const bind = async (r: number, i: number, runId: string, caller = requests[i].handle) => worker.request('project.agent', {
+  const bind = async (r: number, i: number, runId: string, caller = requests[i].handle) => worker.request('project.bind', {
     projectId: 'p1', operation: 'bind', revision: r, requestId: 'handoff-' + runId, runId, currentRunId: runId, caller, token: tokenFrom(requests[i].prompt)
   })
   try {
-    await assert.rejects(() => worker.request('project.agent', { operation: 'bind', projectId: 'p1', revision: p.revision, requestId: 'conflicting-bind', runId: 'run_owner' }), /独立的项目 Run/)
+    await assert.rejects(() => worker.request('project.bind', { operation: 'bind', projectId: 'p1', revision: p.revision, requestId: 'conflicting-bind', runId: 'run_owner' }), /独立的项目 Run/)
     const start = await read()
     assert.deepEqual(start.sessions.map(s => s.handle), [old.handle, projectSession.handle, replacement.handle, occupied.handle])
     assert.deepEqual(start.binding.session, old)
@@ -104,7 +104,7 @@ test('project lead switches only within its workspace and preserves tasks and qu
     assert.equal(bound.project?.runId, 'run_next')
     assert.equal(bound.project?.mainAgentHandle, replacement.handle)
     assert.equal(bound.lead?.session?.agent, 'antigravity')
-    await assert.rejects(() => worker.request('project.agent', { operation: 'bind', projectId: 'p1', revision: bound.project!.revision, requestId: 'unsafe-rebind', runId: 'run_other' }), /接管凭据/)
+    await assert.rejects(() => worker.request('project.bind', { operation: 'bind', projectId: 'p1', revision: bound.project!.revision, requestId: 'unsafe-rebind', runId: 'run_other' }), /接管凭据/)
     assert.equal(bound.lead?.takeover, undefined)
     assert.equal(bound.lead?.session?.title, replacement.title)
     assert.deepEqual(bound.project?.tasks, p.tasks)
@@ -119,8 +119,8 @@ test('project lead switches only within its workspace and preserves tasks and qu
     await c.flush('p1')
     assert.equal(notices.length, 3)
     const message = '把这个设置的保存提示补上。'
-    const forwarded = await worker.request('workspace.message', { projectId: 'p1', requestId: 'forwarded', runId: 'run_owner', text: message })
-    const source = forwarded.project!.events.find(e => e.source === 'workspace-agent')!
+    await worker.request('workspace.message.receipt', { projectId: 'p1', requestId: 'forwarded', runId: 'run_owner', text: message })
+    const source = (await c.store.get('p1')).events.find(e => e.source === 'workspace-agent')!
     await c.flush('p1')
     const delivery = notices.at(-1)!
     assert.equal(delivery.run, 'run_next')
@@ -139,11 +139,10 @@ for (const mode of ['new', 'existing'] as const) test(`离线主用由备用代�
   const dead = { ...projectSession, handle: 'orca_session_id:codex_dead', agent: 'codex', online: 'offline' as const }
   const acting = { ...projectSession, handle: 'orca_session_id:antigravity_acting', agent: 'antigravity' }
   const occupied = { ...projectSession, handle: 'orca_session_id:other_project' }
-  const history = [{ at: Date.now(), text: '备用已接管原 Run' }]
   p.runId = 'run_old'
   p.mainAgentHandle = dead.handle
   p.mainSession = dead
-  p.backup = { primary: dead.handle, handle: acting.handle, agent: acting.agent, phase: 'active', cycle: 'active', since: Date.now(), generation: 2, history }
+  p.backup = { primary: dead.handle, handle: acting.handle, agent: acting.agent, phase: 'active', cycle: 'active', since: Date.now(), generation: 2 }
   p.leadAgents = { primary: { agent: 'claude' }, backup: null }
   other.mainAgentHandle = occupied.handle
   const host = mockHost({ storage: { 'project:p1': p as any, 'project:p2': other as any }, results: {
@@ -175,7 +174,7 @@ for (const mode of ['new', 'existing'] as const) test(`离线主用由备用代�
     assert.equal(waiting.binding.takeover?.state, 'waiting')
     assert.equal(requests.length, 1)
     assert.equal(notices.length, 0)
-    const result = await worker.request('project.agent', { projectId: p.ref.id, operation: 'bind', revision: waiting.binding.revision,
+    const result = await worker.request('project.bind', { projectId: p.ref.id, operation: 'bind', revision: waiting.binding.revision,
       requestId: 'new-binding', runId: 'run_next', currentRunId: 'run_next', caller: projectSession.handle, token: tokenFrom(requests[0]) })
     assert.equal(result.project?.runId, 'run_next')
     assert.equal(result.project?.mainAgentHandle, projectSession.handle)
@@ -194,7 +193,7 @@ test('legacy Codex lead keeps its standby when polling and saving the effective 
   const main = { ...projectSession, handle: 'orca_session_id:legacy-main', agent: 'codex' }
   const standby = { ...projectSession, handle: 'orca_session_id:legacy-standby', agent: 'antigravity' }
   const backup = { primary: main.handle, handle: standby.handle, agent: standby.agent, phase: 'standby' as const,
-    cycle: 'existing', since: Date.now(), history: [] }
+    cycle: 'existing', since: Date.now() }
   const p = { ...fresh(projectRef), runId: 'run_legacy', mainAgentHandle: main.handle, backup }
   const host = mockHost({ storage: { 'project:p1': p as any }, results: {
     'workspace.list': { workspaces: [testWorkspace], truncated: false }
@@ -401,7 +400,7 @@ for (const mode of ['existing', 'new'] as const) test(`main takeover ${mode}: ta
     await assert.rejects(() => worker.request('workspace.agent', { ...good, revision: bound.revision, requestId: 'reused-token' }))
     await assert.rejects(() => worker.request('workspace.agent', { ...good, checkOnly: true, revision: bound.revision, requestId: 'check-reused-token' }))
     assert.equal(sends.filter(s => s.run === 'run_old' && s.subject === '工作间主 agent 已切换').length, 1)
-    await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'after-takeover', task: { id: 'after', title: '测试新通知', goal: '测试', phase: 'blocked' } })
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'after-takeover', task: { id: 'after', title: '测试新通知', goal: '测试', phase: 'blocked' } })
     await c.flush('p1')
     assert.ok(sends.some(s => s.run === 'run_next' && s.subject.includes('测试新通知')))
     await c.store.mutateMessaging(m => { m.feishu = { enabled: true, appId: 'test-app', chatIds: ['chat'], senderIds: ['owner'] } })
@@ -476,9 +475,10 @@ test('status count follows submissions, feedback, hide and restore; command open
     const initialUpdates = host.callsOf('statusBar.update').length
     await c.updateStatus()
     assert.equal(host.callsOf('statusBar.update').length, initialUpdates)
-    let p = (await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'status', task: { id: 't', title: '测试数量', goal: '测试', phase: 'working', decisions: [{ id: 'd', question: '测试问题', options: ['是'] }] } })).project!
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'status', task: { id: 't', title: '测试数量', goal: '测试', phase: 'working', decisions: [{ id: 'd', question: '测试问题', options: ['是'] }] } })
     assert.equal(await count(), '工作间 · 待处理 1')
-    p = (await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: p.revision, requestId: 'plain-progress', task: { id: 't', phase: 'working', progress: '更新进度' } })).project!
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: 1, requestId: 'plain-progress', task: { id: 't', phase: 'working', progress: '更新进度' } })
+    let p = await c.store.get('p1')
     assert.equal(p.tasks[0].decisions[0].answer, undefined)
     p = (await worker.request('project.visibility', { projectId: 'p1', revision: p.revision, hidden: true })).project!
     assert.equal(await count(), '工作间 · 待处理 0')

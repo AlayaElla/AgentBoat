@@ -21,15 +21,10 @@ const brief = operation === 'overview' && argument === '--brief';
 const readOptions = operation === 'read' ? parseArgs({ args: process.argv.slice(4), options: { full: { type: 'boolean' }, task: { type: 'string' } } }).values : {};
 if (operation === 'overview' && (argument && !brief || flag)) throw new Error('用法：node client.mjs overview [--brief]');
 if (operation === 'read' && (!argument || argument.startsWith('--') || readOptions.task === '')) throw new Error('用法：node client.mjs read <projectId> [--task <taskId>] [--full]');
-const history = operation === 'lead-history';
-const historyArgs = history ? process.argv.slice(3) : [];
-const historyProject = historyArgs[0] && historyArgs[0] !== '--end' ? historyArgs.shift() : undefined;
-if (historyArgs.length && (historyArgs.length !== 2 || historyArgs[0] !== '--end' || !Number.isSafeInteger(Number(historyArgs[1])) || Number(historyArgs[1]) < 1))
-  throw new Error('用法：lead-history [projectId] [--end <上一页的 previousEnd>]');
 const leadBind = operation === 'project-lead-bind', leadSwitch = operation === 'project-lead-switch';
 const leadActions = ['lead-take', 'lead-ready', 'lead-handoff', 'lead-resume'];
 const leadAction = leadActions.includes(operation);
-const allowed = [...leadActions, 'lead-history', 'projects', 'overview', 'main-read', 'main-bind', 'project-lead', 'project-lead-switch', 'project-lead-bind', 'message', 'read', 'bind', 'submit', 'feedback', 'feedback-file', 'reply-decision', 'owner-messages', 'worker-feedback', 'feishu-reply', 'links-read', 'links-refresh', 'links-invite', 'links-cancel-invite', 'links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send', 'hide', 'restore', 'delete', 'main-targets', 'connections', 'connection-read', 'connection-check', 'connection-send', 'connection-reply'];
+const allowed = [...leadActions, 'projects', 'overview', 'main-read', 'main-bind', 'project-lead', 'project-lead-switch', 'project-lead-bind', 'message', 'read', 'bind', 'submit', 'feedback', 'feedback-file', 'reply-decision', 'owner-messages', 'worker-feedback', 'feishu-reply', 'links-read', 'links-refresh', 'links-invite', 'links-cancel-invite', 'links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send', 'hide', 'restore', 'delete', 'main-targets', 'connections', 'connection-read', 'connection-check', 'connection-send', 'connection-reply'];
 if (!internal && !allowed.includes(operation)) throw new Error('用法：node client.mjs projects|overview|main-read|main-targets|connections | connection-read|connection-check <名字> | main-bind|project-lead-switch|project-lead-bind|connection-send|connection-reply|links-send < stdin | read|project-lead <projectId> | bind|submit|message|feedback|feishu-reply|hide|restore|delete <input.json>');
 const caller = process.env.ORCA_AGENT_SESSION_ID ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID}` : process.env.ORCA_TERMINAL_HANDLE;
 const profileEnv = release ? { ...process.env, ORCA_USER_DATA_PATH: activeUserDataPath() } : process.env;
@@ -39,7 +34,7 @@ function readInput(file) {
   const raw = readFileSync(file, 'utf8');
   return JSON.parse(raw.replace(/^\uFEFF/, ''));
 }
-const input = internal ? readInput(0) : history ? { projectId: historyProject, end: historyArgs.length ? Number(historyArgs[1]) : undefined } : leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
+const input = internal ? readInput(0) : leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
   ? { projectId: argument, taskId: readOptions.task, full: !!readOptions.full }
   : replyDecision ? { projectId: argument, taskId: flag, decisionId: taskId }
   : feedbackFile ? { projectId: argument, taskId: flag, itemId: taskId, itemRevision: Number(extra), attachmentId: process.argv[7], ...(decisionFile && { kind: 'decision' }) }
@@ -82,18 +77,22 @@ if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile || operation =
   }
 }
 if (leadAction && (!caller || !argument || !flag || extra || (operation === 'lead-handoff') !== !!taskId)) throw new Error('请在收到通知的 Orca 会话中执行原命令，交接说明用引号括起');
-const name = internal ? argument : history ? 'lead.history' : leadAction ? 'lead.control' : operation === 'connections' || operation.startsWith('connection-') ? 'workspace.connections' : operation.startsWith('links-') ? 'workspace.links' : operation === 'projects' ? 'projects.list' : operation === 'overview' ? 'workspace.overview'
-  : operation === 'feishu-reply' ? 'workspace.reply' : operation.startsWith('main-') ? 'workspace.agent' : operation === 'message' ? 'workspace.message' : delegatedFeedback ? 'workspace.linkFeedback' : operation === 'feedback' ? 'project.feedback' : feedbackFile ? 'project.locateFeedbackFile' : operation === 'worker-feedback' ? 'project.workerFeedback' : operation === 'project-lead' ? 'project.lead' : leadSwitch ? 'workspace.projectLead' : 'project.agent';
+const handlers = {
+  projects: 'projects.list', overview: brief ? 'workspace.overview.brief' : 'workspace.overview',
+  read: 'project.agent.read', submit: 'project.agent.submit', bind: 'project.bind', 'project-lead-bind': 'project.bind',
+  'project-lead': 'project.lead', 'project-lead-switch': 'workspace.projectLead',
+  'main-read': 'workspace.agent', 'main-bind': 'workspace.agent', 'main-targets': 'workspace.agent.targets',
+  message: 'workspace.message.receipt', feedback: delegatedFeedback ? 'workspace.linkFeedback' : 'project.feedback',
+  'feedback-file': 'project.locateFeedbackFile', 'reply-decision': 'project.decisionReply', 'worker-feedback': 'project.workerFeedback',
+  'feishu-reply': 'workspace.reply', connections: 'workspace.connections',
+  hide: 'project.visibility', restore: 'project.visibility', delete: 'project.delete'
+};
 const maintenance = ['hide', 'restore', 'delete'].includes(operation);
-const handler = replyDecision ? 'project.decisionReply' : operation === 'submit' ? 'project.agent.submit' : operation === 'main-targets' ? 'workspace.agent.targets' : maintenance ? operation === 'delete' ? 'project.delete' : 'project.visibility' : name;
+const handler = internal ? argument : leadAction ? 'lead.control' : operation.startsWith('links-') ? 'workspace.links'
+  : operation.startsWith('connection-') ? 'workspace.connections' : handlers[operation];
 if (maintenance) { delete input.operation; if (operation !== 'delete') input.hidden = operation === 'hide'; }
 try {
-  const projection = brief ? 'workspace.overview.brief' : operation === 'read' ? 'project.agent.read' : operation === 'message' ? 'workspace.message.receipt' : undefined;
-  const request = async () => {
-    const reply = await installedRequest(projection ?? handler, input);
-    if (projection && reply.result?.name === projection) reply.result.name = handler;
-    return reply;
-  };
+  const request = () => installedRequest(handler, input);
   let reply = sourceList ? { ok: true, result: { messages: (await ownerMessages(caller, executable)).slice(-10) } } : await request();
   if (leadAction) {
     const first = reply;
@@ -169,15 +168,16 @@ try {
     const fingerprint = createHash('sha256').update(JSON.stringify(input)).digest('hex');
     if (!project?.ref || project.ref.id !== input.projectId || !task || task.id !== input.task?.id ||
         task.runId !== project.runId || task.revision !== project.revision || !Number.isFinite(Date.parse(task.submittedAt)) ||
+        typeof task.pendingAcceptance !== 'boolean' || typeof task.pendingDecision !== 'boolean' ||
+        !Array.isArray(task.executions) || !Array.isArray(task.decisionQuestionIds) ||
         !project.requests?.some(r => r.id === input.requestId && r.fingerprint === fingerprint)) {
       process.stderr.write(`提交回执待核对，请用 read ${JSON.stringify(input.projectId)} --task ${JSON.stringify(input.task?.id)} 核对。\n`);
       process.exit(1);
     }
     submission = { projectId: project.ref.id, runId: project.runId, revision: project.revision, requestId: input.requestId, taskId: task.id, phase: task.phase,
-      pendingAcceptance: task.pendingAcceptance ?? task.acceptance?.some(a => a.status === 'pending') ?? false,
-      pendingDecision: task.pendingDecision ?? task.decisions?.some(d => d.answer === undefined) ?? false, submittedAt: task.submittedAt, executions: task.executions };
+      pendingAcceptance: task.pendingAcceptance, pendingDecision: task.pendingDecision, submittedAt: task.submittedAt, executions: task.executions };
     if (workerQuestion) {
-      const registered = new Set(task.decisionQuestionIds ?? task.decisions?.filter(d => d.answer === undefined).flatMap(d => d.orcaQuestions?.filter(q => q.runId === project.runId).map(q => q.id) ?? []));
+      const registered = new Set(task.decisionQuestionIds);
       submission.decisionQuestionIds = input.task.decisions.map(d => d.orcaQuestionId).filter(id => registered.has(id));
     }
   }
@@ -217,13 +217,6 @@ try {
       reply.result.result = { requestId: input.requestId, revision: view.a2a.revision, taskId: entry?.task.id, contextId: entry?.task.contextId,
         state: entry?.task.status.state ?? 'uncertain', error: entry?.error };
     } else if (!brief && !readOptions.task && (operation !== 'read' || readOptions.full)) {
-      for (const binding of [view, view.binding, view.workspace, view.lead, project]) {
-        const backup = binding?.backup;
-        if (Array.isArray(backup?.history)) {
-          backup.historyTotal = backup.history.length;
-          backup.history = backup.history.slice(-3);
-        }
-      }
       if (project) {
         delete project.archive;
         for (const task of project.tasks ?? []) {

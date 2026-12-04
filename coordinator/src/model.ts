@@ -96,7 +96,6 @@ export interface BackupLead {
   primary: string; agent: string; handle?: string
   phase: 'unavailable' | 'single' | 'opening' | 'failed' | 'standby' | 'probing' | 'taking' | 'active' | 'handoff' | 'returning'
   since: number; cycle: string; generation?: number; receiptGeneration?: number; contact?: LeadContact; standbyRunId?: string; notified?: string[]; lastProbe?: number; confirmedAt?: number; problem?: string
-  history: { at: number; text: string }[]
   credential?: string; consumed?: string
 }
 export const expectedPhases: Record<LeadAction, BackupLead['phase'][]> = {
@@ -162,7 +161,6 @@ export interface Workspace extends WorkspaceBinding {
   botQuota?: { home: string; recoveryAt?: number }
 
   takeover?: StoredTakeover
-  archive?: Pick<NonNullable<Project['archive']>, 'id' | 'start' | 'end'>
   retired?: Delivery[]
 }
 type TaskState = ReturnType<typeof taskState>

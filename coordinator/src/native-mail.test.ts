@@ -35,7 +35,7 @@ test('bound ordinary mail has one source, two writes and one native send across 
     assert.match(sends[0].body, /来源编号：workspace-agent:/)
     assert.ok(!sends[0].body.includes('绑定成功后'))
     await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, text: '其他正文' }), /不同内容/)
-    await worker.request('project.agent', { operation: 'submit', projectId: 'p1', revision: saved.revision, requestId: 'task',
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: saved.revision, requestId: 'task',
       task: { id: 'original', title: '原任务', goal: input.text, phase: 'working', sourceIds: [source.id] } })
     assert.deepEqual((await c.store.get('p1')).tasks[0].sourceIds, [source.id])
     await c.start(); await c.flush('p1')
