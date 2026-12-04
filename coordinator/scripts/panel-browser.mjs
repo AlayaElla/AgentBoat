@@ -107,10 +107,15 @@ async function setup(options = {}, hub) {
       const project = links.peers[0].report.projects[0];
       Object.assign(project, { id: 'p1', name: '对方示例项目', feedback: { revision: 4, tasks: [
         { id: 't1', title: '对方页面交付', phase: 'ready', decisions: [], acceptance: [{ ...acceptance('remote-a'), artifactIds: ['local', 'web'] }], artifacts: [
-          { id: 'local', label: '设计原稿', version: 'v1', url: '' }, { id: 'web', label: '网页预览', version: 'v1', url: 'https://example.com/preview' }] },
+          { id: 'local', label: '设计原稿', version: 'v1', url: '', registeredAt: '2025-03-01' }, { id: 'web', label: '网页预览', version: 'v1', url: 'https://example.com/preview' }] },
         { id: 'remote-d', title: '对方设计决定', phase: 'working', decisions: [{ id: 'option', question: '采用哪个设计？', options: ['浅色'] }], acceptance: [], artifacts: [] },
       ] } });
-      if (options.peerProjectPage) project.feedback.tasks.push({ ...clone(project.feedback.tasks[0]), id: 'second', title: '对方图标交付' });
+      if (options.peerProjectPage) {
+        const second = clone(project.feedback.tasks[0]);
+        second.artifacts = second.artifacts.filter(a => a.id === 'web');
+        second.acceptance[0].artifactIds = ['web'];
+        project.feedback.tasks.push({ ...second, id: 'second', title: '对方图标交付' });
+      }
       project.tasks = project.feedback.tasks.map(t => ({ title: t.title, phase: t.phase, state: t.phase === 'ready' ? 'review' : 'decision',
         decisions: t.decisions.map(d => d.question), acceptance: t.acceptance.map(a => a.title) }));
       project.pending = project.tasks.length;
@@ -1648,7 +1653,7 @@ try {
   });
   for (const width of [1040, 400]) {
     await setup({ width, archive: true });
-    await test(`only latest artifacts appear and the owner can expire a group at ${width}px`, async () => {
+    await test(`project tabs show each task's latest artifact at ${width}px`, async () => {
       await page.evaluate(() => {
         const t = fixture.project.tasks[0];
         const artifact = (id, version, registeredAt) => ({ id, label: '原稿', version, registeredAt, url: '/example/' + id });
@@ -1658,12 +1663,15 @@ try {
         ] });
       });
       await project();
+      assert.deepEqual(await currentLayer().getByRole('tab').evaluateAll(tabs => tabs.map(t => t.firstChild.textContent)), ['待处理', '任务', '成果']);
       await currentLayer().getByRole('tab', { name: '成果', exact: true }).click();
       const panel = currentLayer().getByRole('tabpanel');
       const titles = () => panel.locator('.item').evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label')));
-      assert.deepEqual(await titles(), ['原稿']);
-      assert.match(await panel.innerText(), /页面交付、插画 · 登记/);
+      assert.deepEqual(await titles(), ['原稿', '交付图 · 原稿']);
+      assert.match(await panel.innerText(), /页面交付 · 登记/);
+      assert.match(await panel.innerText(), /插画 · 登记/);
       const entry = panel.getByRole('button', { name: '原稿', exact: true });
+      const expire = panel.locator('.card').filter({ has: page.getByRole('button', { name: '原稿', exact: true }) }).getByRole('button', { name: '标为过期', exact: true });
       assert.equal(await entry.locator('.artifact-kind').textContent(), '文件');
       assert.equal(await entry.evaluate(el => el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: innerWidth - 1, clientY: innerHeight - 1 }))), false);
       const menu = page.getByRole('menu', { name: '成果操作' }), viewport = page.viewportSize();
@@ -1684,12 +1692,13 @@ try {
       await panel.evaluate(el => { el.style.minHeight = ''; });
       await entry.click();
       assert.equal(await panel.getByRole('button', { name: /旧版本/ }).count(), 0);
-      await panel.getByRole('button', { name: '标为过期', exact: true }).click();
+      await expire.click();
       await panel.getByRole('button', { name: '取消' }).click();
-      assert.deepEqual(await titles(), ['原稿']);
-      await panel.getByRole('button', { name: '标为过期', exact: true }).click();
+      assert.deepEqual(await titles(), ['原稿', '交付图 · 原稿']);
+      await expire.click();
       await panel.getByRole('button', { name: '确认标为过期' }).click();
-      await panel.getByText('还没有成果').waitFor();
+      await entry.waitFor({ state: 'detached' });
+      assert.deepEqual(await titles(), ['交付图 · 原稿']);
       await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
       await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
       await currentLayer().getByRole('button', { name: /^成果 / }).click();
@@ -1758,7 +1767,7 @@ try {
   await setup({ archive: true });
   await test('project tasks open readable archive batches, task details and their archived artifacts', async () => {
     await page.locator('[data-project=p1] .pcard-h').click();
-    await currentLayer().getByRole('tab', { name: 'Agent', exact: true }).click();
+    await currentLayer().getByRole('tab', { name: '成果', exact: true }).click();
     assert.equal(await currentLayer().getByRole('button', { name: /项已归档/ }).count(), 0);
     await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
     await currentLayer().getByRole('button', { name: '更早的 1 项已归档' }).click();
@@ -2246,8 +2255,7 @@ try {
     if (process.env.PANEL_EVIDENCE_DIR) await node.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'peer-details.png') });
     await body.getByRole('button', { name: '开放的项目', exact: true }).click();
     await currentLayer().getByRole('button', { name: '受阻任务', exact: true }).waitFor();
-    await currentLayer().getByRole('tab', { name: 'Agent' }).click();
-    await currentLayer().locator('.acol .aitem[data-st=work]').getByText('核对布局', { exact: true }).waitFor();
+    assert.deepEqual(await currentLayer().getByRole('tab').evaluateAll(tabs => tabs.map(t => t.firstChild.textContent)), ['待处理', '任务']);
     assert.equal(await page.getByRole('button', { name: '打开会话', exact: true }).count(), 0);
     assert.equal(await currentLayer().locator('input,textarea').count(), 0);
     await home();
@@ -2309,17 +2317,17 @@ try {
       if (process.env.PANEL_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'peer-project-' + state + '.png'), animations: 'disabled' });
     };
     await project();
-    const tabStructure = () => tabs().evaluateAll(nodes => nodes.map(n => [n.className, n.textContent.replace(/[0-9]/g, ''), !!n.querySelector('.n')]));
-    const localTabs = (await tabStructure()).slice(0, 3);
+    const tabStructure = () => tabs().evaluateAll(nodes => nodes.map(n => [n.className, n.firstChild.textContent]));
+    const localTabs = await tabStructure();
     const leadStyle = await currentLayer().locator('.project-lead').getAttribute('class');
     await home();
     await review('对方页面交付 · 对方示例项目 · 工作间 up').waitFor();
     const up = page.locator('[data-workspace=up]');
     await up.locator('.wsr-h').click();
     await up.getByRole('button', { name: '对方示例项目', exact: true }).click();
-    assert.deepEqual((await tabStructure()).slice(0, 3), localTabs);
+    assert.deepEqual(await tabStructure(), localTabs);
     assert.equal(await currentLayer().locator('.project-lead').getAttribute('class'), leadStyle);
-    assert.deepEqual(await tabs().allTextContents(), ['待处理4', '任务3', 'Agent3', '成果2']);
+    assert.deepEqual(await tabs().allTextContents(), ['待处理4', '任务3', '成果2']);
     await tab('成果').click();
     const artifacts = currentLayer().getByRole('tabpanel');
     assert.equal(await artifacts.getByText('设计原稿 · v1', { exact: true }).count(), 1);
@@ -2390,8 +2398,6 @@ try {
     await tab('任务').click();
     assert.deepEqual(await currentLayer().locator('.item .body .xs').allTextContents(), ['待验收', '待决定', '待验收']);
     assert.doesNotMatch(await currentLayer().innerText(), /ready|working/);
-    await tab('Agent').click();
-    assert.equal(await currentLayer().locator('.acol').count(), 3);
     await tab('待处理').click();
     const check = currentLayer().getByRole('checkbox', { name: /选择验收 · 对方页面交付/ });
     await page.evaluate(() => {
@@ -2740,8 +2746,6 @@ try {
     await page.getByText(/agent 状态暂时读不到/).waitFor();
     await project();
     assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 1);
-    await page.getByRole('tab', { name: 'Agent', exact: true }).click();
-    assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 1);
     await page.getByRole('tab', { name: '任务', exact: true }).click();
     await page.getByRole('button', { name: '页面交付', exact: true }).click();
     assert.equal(await currentLayer().getByText('agent 状态暂时读不到', { exact: true }).count(), 1);
@@ -2800,7 +2804,7 @@ try {
     assert.equal(await page.locator('[data-project=p1]').isVisible(), true);
   });
   await setup();
-  await test('keyboard tabs, escape navigation, focus, long input retention', async () => { await project(); const tasks = page.getByRole('tab', { name: '任务', exact: true }); await tasks.focus(); await page.keyboard.press('ArrowRight'); assert.equal(await page.getByRole('tab', { name: 'Agent', exact: true }).getAttribute('aria-selected'), 'true'); await page.keyboard.press('Escape'); await page.getByRole('heading', { name: '组织', exact: true }).waitFor(); await page.locator('[data-workspace=off] .wsr-h').focus(); await page.keyboard.press('Enter'); assert.equal(await page.locator('[data-workspace=off] .wsr-h').getAttribute('aria-expanded'), 'true'); });
+  await test('keyboard tabs, escape navigation, focus, long input retention', async () => { await project(); const tasks = page.getByRole('tab', { name: '任务', exact: true }); await tasks.focus(); await page.keyboard.press('ArrowRight'); assert.equal(await page.getByRole('tab', { name: '成果', exact: true }).getAttribute('aria-selected'), 'true'); await page.keyboard.press('Escape'); await page.getByRole('heading', { name: '组织', exact: true }).waitFor(); await page.locator('[data-workspace=off] .wsr-h').focus(); await page.keyboard.press('Enter'); assert.equal(await page.locator('[data-workspace=off] .wsr-h').getAttribute('aria-expanded'), 'true'); });
   await test('editing retains focus and long input during refresh', async () => {
     await page.getByRole('button', { name: '＋ 连接', exact: true }).click();
     await page.getByRole('button', { name: '高级', exact: true }).click();

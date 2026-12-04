@@ -2,7 +2,7 @@ import type {} from 'orca/frame'
 import type { ArchivePage, ProjectArtifactRef } from './protocol'
 import { previewArtifact } from './artifact-preview'
 import { artifactKind, artifactKindLabels } from './artifact-kind'
-import { artifactTitle, latestArtifacts } from './artifact-versions.mjs'
+import { artifactTitle, latestArtifacts, latestTaskArtifacts } from './artifact-versions.mjs'
 import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
 import type { Acceptance, AgentSession, Artifact, Attention, MainTakeover, Overview, Project, ProjectLead, ProjectWorkspace, WorkspaceBinding } from './model'
 import type { ProjectLeadSwitch, SetupPreview, WorkspaceSwitchChoice } from './protocol'
@@ -247,8 +247,8 @@ function check(label: string, checked: boolean, change: (v: boolean) => void, op
 }
 const tabOf = (id: string) => tabsOf[id] ?? 'inbox'
 type ProjectTab = { count: number; body: () => any }
-function projectTabs(projectId: string, views: Partial<Record<'inbox' | 'tasks' | 'artifacts' | 'agents' | 'messages', ProjectTab>>) {
-  const names = { inbox: '待处理', tasks: '任务', artifacts: '成果', agents: 'Agent', messages: '消息' }
+function projectTabs(projectId: string, views: Partial<Record<'inbox' | 'tasks' | 'artifacts', ProjectTab>>) {
+  const names = { inbox: '待处理', tasks: '任务', artifacts: '成果' }
   const entries = Object.entries(views) as [keyof typeof names, ProjectTab][]
   const [selected, view] = entries.find(([id]) => id === tabOf(projectId)) ?? entries[0]
   return [tabButtons('项目页面', entries.map(([id, { count }]) => ({ id, name: names[id], count })), selected, id => { closeArtifactMenu(); tabsOf[projectId] = id; remember(); render() }),
@@ -579,7 +579,7 @@ function agentColumns<T extends AgentActivity>(list: T[], projectName: (a: T) =>
   }))
 }
 const agentStatusText = () => live.at || !readingAgents ? 'agent 状态暂时读不到' : '正在读取 agent 状态…'
-const agentsPage = (id?: string) => live.ok ? [agentColumns(projectAgents(id), a => all.projects.find(p => p.ref.id === a.projectId)?.ref.name || '其他项目'), live.truncated ? small('agent 状态未全部读取') : null] : small(agentStatusText())
+const agentsPage = () => live.ok ? [agentColumns(projectAgents(), a => all.projects.find(p => p.ref.id === a.projectId)?.ref.name || '其他项目'), live.truncated ? small('agent 状态未全部读取') : null] : small(agentStatusText())
 function agentNeedContent(id?: string) {
   if (!live.ok) return small(agentStatusText())
   const agent = live.agents.find(a => agentInboxKey(a.id) === id)
@@ -1370,13 +1370,12 @@ function taskList(tasks: { id?: string; title: string; state: keyof typeof label
   return tasks.length ? tasks.map((t, i) => keyed(item(t.title, [labels[t.state], t.updatedAt && relative(t.updatedAt)].filter(Boolean).join(' · '), t.open), t.id ?? String(i))) : small('还没有任务')
 }
 function artifactTab(projectId: string, tasks: { id: string; title: string; artifacts: Artifact[]; updatedAt?: string }[], projectUpdatedAt?: string, revision?: number): ProjectTab {
-  const latest = latestArtifacts(tasks)
+  const latest = latestTaskArtifacts(tasks)
   return { count: latest.length, body: () => {
     if (!latest.length) return small('还没有成果')
-    return latest.map(({ artifact, tasks: owners }) => {
-      const [task] = owners
+    return latest.map(([task, artifact]) => {
       const source = artifact.registeredAt ? '登记' : task.updatedAt ? '任务更新' : '项目更新'
-      const summary = Array.from(owners, t => t.title).join('、') + ' · ' + source + ' ' + relative(artifact.registeredAt || task.updatedAt || projectUpdatedAt)
+      const summary = task.title + ' · ' + source + ' ' + relative(artifact.registeredAt || task.updatedAt || projectUpdatedAt)
       const key = JSON.stringify([projectId, task.id, artifact.id])
       const confirm = form.expiring === key
       const controls = revision === undefined ? null : confirm ? row(button('确认标为过期', () => act(async () => {
@@ -1423,7 +1422,7 @@ function projectPage() {
       return artifactEntry(button(title, () => openArtifact(p.ref.id, t.id, a, archive?.end), 'sm'), p.ref.id, t.id, a, archive?.end)
     })
     const workers = projectAgents(p.ref.id).filter(a => a.taskId === t.id)
-    const messages = archive ? [] : p.events.filter(e => t.sourceIds.includes(e.id) || e.taskId === t.id)
+    const messages = archive ? [] : p.events.filter(e => e.text && (t.sourceIds.includes(e.id) || e.taskId === t.id))
     const historyRow = (title: string, h: Acceptance['history'][number], result: string, item: Pick<FeedbackTarget, 'itemId' | 'kind'>, noteLabel?: string) => {
       const summary = small([title, result, h.source, h.at && new Date(h.at).toLocaleString(), !noteLabel && h.note].filter(Boolean).join(' · '))
       const note = noteLabel && h.note ? el('p', { class: 'any' }, `${noteLabel}：${h.note}`) : null
@@ -1470,7 +1469,7 @@ function projectPage() {
   return [waiting ?? projectLeadRow('主会话', projectLead?.session?.online === 'online' ? 'ok' : '', p.runId ? leadDescription(projectLead, '主会话') : undefined,
       p.runId ? openMain : unboundActions()),
     waiting ? null : pendingLead(projectLead?.takeover), reason ? callout(reason) : null,
-    !live.ok && tabOf(p.ref.id) !== 'agents' ? small(agentStatusText()) : null,
+    !live.ok ? small(agentStatusText()) : null,
     projectTabs(p.ref.id, {
       inbox: { count: projectCount(p.ref.id), body: () => {
         if (emptyUnbound) return waiting ? null : card(el('p', {}, '这个项目还没有主会话'), unboundActions())
@@ -1478,13 +1477,7 @@ function projectPage() {
       } },
       tasks: { count: p.tasks.length, body: () => [listTasks(p.tasks), p.archive?.taskCount ?
         button(`更早的 ${p.archive.taskCount} 项已归档`, () => go({ kind: 'archive', projectId: p.ref.id, end: p.archive?.end }), 'text sm') : null] },
-      agents: { count: projectAgents(p.ref.id).length, body: () => agentsPage(p.ref.id) },
-      artifacts: artifactTab(p.ref.id, p.tasks, p.updatedAt, p.ref.hostId === 'local' ? p.revision : undefined),
-      messages: { count: p.deliveries.length + p.events.length, body: () => [
-          p.deliveries.length ? section('通知', p.deliveries.map(d => card(d.subject, small(d.state === 'uncertain' ? '待核对，不会自动重发' : d.state === 'sent' ? '已通知' : '待通知'), small(d.error || ''),
-            d.state === 'pending' ? button('发送通知', () => act(async () => { await req('project.deliver', { projectId: p.ref.id, deliveryId: d.id }); await refresh() })) : null))) : null,
-          p.events.length ? section('来源消息', p.events.map(e => card(e.text))) : null,
-          !p.deliveries.length && !p.events.length ? small('没有消息') : null] }
+      artifacts: artifactTab(p.ref.id, p.tasks, p.updatedAt, p.ref.hostId === 'local' ? p.revision : undefined)
     })]
 }
 function sharingFields(p: LinksSnapshot['peers'][number], suggestion?: Sharing) {
@@ -1530,14 +1523,12 @@ function peerPage() {
         if (t.acceptance.length) addReadOnly('review', i, t.title, t.acceptance)
       }
     })
-    const note = activityNote(pr.activity)
     const readOnly = !pr.feedback && (report.feedbackTruncated ? '待处理内容超过同步上限，本项目暂时只读' : '对方未开放代为处理')
     const lead = mainAgentInfo(report.mainAgent)
     return [projectLeadRow('主 agent', lead.tone, lead.title), small(`来自「${p.name}」，${pr.feedback ? '可代为处理' : '只读'}`),
       projectTabs(key, {
         inbox: { count: rows.length, body: () => [readOnly ? small(readOnly) : null, inbox(key, rows)] },
         tasks: { count: pr.tasks?.length ?? 0, body: () => taskList(pr.tasks ?? []) },
-        agents: { count: agents.length, body: () => [pr.activity ? agentColumns(agents, () => pr.name) : null, note ? small(note) : null] },
         ...(pr.feedback?.tasks.some(t => t.artifacts.length) && { artifacts: artifactTab(key, pr.feedback.tasks, pr.updatedAt) })
       })]
   }

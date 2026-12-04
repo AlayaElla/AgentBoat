@@ -434,7 +434,8 @@ test('notification delivery does not invalidate the version used to submit feedb
   try {
     const { revision } = (await worker.request('workspace.overview')).projects[0]
     await c.flush('p1')
-    assert.equal((await c.store.get('p1')).deliveries[0].state, 'sent')
+    assert.deepEqual((await c.store.get('p1')).deliveries[0], { id: 'earlier-notice', subject: '', body: '', state: 'sent',
+      targetRunId: 'run_project', requestId: 'sent' })
     const input = { projectId: 'p1', revision, requestId: 'accept', items: [
       { taskId: deliverable.id, kind: 'acceptance' as const, itemId: 'page-check', itemRevision: 1, result: 'passed' }
     ] }
@@ -1189,6 +1190,35 @@ function projectStorage(project: ReturnType<typeof fresh>): ConstructorParameter
   return { get: async k => values.get(k), set: async (k, v) => { values.set(k, structuredClone(v)) },
     keys: async () => [...values.keys()], delete: async k => { values.delete(k) } }
 }
+
+test('stored duplicate copies are removed without changing acceptance IDs, undecided sends or project revision', async () => {
+  const project = fresh(refs[0])
+  submitTask(project, deliverable)
+  const task = project.tasks[0], original = task.artifacts[0]
+  task.artifacts.push({ ...original, id: 'duplicate' }, { ...original, id: 'latest-copy' }, { ...original, id: 'unique', url: 'https://example.com/other' })
+  task.artifactOrder = ['archived-id', ...task.artifacts.map(a => a.id)]
+  const source = { id: 'handled', source: 'workspace-agent', sourceId: 'source', threadId: 'thread', chatId: '',
+    senderId: 'run_workspace', text: '原文由 Orca 保留', receivedAt: task.submittedAt!, taskId: task.id,
+    nativeMail: { runId: 'run_project', messageId: 'msg_retained' } }
+  task.sourceIds = [source.id]
+  project.events = [source, { ...source, id: 'unassigned', taskId: undefined }, { ...source, id: 'unknown', nativeMail: { runId: 'run_project' } }]
+  project.deliveries = [{ id: 'sent', state: 'sent', subject: '已送达', body: '副本', requestId: 'reply' },
+    { id: 'unassigned', state: 'sent', subject: '仍需匹配', body: '原文' },
+    { id: 'unknown', state: 'uncertain', subject: '待确认', body: '原文' }]
+  const storage = projectStorage(project)
+  let writes = 0
+  const store = new ProjectStore({ ...storage, set: async (key, value) => { writes++; await storage.set(key, value) } })
+  assert.equal(await store.trimCopies('p1'), true)
+  const saved = await store.get('p1')
+  assert.equal(saved.revision, project.revision)
+  assert.deepEqual(saved.tasks[0].acceptance, task.acceptance)
+  assert.deepEqual(saved.tasks[0].artifacts.map(a => a.id), [original.id, 'latest-copy', 'unique'])
+  assert.deepEqual(saved.tasks[0].artifactOrder, ['archived-id', original.id, 'latest-copy', 'unique'])
+  assert.deepEqual(saved.events, [{ ...source, text: '' }, ...project.events.slice(1)])
+  assert.deepEqual(saved.deliveries, [{ ...project.deliveries[0], body: '', subject: '' }, ...project.deliveries.slice(1)])
+  assert.equal(await store.trimCopies('p1'), false)
+  assert.equal(writes, 1)
+})
 
 test('failed export never deletes or alters a project', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'agentboat-export-failure-')), blocked = path.join(directory, 'file')

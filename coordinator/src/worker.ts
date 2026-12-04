@@ -12,7 +12,7 @@ import { takeoverActive, waitingForProjectLead, actingMain, workspaceBackupInFli
 import type { ProjectLeadRequest } from './protocol'
 import { FeishuSources, notifyFeishu, verifyFeishuDecision, type MessageTransport } from './feishu'
 import { OrcaRuntime, defaultExecutable, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
-import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, resetBackup, retainRecent, receiveEvent, recordSource, submitTask, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
+import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, resetBackup, retainRecent, receiveEvent, recordSource, submitTask, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice, trimSentCopy } from './store'
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash, linkMessageHistory } from './link-messages'
 import { feedbackAttachment, feedbackBytes, fileType, LinkFiles } from './link-files'
@@ -724,6 +724,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
               const d = p.deliveries.find(x => x.id === delivery.id)!
               d.state = 'sent'; if ('requestId' in receipt && receipt.requestId) d.requestId = receipt.requestId
               if ('messageId' in receipt && d.external) d.external.messageId = receipt.messageId
+              trimSentCopy(d, p.events.find(event => event.id === d.id))
             }, undefined, options)
           } catch {
             await store.mutate(id, undefined, p => {
@@ -1599,12 +1600,15 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     clearTimeout(refreshMain)
     schedulePoll(activityInterval)
     const { refs, error } = await availableProjects(), current = error ? [] : (await store.all()).filter(p => refs.some(ref => ref.id === p.ref.id))
+    let trimmed = false
     for (const p of current) {
+      if (await store.trimCopies(p.ref.id).catch(error => { orca.log(`项目副本清理失败：${String(error)}`); return false })) trimmed = true
       if (needsLeadCompaction(p) || p.takeover?.state === 'sending' || p.deliveries.some(x => x.state === 'sending')) await store.mutate(p.ref.id, undefined, p => {
         recoverTakeover(p.takeover)
         for (const d of p.deliveries.filter(x => x.state === 'sending')) { d.state = 'uncertain'; d.error = '插件重启前通知结果待核对' }
       })
     }
+    if (trimmed) projectChanged('')
     if ((await store.messaging()).deliveries.some(d => d.state === 'sending')) await store.mutateMessaging(m => { for (const d of m.deliveries) if (d.state === 'sending') { d.state = 'uncertain'; d.error = '重启前发送结果待核对' } })
     await syncSources()
     for (const entry of (await store.messaging()).inbox.filter(x => x.state === 'pending')) await processMessage(entry.event.id)
