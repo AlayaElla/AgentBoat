@@ -1,11 +1,12 @@
 import { Client, EventDispatcher, LoggerLevel, WSClient } from '@larksuiteoapi/node-sdk'
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import { lookup } from 'node:dns'
 import { isIP } from 'node:net'
 import type { Project, SourceEvent, ConnectionState, Delivery, Task } from './model'
-import { artifactUrl, fail, fingerprint, workspaceNotices } from './store'
+import { fail, fingerprint, workspaceNotices } from './store'
+import { readContainedArtifact } from './link-files'
 
 const imageLimit = 10 * 1024 * 1024
 export function publicImageAddress(address: string): boolean {
@@ -46,13 +47,7 @@ async function imageBytes(url: string, root?: string): Promise<Buffer> {
     return downloadImage(url)
   }
   if (!root) fail('图片缺少项目路径')
-  const base = await realpath(root), file = await realpath(url)
-  artifactUrl(file, base)
-  const info = await stat(file)
-  if (!info.isFile() || info.size > imageLimit) fail('图片文件不可用或超过 10 MB')
-  const bytes = await readFile(file)
-  if (bytes.length > imageLimit) fail('图片超过 10 MB')
-  return bytes
+  return readContainedArtifact(await realpath(root), await realpath(url), imageLimit)
 }
 
 export interface MessageTransport {
@@ -81,12 +76,8 @@ export function verifyFeishuDecision(project: Project, reminder: Delivery) {
   const task = project.tasks.find(t => t.id === target.taskId)
   const decision = task?.decisions.find(d => d.id === target.itemId)
   if (!task || !decision || decision.answer !== undefined) return // Let feedback report closed or missing items.
-  const current = decisionPresentation(task, decision)
-  const matches = target.presentation !== undefined ? target.presentation === current.version
-    // An earlier package saved the full task artifact snapshot and the notice time, but no presentation fingerprint.
-    : decision.presentationRevision === undefined && (reminder.createdAt ?? 0) > Date.parse(decision.presentedAt ?? task.submittedAt ?? task.updatedAt) &&
-      current.artifacts.every(a => reminder.external?.artifacts?.some(b => a.id === b.id && a.label === b.label && a.url === b.url && a.version === b.version))
-  if (!matches) fail('这条飞书提醒已过期或版本无法核对，请回复最新提醒，或在 App 的「等你处理」中回答当前决定。')
+  if (target.presentation !== decisionPresentation(task, decision).version)
+    fail('这条飞书提醒已过期或版本无法核对，请回复最新提醒，或在 App 的「等你处理」中回答当前决定。')
 }
 
 export function notifyFeishu(before: Project, after: Project, config: import('./model').FeishuConfig): void {

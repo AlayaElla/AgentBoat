@@ -147,6 +147,7 @@ test('main → mock Hermes → result → main preserves context, polls durable 
     const send = { operation: 'send' as const, runId: 'run_mock', requestId: 'send-1', contextId: 'ctx-daily', text: '模拟查资料' }
     await b.handle(send); await b.tick(); await b.tick()
     assert.equal(sends, 1); assert.equal(polls, 1); assert.equal(notices.length, 1); assert.ok(notices[0].body.includes('模拟查资料结果'))
+    assert.equal((await b.snapshot()).entries.find(e => e.id === send.requestId)?.task.artifacts, undefined)
     await b.handle(send); await b.tick(); assert.equal(sends, 1); assert.equal(notices.length, 1)
     await assert.rejects(() => b.handle({ ...send, text: '换内容' }))
     await b.handle({ ...send, requestId: 'send-2' }); await b.tick(); await b.tick()

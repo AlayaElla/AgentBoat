@@ -96,7 +96,7 @@ rmdir skills/agentboat-hermes
 
 卡片、消息和任务查询都要求 `Authorization: Bearer …`。拒绝浏览器 Origin、错误令牌、非文字附件、过大请求。无 CORS、流式接口或推送回调；不宣称支持这些能力。
 
-入站任务先持久化在连接独立的 `workspace.a2a:<connectionId>`，带来源消息编号和 contextId，作为“来自外部连接「Hermes」”通知已绑定主 Run。未绑定时保留 pending，绑定后递交。主 agent 不会立即回复：`returnImmediately:true` 返回 submitted task，调用方用 GetTask 查询；默认阻塞直到主 agent 回应。客户端断开不会删除任务。主 agent 的 connection-reply 将回复以唯一消息编号写入 history/artifact，并完成原任务；之后 Hermes 可读回。相同 messageId、相同内容返回同一任务，不重复记录/通知；同编号不同内容被拒绝。
+入站任务先持久化在连接独立的 `workspace.a2a:<connectionId>`，带来源消息编号和 contextId，作为“来自外部连接「Hermes」”通知已绑定主 Run。未绑定时保留 pending，绑定后递交。主 agent 不会立即回复：`returnImmediately:true` 返回 submitted task，调用方用 GetTask 查询；默认阻塞直到主 agent 回应。客户端断开不会删除任务。主 agent 的 connection-reply 完成原任务，回复可用 GetTask 查询。去重窗口内同消息编号及内容返回原任务，同编号不同内容被拒绝。出站结果在交付主 Run 后移除连接内的正文副本。
 
 ```text
 node coordinator/scripts/client.mjs connections

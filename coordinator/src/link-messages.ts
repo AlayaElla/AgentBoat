@@ -16,7 +16,7 @@ export interface MessageExchange {
 }
 type State = 'pending' | 'delivered' | 'received' | 'failed'
 type Message = {
-  peerId: string; requestId: string; hash: string; at: string; state: State; text?: string; preview?: string
+  peerId: string; requestId: string; hash: string; at: string; state: State; text?: string
   files?: LinkFile[]; spool?: string; fileError?: FileError
 }
 
@@ -52,7 +52,7 @@ export class LinkMessages {
       const count = recent.get(m.peerId) ?? 0
       if (count >= linkMessageHistory) return false
       delete m.text
-      delete m.preview
+      Reflect.deleteProperty(m, 'preview')
       recent.set(m.peerId, count + 1)
       return true
     }).reverse()
@@ -65,7 +65,7 @@ export class LinkMessages {
   async summarize(records: Message[], peerId: string) {
     const own = records.filter(m => m.peerId === peerId)
     const recent = own.slice(-maxRecent).reverse().map(m => ({
-      requestId: m.requestId, preview: m.preview ?? preview(m.text), at: m.at, state: m.state as State | 'receiving',
+      requestId: m.requestId, preview: m.state === 'pending' ? preview(m.text) : '', at: m.at, state: m.state as State | 'receiving',
       ...(m.files ? { files: m.files.map((f, i) => ({ name: f.name, size: f.size, type: f.type, transferred: m.state === 'pending' ? this.progress.get(peerId)?.get(m.requestId)?.[i] ?? 0 : m.fileError ? 0 : f.size })) } : {}),
       ...(m.fileError ? { fileError: fileErrorText[m.fileError] } : {})
     }))

@@ -1,6 +1,6 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, truncate, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { testCoordinator as createCoordinator } from './test-runtime'
 import { FeishuSources, normalizeFeishu, publicImageAddress, type MessageTransport } from './feishu'
@@ -174,28 +174,28 @@ test('Feishu answers only the current decision presentation, including when the 
   } finally { f.coordinator.stop(); await f.worker.deactivate() }
 })
 
-test('Feishu accepts a provably current legacy reminder and rejects an unprovable receipt', async () => {
+test('Feishu requires matching presentation proof even when reminder time and artifacts match', async () => {
   const f = await fixture(false)
   const artifact = deliverable.artifacts[0]
   try {
     await f.submit({ id: 'choose', title: '选择方向', goal: '确认方向', phase: 'working', artifacts: [artifact], decisions: [
-      { id: 'proved', question: '可核对？', options: ['是'], artifactIds: [artifact.id] },
-      { id: 'unproved', question: '无法核对？', options: ['否'], artifactIds: [artifact.id] }
+      { id: 'missing', question: '缺少凭证？', options: ['是'], artifactIds: [artifact.id] },
+      { id: 'mismatch', question: '凭证不同？', options: ['否'], artifactIds: [artifact.id] }
     ] }, 'initial')
     const reminders = await f.coordinator.store.mutate('p1', undefined, p => {
       for (const d of p.tasks[0].decisions) delete d.presentationRevision
       for (const delivery of p.deliveries) {
         const target = delivery.external?.target
         if (!target) continue
-        delete target.presentation
-        if (target.itemId === 'proved') delivery.createdAt = Date.parse(p.tasks[0].decisions[0].presentedAt!) + 1
-        else delete delivery.createdAt
+        if (target.itemId === 'missing') delete target.presentation
+        else target.presentation = 'different-presentation'
+        delivery.createdAt = Date.parse(p.tasks[0].decisions[0].presentedAt!) + 1
       }
     })
-    for (const id of ['proved', 'unproved']) await f.ingest(event(id, '1', reminders.deliveries.find(d => d.external?.target?.itemId === id)?.external?.messageId))
+    for (const id of ['missing', 'mismatch']) await f.ingest(event(id, '1', reminders.deliveries.find(d => d.external?.target?.itemId === id)?.external?.messageId))
     assert.match(f.sends.at(-1)!.body, /版本无法核对/)
-    const [proved, unproved] = (await f.coordinator.store.get('p1')).tasks[0].decisions
-    assert.deepEqual([proved.answer, proved.history.length, unproved.answer, unproved.history.length], ['是', 1, undefined, 0])
+    const decisions = (await f.coordinator.store.get('p1')).tasks[0].decisions
+    assert.deepEqual(decisions.map(d => [d.answer, d.history.length]), [[undefined, 0], [undefined, 0]])
   } finally { f.coordinator.stop(); await f.worker.deactivate() }
 })
 
@@ -267,6 +267,15 @@ test('Feishu API adapter posts inline local images, hides file paths, and replie
   ;(remote as any).clients = (source as any).clients
   await remote.send({ ...d, external: { ...d.external!, artifacts: [{ id: 'remote', label: '网络图片', version: 'v1', url: 'https://example.com/image.png' }] } })
   assert.ok(calls[2].data.content.includes('img_demo'))
+  const nested = path.join(dir, 'nested')
+  await mkdir(nested)
+  await source.send({ ...d, external: { ...d.external!, root: nested, artifacts: [d.external!.artifacts![0]] } })
+  assert.ok(calls[3].data.content.includes('图片未能上传'))
+  assert.equal(calls[3].data.content.includes('img_demo'), false)
+  await truncate(file, 10 * 1024 * 1024 + 1)
+  await source.send({ ...d, external: { ...d.external!, artifacts: [d.external!.artifacts![0]] } })
+  assert.ok(calls[4].data.content.includes('图片未能上传'))
+  assert.equal(calls[4].data.content.includes('img_demo'), false)
 })
 
 test('image download rejects local and reserved networks', () => {
