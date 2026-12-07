@@ -38,6 +38,7 @@ export interface TaskSubmission extends Pick<Task, 'id' | 'phase' | 'submittedAt
 export interface SourceEvent {
   id: string; source: string; sourceId: string; threadId: string; chatId: string
   senderId: string; text: string; receivedAt: string; taskId?: string
+  textRef?: string
   replyToIds?: string[]
   ownerDecision?: { messageId: string; taskId: string; itemId: string }
   worker?: { runId: string; taskId: string; dispatchId: string; projectTaskId: string }

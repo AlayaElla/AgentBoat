@@ -863,7 +863,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (event && mail && !mail.messageId) {
       let receipt: { messageId?: string; requestId?: string } | undefined
       try {
-        const delivery = sourceDelivery(written, event)
+        const delivery = sourceDelivery(written, event.textRef ? await store.archive.readSource(written, event) : event)
         receipt = native ? await runtime.send(mail.runId, delivery, true) : await runtime.nativeReceipt?.(mail.runId, delivery)
       } catch (error) {
         const requestId = (error as { requestId?: string })?.requestId
@@ -1120,7 +1120,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         fail('对方未传来完整的反馈附件')
       if (files.length) recorded = { ...recorded, items: recorded.items.map((item: Record<string, any>) =>
         item.attachments === undefined ? item : { ...item, attachments: item.attachments.map(feedbackAttachment) }) }
-      feedback(p, recorded, source, event)
+      const sourceText = event?.textRef ? (await store.archive.readSource(p, event)).text : event?.text
+      feedback(p, recorded, source, event, sourceText)
       for (const { target, file } of files) {
         const bytes = wire ? feedbackBytes(wire[file.id], file.size) : await linkFiles.stagedFeedback(target, file)
         await linkFiles.saveFeedback(target, file, bytes)
@@ -1185,8 +1186,23 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   }
   orca.panels.handle('project.agent.read', async input => {
     const id = text(input.projectId, '项目编号', 200)
-    if (input.taskId === undefined && input.full === true) return snapshot(id)
+    if (input.sourceId !== undefined && input.taskId !== undefined) fail('请选择一个来源编号或任务编号')
+    if (input.sourceId === undefined && input.taskId === undefined && input.full === true) {
+      const result = await snapshot(id)
+      if (result.project?.events.some(event => event.textRef)) {
+        const project = result.project
+        project.events = await Promise.all(project.events.map(event => store.archive.readSource(project, event)))
+      }
+      return result
+    }
     const { ref, project, runtimeError } = await projectRecord(id)
+    if (input.sourceId !== undefined) {
+      const sourceId = text(input.sourceId, '来源编号', 512)
+      await store.archive.restore(project, '', [sourceId])
+      const event = project.events.find(e => e.id === sourceId)
+      if (!event) fail(`项目 ${id} 中找不到来源 ${sourceId}。`)
+      return { source: await store.archive.readSource(project, event) }
+    }
     if (input.taskId === undefined) {
       const inventory = !runtimeError && lastInventory && Date.now() - lastInventory.at < activityInterval * 2 ? lastInventory.inventory : undefined
       return projectRead({ ...project, ref }, await projectLeadView(project, inventory), runtimeError)
@@ -1217,7 +1233,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
           body: `项目「${p.ref.name}」的主会话已换成「${takeoverSession.title || takeoverSession.handle}」。你不再是主会话。请停止派活，把进行中的情况交给新主会话。`, state: 'pending' })
         for (const event of p.events.filter(e => e.worker && !e.taskId)) {
           if (!p.deliveries.some(d => (d.id === event.id || d.id.startsWith(event.id + ':')) && d.state === 'pending' && !d.targetRunId))
-            p.deliveries.push(workerFeedbackNotice(p, event, `${event.id}:${t.id}`))
+            p.deliveries.push(workerFeedbackNotice(p, event.textRef ? await store.archive.readSource(p, event) : event, `${event.id}:${t.id}`))
         }
         delete p.backup
         p.mainSession = takeoverSession

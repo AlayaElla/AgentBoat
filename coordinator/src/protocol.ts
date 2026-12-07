@@ -47,7 +47,7 @@ declare module 'orca' {
     'project.openArtifact': { input: ProjectArtifactRef & { connectionId?: string }; output: { opened: boolean } }
     'project.openArtifactFolder': { input: ProjectArtifactRef; output: { opened: boolean } }
     'project.bind': { input: { operation: 'bind'; projectId: string; revision: number; requestId: string; runId: string; caller?: string; currentRunId?: string; token?: string }; output: Snapshot }
-    'project.agent.read': { input: { projectId: string; taskId?: string; full?: boolean }; output: import('./cli-projection.mjs').ProjectRead | import('./cli-projection.mjs').TaskRead | Snapshot }
+    'project.agent.read': { input: { projectId: string; taskId?: string; sourceId?: string; full?: boolean }; output: import('./cli-projection.mjs').ProjectRead | import('./cli-projection.mjs').TaskRead | Snapshot | { source: import('./model').SourceEvent } }
     'project.agent.submit': { input: { operation: 'submit'; projectId: string; revision: number; requestId: string; runId?: string; caller?: string; task: unknown }; output: {
       project: Pick<Project, 'ref' | 'revision' | 'runId' | 'requests'>; submitted: import('./model').TaskSubmission
     } }

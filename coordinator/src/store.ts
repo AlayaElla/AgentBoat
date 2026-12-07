@@ -5,7 +5,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import type { StorageApi } from 'orca'
 import { isDeepStrictEqual } from 'node:util'
 import type { Delivery } from './model'
-import { ProjectArchive } from './project-archive'
+import { ProjectArchive, sourceTextRef } from './project-archive'
 import { currentArtifactIds } from './artifact-versions.mjs'
 import { projectRoleEntries, workspaceRoleEntries } from './role-registry'
 import type { FeedbackAttachment, FeedbackTarget } from './feedback-drafts'
@@ -111,13 +111,17 @@ function savedAttachments(p: Project) {
     })))
 }
 
-function keepCurrentProject(p: Project, reserveNativeReceipt: boolean) {
+function keepCurrentProject(p: Project) {
+  const retired: SourceEvent[] = []
   const tasks = new Map(p.tasks.map(t => [t.id, t])), sources = new Map(p.events.map(e => [e.id, e]))
   const sent = new Set(p.deliveries.filter(d => d.state === 'sent').map(d => d.id))
   for (const e of p.events) {
     const task = e.taskId && tasks.get(e.taskId)
     if (task && task.sourceIds.includes(e.id) && (e.nativeMail ? e.nativeMail.messageId : sent.has(e.id)) &&
-      Date.parse(task.submittedAt ?? '') >= Date.parse(e.receivedAt)) e.text = ''
+      Date.parse(task.submittedAt ?? '') >= Date.parse(e.receivedAt)) {
+      if (e.textRef) retired.push({ ...e })
+      e.text = ''; delete e.textRef
+    }
   }
   p.deliveries = p.deliveries.filter(d => {
     if (d.state !== 'sent') return true
@@ -148,8 +152,7 @@ function keepCurrentProject(p: Project, reserveNativeReceipt: boolean) {
     }
   }
   p.requests = retainRecent(p.requests, p.requests, 128, r => proofs.has(r.id))
-  const size = Buffer.byteLength(JSON.stringify(p)), limit = 200_000 - (reserveNativeReceipt ? 1024 : 0)
-  if (size > limit) fail(`当前项目记录 ${size} 字节，超过 ${limit} 字节上限。请缩短任务正文或合并在用事项。原记录已保留`)
+  return retired
 }
 
 export class ProjectStore {
@@ -166,9 +169,11 @@ export class ProjectStore {
       await mkdir(this.exportDirectory, { recursive: true })
       // The filename never contains input; an exclusive, flushed export must succeed before deletion.
       const exportPath = path.join(this.exportDirectory, `project-${fingerprint(id).slice(0, 24)}-${randomUUID()}.json`)
-      await writeFile(exportPath, JSON.stringify(project, null, 2) + '\n', { flag: 'wx', flush: true })
+      const events = await Promise.all(project.events.map(event => this.archive.readSource(project, event)))
+      await writeFile(exportPath, JSON.stringify({ ...project, events }, null, 2) + '\n', { flag: 'wx', flush: true })
       await absent()
       await this.storage.delete(`project:${id}`)
+      for (const event of project.events) if (event.textRef) await this.archive.retireSource(project, event).catch(() => {})
       this.archive.forget(project)
       await this.updateRoles?.()
       return exportPath
@@ -320,8 +325,42 @@ export class ProjectStore {
         project.updatedAt = new Date().toISOString()
       }
       if (request) project.requests.push({ id: request.id, fingerprint: hash!, ...(request.submission && { submission: request.submission }) })
-      keepCurrentProject(project, options.reserveNativeReceipt === true)
-      await this.storage.set(`project:${id}`, project as any)
+      const retired = keepCurrentProject(project)
+      const limit = 200_000 - (options.reserveNativeReceipt ? 1024 : 0)
+      let size = Buffer.byteLength(JSON.stringify(project))
+      const sources: { event: SourceEvent; text: string }[] = []
+      if (size > limit) {
+        for (const event of project.events) {
+          if (event.textRef || event.text.length < 256) continue
+          const text = event.text
+          event.text = text.slice(0, 120)
+          event.textRef = sourceTextRef(text)
+          sources.push({ event, text })
+        }
+        size = Buffer.byteLength(JSON.stringify(project))
+        if (size > limit) fail(`当前项目记录 ${size} 字节，超过 ${limit} 字节上限。本次未写入，原记录已保留`)
+        try { await this.archive.saveSources(project, sources) }
+        catch {
+          for (const { event } of sources) await this.archive.retireSource(project, event).catch(() => {})
+          fail('来源正文保存失败。本次未写入，原记录已保留')
+        }
+      }
+      // A persisted reference only becomes visible after its source file is written.
+      const key = `project:${id}`
+      try { await this.storage.set(key, project as any) }
+      catch (error) {
+        if (sources.length) {
+          // A lost acknowledgement can follow a successful commit.
+          const saved = await this.storage.get(key).catch(() => undefined) as Project | undefined
+          if (saved?.ref?.id === id && Array.isArray(saved.events)) {
+            const refs = new Map(saved.events.map(event => [event.id, event.textRef]))
+            for (const { event } of sources) if (refs.get(event.id) !== event.textRef)
+              await this.archive.retireSource(project, event).catch(() => {})
+          }
+        }
+        throw error
+      }
+      for (const event of retired) await this.archive.retireSource(project, event).catch(() => {})
       if (attachments?.length) {
         const retained = new Set(savedAttachments(project).map(fingerprint))
         for (const entry of attachments) if (!retained.has(fingerprint(entry))) {
@@ -479,20 +518,20 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
 }
 
 export interface FeedbackItem { taskId: string; kind: 'acceptance' | 'decision' | 'blocked'; itemId: string; itemRevision?: number; presentationRevision?: number; reviewTotal?: number; fingerprint?: string; result?: string; answer?: string; note?: string; attachments?: FeedbackAttachment[] }
-export function feedback(project: Project, raw: unknown, source?: string, event?: SourceEvent): void {
+export function feedback(project: Project, raw: unknown, source?: string, event?: SourceEvent, sourceText = event?.text): void {
   const items = object(raw).items
   const sourceTask = event?.worker?.projectTaskId ?? event?.ownerDecision?.taskId
   if (event && (!Array.isArray(items) || items.some(item => item?.taskId !== sourceTask || (event.ownerDecision
     ? item.kind !== 'decision' || item.itemId !== event.ownerDecision.itemId
     : item.kind !== 'decision' && (item.kind !== 'acceptance' || item.result !== 'changes_requested'))))) fail('请只代录来源对应任务的明确意见')
-  applyFeedback(project, project.tasks, items, source, false, event)
+  applyFeedback(project, project.tasks, items, source, false, event, sourceText)
   if (event) {
     const task = project.tasks.find(t => t.id === sourceTask)!
     event.taskId = task.id
     task.sourceIds.push(event.id)
   }
 }
-function applyFeedback(project: Project, tasks: Task[], items: unknown, source?: string, withdrawal = false, event?: SourceEvent): void {
+function applyFeedback(project: Project, tasks: Task[], items: unknown, source?: string, withdrawal = false, event?: SourceEvent, sourceText?: string): void {
   if (!Array.isArray(items) || items.length > 100) fail('反馈条目格式不正确')
   if (!items.length) fail('请至少提交一条反馈')
   const seen = new Set<string>()
@@ -507,7 +546,7 @@ function applyFeedback(project: Project, tasks: Task[], items: unknown, source?:
       if (!task) fail('任务不属于当前项目')
       if (!withdrawal && task.phase === 'paused') fail('任务已暂停')
       if (input.attachments !== undefined && input.kind !== 'acceptance' && input.kind !== 'decision') fail('附件只能随决定或验收反馈提交')
-      const note = event?.text ?? (typeof input.note === 'string' ? input.note.trim().slice(0, 8000) : '')
+      const note = sourceText ?? (typeof input.note === 'string' ? input.note.trim().slice(0, 8000) : '')
       const discarded = input.result === 'discarded'
       if (input.kind === 'blocked') {
         const current = blockedRevision(task)

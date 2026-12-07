@@ -18,9 +18,10 @@ if (feedbackFile && (process.argv.length !== 8 && !decisionFile || !/^[1-9]\d*$/
 // Internal callers pass handler data on stdin. The workspace hook excludes option-prefixed commands.
 const internal = operation === '--workspace-request' && ['project.settings', 'project.lead'].includes(argument) && !flag;
 const brief = operation === 'overview' && argument === '--brief';
-const readOptions = operation === 'read' ? parseArgs({ args: process.argv.slice(4), options: { full: { type: 'boolean' }, task: { type: 'string' } } }).values : {};
+const readOptions = operation === 'read' ? parseArgs({ args: process.argv.slice(4), options: { full: { type: 'boolean' }, task: { type: 'string' }, source: { type: 'string' } } }).values : {};
 if (operation === 'overview' && (argument && !brief || flag)) throw new Error('用法：node client.mjs overview [--brief]');
-if (operation === 'read' && (!argument || argument.startsWith('--') || readOptions.task === '')) throw new Error('用法：node client.mjs read <projectId> [--task <taskId>] [--full]');
+if (operation === 'read' && (!argument || argument.startsWith('--') || readOptions.task === '' || readOptions.source === '' || (readOptions.task && readOptions.source)))
+  throw new Error('用法：node client.mjs read <projectId> [--task <taskId> | --source <sourceId>] [--full]');
 const leadBind = operation === 'project-lead-bind', leadSwitch = operation === 'project-lead-switch';
 const leadActions = ['lead-take', 'lead-ready', 'lead-handoff', 'lead-resume'];
 const leadAction = leadActions.includes(operation);
@@ -35,7 +36,7 @@ function readInput(file) {
   return JSON.parse(raw.replace(/^\uFEFF/, ''));
 }
 const input = internal ? readInput(0) : leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
-  ? { projectId: argument, taskId: readOptions.task, full: !!readOptions.full }
+  ? { projectId: argument, taskId: readOptions.task, ...(readOptions.source && { sourceId: readOptions.source }), full: !!readOptions.full }
   : replyDecision ? { projectId: argument, taskId: flag, decisionId: taskId }
   : feedbackFile ? { projectId: argument, taskId: flag, itemId: taskId, itemRevision: Number(extra), attachmentId: process.argv[7], ...(decisionFile && { kind: 'decision' }) }
   : operation === 'project-lead' ? { projectId: argument }

@@ -1344,9 +1344,39 @@ test('storage failure and oversized current state preserve the committed record'
     const storage = projectStorage(p), store = new ProjectStore(storage, dir)
     const failure = new ProjectStore({ ...storage, set: async () => { throw Error('storage offline') } }, dir)
     await assert.rejects(() => failure.mutate('p1', 0, p => { p.tasks[0].progress = '未确认' }), /storage offline/)
-    await assert.rejects(() => store.mutate('p1', 0, p => { p.tasks[0].progress = 'x'.repeat(200_000) }), /超过 200000 字节上限/)
+    await assert.rejects(() => store.mutate('p1', 0, p => { p.tasks[0].progress = 'x'.repeat(200_000) }), /超过 200000 字节上限.*本次未写入/)
     assert.deepEqual(await store.get('p1'), p)
     assert.deepEqual(await readdir(dir), [])
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('split source text survives a lost acknowledgement and retires only after the original message is accounted for', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-current-source-'))
+  try {
+    const p = fresh(refs[0]); submitTask(p, deliverable)
+    const storage = projectStorage(p), store = new ProjectStore(storage, dir)
+    const sources = Array.from({ length: 20 }, (_, i) => ({ id: `source-${i}`, source: 'workspace-agent', sourceId: `message-${i}`,
+      threadId: 'thread', chatId: '', senderId: 'run_owner', receivedAt: '2000-01-01', text: '项目上下文'.repeat(1200) + i }))
+    const request = { id: 'with-sources', input: { ids: sources.map(e => e.id) } }
+    const add = (record: typeof p) => { record.events.push(...structuredClone(sources)) }
+    const offline = new ProjectStore({ ...storage, set: async () => { throw Error('offline') } }, dir)
+    await assert.rejects(() => offline.mutate('p1', 0, add, request), /offline/)
+    assert.deepEqual(await readdir(dir), [])
+    assert.deepEqual(await store.get('p1'), p)
+    const lost = new ProjectStore({ ...storage, set: async (key, value) => { await storage.set(key, value); throw Error('ack lost') } }, dir)
+    await assert.rejects(() => lost.mutate('p1', 0, add, request), /ack lost/)
+    const saved = await store.mutate('p1', 0, () => { throw Error('replay must not write') }, request)
+    assert.equal(saved.revision, 1)
+    assert.deepEqual(await store.archive.readSource(saved, saved.events[0]), sources[0])
+    await store.mutate('p1', 1, row => {
+      row.events[0].taskId = deliverable.id
+      row.events[0].nativeMail = { runId: 'run_target', messageId: 'msg_delivered' }
+      row.tasks[0].sourceIds.push(sources[0].id)
+    })
+    const latest = await store.get('p1')
+    assert.equal(latest.events[0].text, '')
+    assert.equal((await readdir(dir)).length, sources.length - 1)
+    assert.deepEqual(await store.archive.readSource(latest, latest.events[1]), sources[1])
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 

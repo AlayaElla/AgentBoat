@@ -20,6 +20,7 @@
 - `overview --brief`：日常核对待办，返回 `{attention,questions,reports,projects:[{id,name,counts,revision,bound}]}`。questions 和 reports 是供管理员核对的项目 Run 邮件，插件先提醒项目主会话，再按超时情况提醒工作间主 agent。全量总览另有项目目录、执行记录数（agents）和连接设置。
 - `read <projectId>` 返回项目摘要。project 含 Orca 当前 ref、revision、runId、roles、任务状态、待验收／待决定编号，以及未关联消息的前 120 个字符。lead 给出当前主备绑定。加 `--full` 读取完整项目，省略归档游标。
 - `read <projectId> --task <taskId>` 返回 `{projectId,revision,task}`，含最新反馈、验收和决定引用的成果，以及最近的成果与执行记录。加 `--full` 读取该任务的完整可用记录。已有归档仍可按原任务编号读取，返回 `archiveStatus: "已归档"`。任务不存在时返回错误。
+- `read <projectId> --source <sourceId>` 按来源编号返回 `{source}`，含仍需保留的原文、线程和发件身份。已结清并由 Orca 保留原文的转话，凭回执中的消息编号回 Orca 核对。
 - `project-lead <projectId>`：项目的主会话（`binding`）、主备启动偏好（`leadAgents`）、待接管状态和在线目标会话。
 - `main-read`：工作间主 agent 的绑定；`main-targets`：可接管的在线会话。
 - `connections`、`connection-read <名字>`、`connection-check <名字>`（只做无害查询）。
@@ -86,7 +87,7 @@
 
 - 项目主会话收到明确返修时，`read <projectId> --task <taskId>` 核对原任务、验收编号及原 `itemRevision`。用原版本的 `changes_requested` 先写反馈，留验收编号给返修后的 `submit`。直接收到时在反馈顶层填 `"ownerSource":{"messageId":"本会话可核对的消息编号或时间"}`，条目 `note` 填用户原话。
 - 执行者在自己的在途 Orca 聊天里直接收到用户消息时，用 `orca orchestration worker-read --dispatch <dispatchId> --source transcript --json --full` 找到该条消息的 `id`。调用 `worker-feedback <input.json>`，文件内容为 `{"projectId":"…","projectTaskId":"…","taskId":"Orca Task","dispatchId":"Orca Dispatch","sourceId":"转录中的用户消息 ID"}`。插件核对派工身份、项目任务和 Orca 保存的输入者，从会话原记录读取原话并通知当前项目主会话。当前支持本机 Orca 结构化聊天的完整文本消息。终端转录、来源缺失或任务未关联时，把缺项告知主会话，请用户在那里指明。回执的 `pending` 表示原话已入账，`uncertain` 表示通知结果待核对。重试保持输入原样。
-- 项目主会话收到执行者反馈通知后，按来源编号在 `read <projectId> --full` 核对原话、会话、时间和派工。只代录自己确认的原验收版本，在反馈顶层填 `"ownerSource":{"eventId":"worker-user:…"}`。反馈保留原话和来源，旧消息不能覆盖发布于它之后的版本。未送审或独立新要求用 `submit` 更新相应任务，带上 `sourceIds`。
+- 项目主会话收到执行者反馈通知后，用 `read <projectId> --source <sourceId>` 核对原话、会话、时间和派工。只代录自己确认的原验收版本，在反馈顶层填 `"ownerSource":{"eventId":"worker-user:…"}`。反馈保留原话和来源，旧消息不能覆盖发布于它之后的版本。未送审或独立新要求用 `submit` 更新相应任务，带上 `sourceIds`。
 - 一次代录使用一个稳定的 `requestId` 和读到的项目 `revision`。回执不明时核对原事项和来源，用同一文件重试。确认版本冲突后重新核对关联和原验收版本，再用新读取的项目版本提交。
 
 ## 工作间主 agent
