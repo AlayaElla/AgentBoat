@@ -118,9 +118,23 @@ function savedAttachments(p: Project) {
 }
 
 const executionRetentionMs = 24 * 3600_000
-function taskTimestamp(t: Task) {
+type SettledMarks = { repliedAt?: string; locatedAt?: string }
+export function markDecisionReplied(decision: Task['decisions'][number], at: string) {
+  ;(decision as Task['decisions'][number] & SettledMarks).repliedAt = at
+}
+export function markItemLocated(item: Acceptance | Task['decisions'][number], at: string) {
+  ;(item as (Acceptance | Task['decisions'][number]) & SettledMarks).locatedAt = at
+}
+export function taskTimestamp(t: Task) {
   const u = Date.parse(t.updatedAt || ''), s = Date.parse(t.submittedAt || '')
   return Math.max(Number.isFinite(u) ? u : 0, Number.isFinite(s) ? s : 0)
+}
+const hasUnsentFeedbackDelivery = (p: Project, taskId: string) => p.deliveries.some(d =>
+  d.state !== 'sent' && !d.external && !d.control && !d.noticeKeys && d.body.includes(`[项目 ${p.ref.id} / 任务 ${taskId}]`))
+export function isCompletedTaskPinned(p: Project, t: Task) {
+  return hasUnsentFeedbackDelivery(p, t.id) ||
+    t.acceptance.some(a => a.status === 'passed' && !!a.history.at(-1)?.attachments?.length) ||
+    t.decisions.some(d => d.answer !== undefined && (!!d.history.at(-1)?.attachments?.length || !!d.orcaQuestions?.length))
 }
 
 function keepCurrentProject(p: Project) {
@@ -128,32 +142,26 @@ function keepCurrentProject(p: Project) {
   const now = Date.now()
   Reflect.deleteProperty(p, 'archive')
 
-  const initialTasks = new Map(p.tasks.map(t => [t.id, t])), initialSources = new Map(p.events.map(e => [e.id, e]))
-  p.deliveries = p.deliveries.filter(d => {
-    if (d.state !== 'sent') return true
-    if (d.control) return awaitingLeadControl(p.backup, d.control)
-    const target = d.external?.target
-    if (target) {
-      const task = initialTasks.get(target.taskId)
-      return target.kind === 'decision' ? task?.decisions.some(i => i.id === target.itemId && i.answer === undefined)
-        : task?.acceptance.some(i => i.id === target.itemId && i.revision === target.itemRevision && i.status === 'pending')
-    }
-    const event = initialSources.get(d.id)
-    return !!event && !event.taskId
-  })
-
-  const hasUnsentFeedbackDelivery = (taskId: string) => p.deliveries.some(d =>
-    d.state !== 'sent' && !d.external && !d.control && !d.noticeKeys && d.body.includes(`[项目 ${p.ref.id} / 任务 ${taskId}]`))
-
   for (const task of p.tasks) {
     Reflect.deleteProperty(task, 'artifactOrder')
-    const unsentFeedback = hasUnsentFeedbackDelivery(task.id)
+    const unsentFeedback = hasUnsentFeedbackDelivery(p, task.id)
     const submittedAt = Date.parse(task.submittedAt ?? '')
-    const keepSettled = (hasAttachments: boolean, hasOrcaQuestions: boolean, feedbackAt: number) => {
+    const keepSettled = (hasAttachments: boolean, hasOrcaQuestions: boolean, feedbackAt: number, marks: SettledMarks) => {
       if (unsentFeedback) return true
       if (!hasAttachments && !hasOrcaQuestions) return false
-      const leadSubmittedAfter = Number.isFinite(submittedAt) && (!Number.isFinite(feedbackAt) || submittedAt > feedbackAt)
-      return !leadSubmittedAfter
+      const repliedAt = Date.parse(marks.repliedAt ?? '')
+      const locatedAt = Date.parse(marks.locatedAt ?? '')
+      if (hasOrcaQuestions) {
+        if (!Number.isFinite(repliedAt)) return true
+        if (!Number.isFinite(submittedAt) || submittedAt <= repliedAt) return true
+      }
+      if (hasAttachments) {
+        const watermark = Number.isFinite(locatedAt)
+          ? Math.max(Number.isFinite(feedbackAt) ? feedbackAt : 0, locatedAt)
+          : feedbackAt
+        if (!Number.isFinite(submittedAt) || (Number.isFinite(watermark) && submittedAt <= watermark)) return true
+      }
+      return !Number.isFinite(submittedAt) || (Number.isFinite(feedbackAt) && submittedAt <= feedbackAt)
     }
     task.acceptance = task.acceptance.filter(item => {
       Reflect.deleteProperty(item, 'archivedHistory')
@@ -161,7 +169,7 @@ function keepCurrentProject(p: Project) {
       if (item.status === 'discarded') return false
       if (item.status === 'passed') {
         const latest = item.history.at(-1)
-        return keepSettled(!!latest?.attachments?.length, false, Date.parse(latest?.at ?? ''))
+        return keepSettled(!!latest?.attachments?.length, false, Date.parse(latest?.at ?? ''), item as Acceptance & SettledMarks)
       }
       return true
     })
@@ -172,11 +180,11 @@ function keepCurrentProject(p: Project) {
       if (item.answer === null) {
         if (!hasQuestions) return false
         const latest = item.history.at(-1)
-        return keepSettled(false, true, Date.parse(latest?.at ?? ''))
+        return keepSettled(false, true, Date.parse(latest?.at ?? ''), item as Task['decisions'][number] & SettledMarks)
       }
       if (item.answer !== undefined) {
         const latest = item.history.at(-1)
-        return keepSettled(!!latest?.attachments?.length, hasQuestions, Date.parse(latest?.at ?? ''))
+        return keepSettled(!!latest?.attachments?.length, hasQuestions, Date.parse(latest?.at ?? ''), item as Task['decisions'][number] & SettledMarks)
       }
       return true
     })
@@ -186,7 +194,7 @@ function keepCurrentProject(p: Project) {
   const completed = p.tasks
     .filter(t => taskState(t) === 'completed')
     .sort((a, b) => taskTimestamp(a) - taskTimestamp(b) || (a.updatedAt || '').localeCompare(b.updatedAt || ''))
-  p.tasks = retainRecent(p.tasks, completed, 1)
+  p.tasks = retainRecent(p.tasks, completed, 1, t => isCompletedTaskPinned(p, t))
 
   const keptTasks = new Map(p.tasks.map(t => [t.id, t]))
   const activeTaskIds = new Set(p.tasks.filter(t => taskState(t) !== 'completed').map(t => t.id))
@@ -229,7 +237,7 @@ function keepCurrentProject(p: Project) {
       continue
     }
     const accounted = !unsent && task.sourceIds.includes(e.id) &&
-      Number.isFinite(Date.parse(task.submittedAt ?? '')) && Date.parse(task.submittedAt!) >= Date.parse(e.receivedAt)
+      Number.isFinite(Date.parse(task.submittedAt ?? '')) && Date.parse(task.submittedAt!) > Date.parse(e.receivedAt)
     if (accounted) {
       if (e.textRef) retired.push({ ...e })
       e.text = ''; delete e.textRef
@@ -247,24 +255,38 @@ function keepCurrentProject(p: Project) {
     if (task.sourceIds.length) task.sourceIds = task.sourceIds.filter(id => keptEventIds.has(id))
   }
 
+  const settledFeishuTargets: Delivery[] = []
   p.deliveries = p.deliveries.filter(d => {
     if (d.state !== 'sent') return true
     if (d.control) return awaitingLeadControl(p.backup, d.control)
     const target = d.external?.target
     if (target) {
       const task = keptTasks.get(target.taskId)
-      return target.kind === 'decision' ? task?.decisions.some(i => i.id === target.itemId && i.answer === undefined)
-        : task?.acceptance.some(i => i.id === target.itemId && i.revision === target.itemRevision && i.status === 'pending')
+      const active = target.kind === 'decision'
+        ? !!task?.decisions.some(i => i.id === target.itemId && i.answer === undefined)
+        : !!task?.acceptance.some(i => i.id === target.itemId && i.revision === target.itemRevision && i.status === 'pending')
+      if (active) return true
+      const { channel, appId, chatId, messageId } = d.external!
+      d.body = ''; d.subject = ''; delete d.error; delete d.requestId
+      d.external = { channel, appId, chatId, ...(messageId ? { messageId } : {}), target }
+      settledFeishuTargets.push(d)
+      return true
     }
     const event = p.events.find(e => e.id === d.id)
-    return !!event && !event.taskId
+    if (!event || event.taskId) return false
+    if (d.body) {
+      d.receiptHash ??= fingerprint(d.body)
+      d.body = ''
+    }
+    return true
   })
-
-  for (const r of p.requests) {
-    if (r.submission && !keptTasks.has(r.submission.id)) delete r.submission
+  if (settledFeishuTargets.length > 16) {
+    p.deliveries = retainRecent(p.deliveries, settledFeishuTargets, 16)
   }
+
   // A delivery without a caller revision needs its original fingerprint even after a later task write.
-  const proofs = new Set(p.events.filter(e => e.source === 'workspace-agent').map(e => e.sourceId))
+  const proofs = new Set(p.events.flatMap(e =>
+    e.source === 'workspace-agent' ? [e.sourceId] : e.source === 'worker-user' ? [e.id] : []))
   const seen = new Set<string>()
   for (const r of p.requests.slice().reverse()) {
     if (!r.submission || !activeTaskIds.has(r.submission.id)) continue
@@ -272,7 +294,12 @@ function keepCurrentProject(p: Project) {
       if (!seen.has(key)) { seen.add(key); proofs.add(r.id) }
     }
   }
-  p.requests = retainRecent(p.requests, p.requests, 32, r => proofs.has(r.id))
+  const withSubmission = p.requests.filter(r => r.submission)
+  const lightweight = p.requests.filter(r => !r.submission)
+  p.requests = retainRecent(
+    retainRecent(p.requests, withSubmission, 32, r => proofs.has(r.id)),
+    lightweight, 64, r => proofs.has(r.id)
+  )
   return retired
 }
 
@@ -324,11 +351,18 @@ export class ProjectStore {
         d.body = ''; d.subject = ''; delete d.error
       }
       m.inbox = retainRecent(m.inbox, finished, 16)
-      // Retained inbox rows still need their routing and reply receipts; keep link-message traffic isolated from unrelated receipts.
+      // Retained inbox rows still need their routing and reply receipts; keep link-message, runNotice and setup-hooks isolated.
       const pinned = new Set(m.inbox.flatMap(entry => [entry.event.id, replyFor(entry)?.id]))
+      const latestSetupHooks = sent.filter(d => d.id.startsWith('setup-hooks:')).at(-1)?.id
+      if (latestSetupHooks) pinned.add(latestSetupHooks)
       const sentLink = sent.filter(d => d.linkMessageHash)
-      const sentOther = sent.filter(d => !d.linkMessageHash)
-      m.deliveries = retainRecent(retainRecent(m.deliveries, sentLink, 16, d => pinned.has(d.id)), sentOther, 16, d => pinned.has(d.id))
+      const sentRunNotice = sent.filter(d => !d.linkMessageHash && d.runNotice)
+      const sentOther = sent.filter(d => !d.linkMessageHash && !d.runNotice)
+      const isPinned = (d: Delivery) => pinned.has(d.id)
+      m.deliveries = retainRecent(
+        retainRecent(retainRecent(m.deliveries, sentLink, 16, isPinned), sentRunNotice, 64, isPinned),
+        sentOther, 16, isPinned
+      )
       if (Buffer.byteLength(JSON.stringify(m)) > 200_000) fail('工作间消息记录已达容量上限；原记录已保留')
       await this.storage.set('workspace.messaging', m as any)
       return m
@@ -458,11 +492,21 @@ export class ProjectStore {
       const sources: { event: SourceEvent; text: string }[] = []
       if (size > limit) {
         for (const event of project.events) {
-          if (event.textRef || event.text.length < 256) continue
-          const text = event.text
-          event.text = text.slice(0, 120)
-          event.textRef = sourceTextRef(text)
-          sources.push({ event, text })
+          if (!event.textRef && event.text.length >= 256) {
+            const text = event.text
+            event.text = text.slice(0, 120)
+            event.textRef = sourceTextRef(text)
+            sources.push({ event, text })
+          }
+          if (event.textRef) {
+            for (const d of project.deliveries) {
+              if (!d.body || d.external || d.control || d.noticeKeys) continue
+              if (d.id === event.id || (event.worker && d.id.startsWith(event.id + ':'))) {
+                d.receiptHash ??= fingerprint(d.body)
+                d.body = ''
+              }
+            }
+          }
         }
         size = Buffer.byteLength(JSON.stringify(project))
         if (size > limit) fail(`当前项目记录 ${size} 字节，超过 ${limit} 字节上限。本次未写入，原记录已保留`)
@@ -531,7 +575,16 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   task.goal = text(input.goal === undefined ? old?.goal : input.goal, '任务目标', 16000)
   task.progress = typeof input.progress === 'string' ? input.progress.slice(0, 16000) : task.progress
   task.phase = phase
-  const prevFeedbackAt = Math.max(0, ...[...task.acceptance, ...task.decisions].map(i => Date.parse(i.history.at(-1)?.at ?? '') || 0))
+  const bookkeepingOnly = !!old && old.phase === phase && Object.keys(input).every(key => ['id', 'phase', 'progress', 'executions'].includes(key))
+  const prevFeedbackAt = Math.max(
+    0,
+    ...[...task.acceptance, ...task.decisions].flatMap(i => [
+      Date.parse(i.history.at(-1)?.at ?? '') || 0,
+      Date.parse((i as SettledMarks).repliedAt ?? '') || 0,
+      Date.parse((i as SettledMarks).locatedAt ?? '') || 0
+    ]),
+    ...project.events.filter(e => e.taskId === task.id).map(e => Date.parse(e.receivedAt) || 0)
+  )
   const submittedAt = new Date(Math.max(Date.now(), prevFeedbackAt + 1)).toISOString()
   const artifacts = list(input.artifacts ?? [], '成果')
   const expirations = new Map<string, string | undefined>()
@@ -588,6 +641,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     if (artifactIds.some(id => task.artifacts.find(x => x.id === id)?.expired)) fail('验收项不能关联已过期的成果')
     const item: Acceptance = { ...previous, id: aid, ...fields, revision: (previous?.revision ?? 0) + 1, status: 'pending',
       history: [], fingerprint: af, submittedAt }
+    delete (item as Acceptance & SettledMarks).locatedAt
     if (previous) task.acceptance[task.acceptance.indexOf(previous)] = item
     else task.acceptance.push(item)
   }
@@ -639,7 +693,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     fail('有待答复的原 Orca 决定，请保持任务可答复')
   if (phase === 'completed' && taskState({ ...task, phase: 'ready' }) !== 'completed') fail('仍有待决定、待验收或需修改的事项，不能标记为完成')
   task.updatedAt = submittedAt
-  task.submittedAt = task.updatedAt
+  if (!bookkeepingOnly || !Number.isFinite(Date.parse(task.submittedAt ?? ''))) task.submittedAt = submittedAt
   if (old) project.tasks[project.tasks.indexOf(old)] = task
   else project.tasks.push(task)
 }
@@ -707,7 +761,7 @@ function applyFeedback(project: Project, tasks: Task[], items: unknown, source?:
     } catch (e) { return fail(`第 ${index + 1} 条（${input.taskId || '?'} / ${input.itemId || '?'}）：${e instanceof Error ? e.message : '反馈不正确'}`) }
   })
   const maxSubmittedAt = Math.max(0, ...validated.map(v => Date.parse(v.task.submittedAt ?? '') || 0))
-  const at = atOverride ?? new Date(Math.max(Date.now(), maxSubmittedAt)).toISOString()
+  const at = atOverride ?? new Date(Math.max(Date.now(), maxSubmittedAt + 1)).toISOString()
   for (const v of validated) {
     v.task.updatedAt = at
     if (!v.item) {

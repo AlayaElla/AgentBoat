@@ -312,9 +312,35 @@ test('A2A compacts completed payloads and keeps exact deduplication, failures st
     assert.equal(retained.length, butlerHistory + 2)
     assert.deepEqual(retained.slice(0, 3).map(e => e.id), ['first', 'second', 'closed-9'])
     assert.equal(retained.at(-1)?.id, 'closed-24')
-    assert.equal(retained.slice(2, -1).every(e => e.task.artifacts === undefined), true)
-    assert.equal(retained.at(-1)?.task.artifacts?.[0].parts[0].text, '答复正文-24')
+    assert.deepEqual(retained.slice(2).map(e => e.task.artifacts?.[0].parts[0].text), Array.from({ length: butlerHistory }, (_, i) => '答复正文-' + (i + 9)))
+    // When payload reaches >=150KB, only the oldest finished incoming artifacts are stripped first to get back under 150KB.
+    const big = f.storage.get('workspace.a2a:butler')
+    for (let i = 2; i < big.entries.length; i++) {
+      big.entries[i].task.artifacts = [{ artifactId: 'big-' + i, parts: [{ text: 'a'.repeat(12000) }] }]
+    }
+    await f.b.handle({ operation: 'save', revision: big.revision, enabled: false, port: 0, url: big.url })
+    const trimmed = (await f.b.snapshot()).entries
+    assert.equal(trimmed[2].task.artifacts, undefined)
+    assert.equal(trimmed.at(-1)?.task.artifacts?.[0].parts[0].text.length, 12000)
+    assert.ok(Buffer.byteLength(JSON.stringify(f.storage.get('workspace.a2a:butler'))) < 150000)
   } finally { f.b.stop() }
+})
+
+test('concurrent incoming A2A replies retain both task artifacts for GetTask', async () => {
+  const { b } = await instance()
+  try {
+    const t1 = (await rpc(b, 'SendMessage', params('concurrent-1', '第一个问题'))).body.result.task
+    const t2 = (await rpc(b, 'SendMessage', params('concurrent-2', '第二个问题'))).body.result.task
+    await b.tick()
+    await b.handle({ operation: 'reply', runId: 'run_mock', id: t1.id, requestId: 'reply-c1', text: '第一个完整答复' })
+    await b.handle({ operation: 'reply', runId: 'run_mock', id: t2.id, requestId: 'reply-c2', text: '第二个完整答复' })
+    const res1 = (await rpc(b, 'GetTask', { id: t1.id })).body.result
+    const res2 = (await rpc(b, 'GetTask', { id: t2.id })).body.result
+    assert.equal(res1.status.state, 'TASK_STATE_COMPLETED')
+    assert.equal(res1.artifacts?.[0].parts[0].text, '第一个完整答复')
+    assert.equal(res2.status.state, 'TASK_STATE_COMPLETED')
+    assert.equal(res2.artifacts?.[0].parts[0].text, '第二个完整答复')
+  } finally { b.stop() }
 })
 
 test('A2A rejected storage writes never replace credentials', async () => {
