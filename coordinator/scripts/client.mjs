@@ -14,8 +14,6 @@ const feedbackFile = operation === 'feedback-file';
 const decisionFile = feedbackFile && process.argv.length === 9 && process.argv[8] === '--decision';
 if (feedbackFile && (process.argv.length !== 8 && !decisionFile || !/^[1-9]\d*$/.test(extra ?? '')))
   throw new Error('用法：feedback-file <项目编号> <任务编号> <事项编号> <版本> <附件编号> [--decision]');
-// Internal callers pass handler data on stdin. The workspace hook excludes option-prefixed commands.
-const internal = operation === '--workspace-request' && ['project.settings', 'project.lead'].includes(argument) && !flag;
 const brief = operation === 'overview' && argument === '--brief';
 const readOptions = operation === 'read' ? parseArgs({ args: process.argv.slice(4), options: { full: { type: 'boolean' }, task: { type: 'string' }, source: { type: 'string' } } }).values : {};
 if (operation === 'overview' && (argument && !brief || flag)) throw new Error('用法：node client.mjs overview [--brief]');
@@ -25,7 +23,7 @@ const leadBind = operation === 'project-lead-bind', leadSwitch = operation === '
 const leadActions = ['lead-take', 'lead-ready', 'lead-handoff', 'lead-resume'];
 const leadAction = leadActions.includes(operation);
 const allowed = [...leadActions, 'projects', 'overview', 'main-read', 'main-bind', 'project-lead', 'project-lead-switch', 'project-lead-bind', 'message', 'read', 'bind', 'submit', 'feedback', 'feedback-file', 'reply-decision', 'owner-messages', 'worker-feedback', 'feishu-reply', 'links-read', 'links-refresh', 'links-invite', 'links-cancel-invite', 'links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send', 'hide', 'restore', 'delete', 'main-targets', 'connections', 'connection-read', 'connection-check', 'connection-send', 'connection-reply'];
-if (!internal && !allowed.includes(operation)) throw new Error('用法：node client.mjs projects|overview|main-read|main-targets|connections | connection-read|connection-check <名字> | main-bind|project-lead-switch|project-lead-bind|connection-send|connection-reply|links-send < stdin | read|project-lead <projectId> | bind|submit|message|feedback|feishu-reply|hide|restore|delete <input.json>');
+if (!allowed.includes(operation)) throw new Error('用法：node client.mjs projects|overview|main-read|main-targets|connections | connection-read|connection-check <名字> | main-bind|project-lead-switch|project-lead-bind|connection-send|connection-reply|links-send < stdin | read|project-lead <projectId> | bind|submit|message|feedback|feishu-reply|hide|restore|delete <input.json>');
 const caller = process.env.ORCA_AGENT_SESSION_ID ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID}` : process.env.ORCA_TERMINAL_HANDLE;
 const profileEnv = release ? { ...process.env, ORCA_USER_DATA_PATH: activeUserDataPath() } : process.env;
 const currentRun = () => JSON.parse(execFileSync(executable, ['orchestration', 'run-current', '--environment', 'local', '--json', '--full'], { encoding: 'utf8', windowsHide: true, env: profileEnv, timeout: 25000, maxBuffer: 1024 * 1024 }));
@@ -34,14 +32,13 @@ function readInput(file) {
   const raw = readFileSync(file, 'utf8');
   return JSON.parse(raw.replace(/^\uFEFF/, ''));
 }
-const input = internal ? readInput(0) : leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
+const input = leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
   ? { projectId: argument, taskId: readOptions.task, ...(readOptions.source && { sourceId: readOptions.source }), full: !!readOptions.full }
   : replyDecision ? { projectId: argument, taskId: flag, decisionId: taskId }
   : feedbackFile ? { projectId: argument, taskId: flag, itemId: taskId, itemRevision: Number(extra), attachmentId: process.argv[7], ...(decisionFile && { kind: 'decision' }) }
   : operation === 'project-lead' ? { projectId: argument }
   : operation === 'main-targets' || sourceList ? null
   : { ...readInput(operation === 'main-bind' || leadBind || leadSwitch ? 0 : argument), ...(['message', 'feedback', 'worker-feedback', 'feishu-reply', 'project-lead-switch'].includes(operation) ? {} : { operation: operation === 'main-bind' || leadBind ? 'bind' : operation }) };
-if (internal && argument === 'project.lead' && (input.mode !== 'new' || input.startOnly !== true)) throw new Error('此入口仅用于自动启动未绑定的项目主会话');
 if (leadSwitch && !['existing', 'new', 'promote', 'cancel'].includes(input.mode)) throw new Error('请选择 existing、new、promote 或 cancel');
 if (operation === 'main-bind' || leadBind || leadSwitch) {
   if (argument && (operation !== 'main-bind' || argument !== '--check')) throw new Error('请从标准输入传入绑定或切换请求');
@@ -72,6 +69,12 @@ if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile || operation =
 } else if (!delegatedFeedback && ['bind', 'submit', 'feedback', 'hide', 'restore', 'delete'].includes(operation)) {
   delete input.caller;
   if (caller) input.caller = caller;
+  if (operation === 'bind' && !input.runId) {
+    try {
+      const current = currentRun();
+      if (current.ok && current.result?.run?.id) input.runId = current.result.run.id;
+    } catch { /* Missing Run stays diagnosed by the bind handler. */ }
+  }
 }
 if (leadAction && (!caller || !argument || !flag || extra || (operation === 'lead-handoff') !== !!taskId)) throw new Error('请在收到通知的 Orca 会话中执行原命令，交接说明用引号括起');
 const handlers = {
@@ -85,7 +88,7 @@ const handlers = {
   hide: 'project.visibility', restore: 'project.visibility', delete: 'project.delete'
 };
 const maintenance = ['hide', 'restore', 'delete'].includes(operation);
-const handler = internal ? argument : leadAction ? 'lead.control' : operation.startsWith('links-') ? 'workspace.links'
+const handler = leadAction ? 'lead.control' : operation.startsWith('links-') ? 'workspace.links'
   : operation.startsWith('connection-') ? 'workspace.connections' : handlers[operation];
 if (maintenance) { delete input.operation; if (operation !== 'delete') input.hidden = operation === 'hide'; }
 try {
@@ -178,7 +181,7 @@ try {
       submission.decisionQuestionIds = input.task.decisions.map(d => d.orcaQuestionId).filter(id => registered.has(id));
     }
   }
-  if (!internal && success && view) {
+  if (success && view) {
     const project = view.project;
     if (project && ['submit', 'feedback', 'message', 'bind', 'project-lead-bind', 'hide', 'restore'].includes(operation)) {
       const { ref, revision, runId } = project;

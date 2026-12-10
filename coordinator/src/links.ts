@@ -7,7 +7,7 @@ import { networkInterfaces } from 'node:os'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { actingMain, blockedRevision, projectCounts, attention, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, mainStatus, mainAgentStates, taskState, type AgentActivity, type AgentsSnapshot, type MainAgentActivity, type Project, type Task, type WorkspaceBinding } from './model'
-import { fail, fingerprint, object, revision, strings, text, type FeedbackItem } from './store'
+import { fail, fingerprint, object, revision, strings, taskTimestamp, text, type FeedbackItem } from './store'
 import { LinkMessages, type IncomingMessage, type MessageExchange, type WireMessage } from './link-messages'
 import { LinkArtifacts, artifactRef, streamTimeout, type ArtifactExchange, type ArtifactRef } from './link-artifacts'
 import { ArtifactStream } from './artifact-stream'
@@ -141,7 +141,10 @@ export function report(projects: Project[], peer: Sharing, workspaceId: string, 
         const states = p.tasks.map(t => taskState(t))
         let latestCompleted = -1
         for (let i = 0; i < p.tasks.length; i++) {
-          if (states[i] === 'completed' && (latestCompleted < 0 || (p.tasks[i].updatedAt || '').localeCompare(p.tasks[latestCompleted].updatedAt || '') >= 0))
+          if (states[i] === 'completed' && (latestCompleted < 0 ||
+            taskTimestamp(p.tasks[i]) > taskTimestamp(p.tasks[latestCompleted]) ||
+            taskTimestamp(p.tasks[i]) === taskTimestamp(p.tasks[latestCompleted]) &&
+            (p.tasks[i].updatedAt || '').localeCompare(p.tasks[latestCompleted].updatedAt || '') >= 0))
             latestCompleted = i
         }
         tasks = []
@@ -499,8 +502,8 @@ export class WorkspaceLinks {
       this.pollingCatalog = true
       this.catalogDelay = Math.min(this.catalogDelay * 2, catalogPollMax)
       try {
-        const d = await this.data()
-        this.hasPeers = d.peers.length > 0
+        const d = await this.serial(() => this.data())
+        this.syncTimers(d.peers)
         if (!this.running || !this.hasPeers) return
         if (d.peers.some(p => p.state === 'active' && p.scope !== 'none')) await this.checkCatalog!()
       } catch { /* Check the catalog again on the next poll. */ }
@@ -1011,7 +1014,7 @@ export class WorkspaceLinks {
       if (!packet) return
       const order = ++this.reportOrder
       const result = await call(p.endpoint, '/sync', packet, token, signal)
-      if (packet.report) this.sentReportHash.set(p.id, reportHash(packet.report))
+      if (packet.report && !signal?.aborted && generation === this.stopGeneration) this.sentReportHash.set(p.id, reportHash(packet.report))
       const version = id(result.version)
       let reportChanged = false
       const more = await this.serial(async () => {

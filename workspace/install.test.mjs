@@ -280,7 +280,7 @@ test('Node diagnosis and a fresh preview stay read-only', t => {
   }
 });
 
-test('setupEnvironment caches positive node and git probes per environment and supports reset', t => {
+test('setupEnvironment caches positive node and git probes per environment, evicts missing entries, and supports reset', t => {
   const home = mkdtempSync(path.join(os.tmpdir(), 'agentboat-env-cache-'));
   t.after(() => { resetSetupEnvironmentCache(); rmSync(home, { recursive: true, force: true }); });
   resetSetupEnvironmentCache();
@@ -305,6 +305,25 @@ test('setupEnvironment caches positive node and git probes per environment and s
     assert.equal(third.confirmation, first.confirmation);
     assert.ok(probes.length > initialCount, 'resetSetupEnvironmentCache should force fresh probes');
   } finally { spy.mock.restore(); syncBuiltinESMExports(); }
+
+  // Verify stale cache entry is evicted when the cached binary disappears and a broken file is later placed there.
+  const binDir = path.join(home, 'isolated-bin');
+  mkdirSync(binDir, { recursive: true });
+  const fakeNode = path.join(binDir, process.platform === 'win32' ? 'node.exe' : 'node');
+  cpSync(process.execPath, fakeNode);
+  const isolatedEnv = Object.fromEntries(Object.entries(config.env).filter(([k]) => !['PATH', 'PROGRAMFILES', 'LOCALAPPDATA'].includes(k.toUpperCase())));
+  isolatedEnv.PATH = binDir;
+  isolatedEnv.ProgramFiles = path.join(home, 'empty-pf');
+  isolatedEnv.LOCALAPPDATA = path.join(home, 'empty-local');
+  const isolated = { home, env: isolatedEnv };
+  // First preview caches fakeNode (then fails on git, which is expected).
+  assert.match(previewSetup(isolated).error, /Git/);
+  rmSync(fakeNode);
+  // Second preview finds fakeNode gone -> must delete stale cache entry before failing on Node.
+  assert.match(previewSetup(isolated).error, /独立 Node\.js ≥22/);
+  // Placing a non-runnable placeholder at the same path must NOT hit the evicted cache entry.
+  writeFileSync(fakeNode, 'not a valid node binary');
+  assert.match(previewSetup(isolated).error, /独立 Node\.js ≥22/);
 });
 
 test('custom CODEX_HOME accepts only complete Windows or POSIX paths before preview', t => {
@@ -513,6 +532,23 @@ test('preview completes interrupted relinking of old hooks after authenticating 
   }
 });
 
+test('Codex setup cleans legacy owned UserPromptSubmit hooks while preserving foreign ones', t => {
+  const { home, codex, refresh } = refreshFixture(t);
+  const hooksFile = path.join(codex, 'hooks.json');
+  const settings = JSON.parse(readFileSync(hooksFile, 'utf8'));
+  assert.equal(settings.hooks.UserPromptSubmit, undefined);
+  const ownedStop = structuredClone(settings.hooks.Stop[0].hooks[0]);
+  const foreign = { type: 'command', command: 'echo keep-user-prompt' };
+  settings.hooks.UserPromptSubmit = [{ hooks: [foreign, ownedStop] }];
+  writeFileSync(hooksFile, JSON.stringify(settings));
+  assert.equal(refresh(), true);
+  const result = install(home, codex);
+  assert.deepEqual(result.completed, [hooksFile]);
+  const cleaned = JSON.parse(readFileSync(hooksFile, 'utf8'));
+  assert.deepEqual(cleaned.hooks.UserPromptSubmit, [{ hooks: [foreign] }]);
+  assert.equal(refresh(), false);
+});
+
 test('installer renders both skills in a moved repository, links Claude and copies to Antigravity', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'agentboat-install-'));
   try {
@@ -589,7 +625,8 @@ test('installer renders both skills in a moved repository, links Claude and copi
     const codex = readFileSync(codexFile, 'utf8'), codexHooks = JSON.parse(codex);
     assert.equal(codexHooks.description, 'original');
     assert.deepEqual(codexHooks.hooks.Interrupt, []);
-    for (const event of ['SessionStart', 'PreToolUse', 'UserPromptSubmit', 'Stop']) {
+    assert.equal(codexHooks.hooks.UserPromptSubmit, undefined);
+    for (const event of ['SessionStart', 'PreToolUse', 'Stop']) {
       assert.deepEqual(codexHooks.hooks[event].slice(0, -1), existing.hooks[event] ?? []);
       const { command, timeout } = codexHooks.hooks[event].at(-1).hooks[0];
       assert.match(command, /harness\/hook\.mjs['"] --agentboat-role-harness --codex$/);

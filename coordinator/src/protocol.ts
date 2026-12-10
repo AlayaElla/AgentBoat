@@ -7,16 +7,6 @@ export type SetupPreview = { paths: string[]; backupRoot: string; codexHooks: st
 export type WorkspaceSwitchChoice = Omit<LeadSwitch, 'revision'> & { setupConfirmation?: string }
 export type ProjectArtifactRef = import('./link-artifacts').ArtifactRef
 export type ArtifactPreviewInfo = { name: string; type: string; size: number; key: string }
-export type ProjectWriteReceipt = {
-  project: Pick<Project, 'ref' | 'revision' | 'runId'> & { hidden?: boolean }
-  projectId: string; revision: number
-  lead?: { session?: import('./model').AgentSession }
-}
-export type FeishuReplyReceipt = {
-  eventId: string; requestId: string; revision: number
-  state: import('./model').Delivery['state']; error?: string
-  deliveries: Pick<import('./model').Delivery, 'id' | 'state' | 'error'>[]
-}
 declare module 'orca' {
   interface PluginRequests {
     'panel.feedbackState': { input: { change?: import('./feedback-drafts').Delta }; output: import('./feedback-drafts').Sheets }

@@ -356,3 +356,73 @@ test('rejected Feishu saves leave existing credentials unchanged', async () => {
   assert.equal(f.host.data().secrets['feishu:@workspace'], 'original-secret')
   await f.worker.deactivate()
 })
+
+test('messaging.deliveries isolates runNotice (64 cap) and pins latest setup-hooks beyond 16 ordinary sent messages', async () => {
+  const m = { version: 1 as const, revision: 0, feishu: config, inbox: [], deliveries: [] as Delivery[] }
+  const values = new Map<string, any>([['workspace.messaging', m]])
+  const store = new ProjectStore({ get: async k => values.get(k), set: async (k, v) => { values.set(k, structuredClone(v)) }, keys: async () => [...values.keys()], delete: async k => { values.delete(k) } })
+  const saved = await store.mutateMessaging(msg => {
+    msg.deliveries.push({ id: 'setup-hooks:0.1.68', state: 'sent', subject: 'hooks', body: 'update hooks' })
+    msg.deliveries.push({ id: 'orca-mail:project:k1', state: 'sent', subject: '催办', body: 'report', noticeKeys: ['k1'], runNotice: { stage: 'project', projectId: 'p1', runId: 'run_1', attemptedAt: 100 } })
+    msg.deliveries.push({ id: 'orca-mail:workspace:k1', state: 'sent', subject: '升级', body: 'escalate', noticeKeys: ['k1'], runNotice: { stage: 'workspace', projectId: 'p1', runId: 'run_1', attemptedAt: 200 } })
+    for (let i = 0; i < 30; i++) msg.deliveries.push({ id: 'other-' + i, state: 'sent', subject: '普通', body: 'msg-' + i })
+  })
+  assert.ok(saved.deliveries.some(d => d.id === 'setup-hooks:0.1.68'), 'latest setup-hooks must remain pinned')
+  assert.ok(saved.deliveries.some(d => d.id === 'orca-mail:project:k1'), 'runNotice project receipt must survive >16 ordinary deliveries')
+  assert.ok(saved.deliveries.some(d => d.id === 'orca-mail:workspace:k1'), 'runNotice workspace receipt must survive >16 ordinary deliveries')
+  assert.equal(saved.deliveries.filter(d => d.id.startsWith('other-')).length, 16)
+
+  // Adding 70 runNotice entries caps runNotice bucket at 64 while setup-hooks remains pinned.
+  const capped = await store.mutateMessaging(msg => {
+    for (let i = 0; i < 70; i++) msg.deliveries.push({ id: 'orca-mail:project:bulk-' + i, state: 'sent', subject: '催办', body: 'bulk', noticeKeys: ['bulk-' + i], runNotice: { stage: 'project', projectId: 'p1', runId: 'run_1', attemptedAt: 300 + i } })
+  })
+  assert.equal(capped.deliveries.filter(d => d.runNotice).length, 64)
+  assert.ok(capped.deliveries.some(d => d.id === 'setup-hooks:0.1.68'))
+})
+
+test('settled Feishu target reminders keep compact 16-entry receipts for crash-recovery idempotency and accurate duplicate errors', async () => {
+  const f = await fixture(true)
+  try {
+    await f.coordinator.store.mutate('p1', undefined, p => { p.runId = 'run_p1' })
+    await f.submit({ id: 'choose', title: '选择方向', goal: '确认方向', phase: 'working', decisions: [{ id: 'style', question: '选哪个？', options: ['浅色', '深色'] }] }, 'dec-1')
+    const decisionMsgId = f.sends[0] ? (await f.coordinator.store.get('p1')).deliveries.find(d => d.external?.target?.kind === 'decision')!.external!.messageId! : ''
+    assert.ok(decisionMsgId)
+    const replyEvent = event('dec-reply', '2', decisionMsgId)
+    await f.ingest(replyEvent)
+    // Bound project flushed the feedback delivery -> answered decision was pruned from task.decisions,
+    // yet a compact receipt for the settled Feishu reminder remains in p.deliveries.
+    const afterCommit = await f.coordinator.store.get('p1')
+    assert.equal(afterCommit.tasks[0].decisions.length, 0)
+    const compact = afterCommit.deliveries.find(d => d.external?.messageId === decisionMsgId)!
+    assert.ok(compact, 'settled Feishu target reminder must remain in compact receipt window')
+    assert.equal(compact.body, '')
+    assert.equal(compact.external?.artifacts, undefined)
+    assert.equal(compact.external?.target?.itemId, 'style')
+
+    // Simulate crash after store.mutate committed but before mutateMessaging marked inbox done (original event text intact).
+    const sendsBeforeRecovery = f.sends.length
+    await f.coordinator.store.mutateMessaging(m => {
+      const entry = m.inbox.find(x => x.event.id === replyEvent.id)!
+      entry.state = 'pending'
+      entry.event.text = replyEvent.text
+      m.deliveries = m.deliveries.filter(d => d.id !== `response:${replyEvent.id}`)
+    })
+    await f.coordinator.start(); await f.coordinator.flushMailbox()
+    assert.equal(f.sends.length, sendsBeforeRecovery + 1)
+    assert.match(f.sends.at(-1)!.body, /已记录决定/)
+
+    // A brand-new duplicate reply to the already-answered reminder gets an exact closed-item error instead of generic fallback.
+    await f.ingest(event('dec-dup', '1', decisionMsgId))
+    assert.match(f.sends.at(-1)!.body, /问题已回答|已丢弃/)
+
+    // Settled Feishu target receipts cap at 16.
+    const capped = await f.coordinator.store.mutate('p1', undefined, p => {
+      for (let i = 0; i < 20; i++) p.deliveries.push({
+        id: 'feishu:settled-' + i, state: 'sent', subject: 's', body: 'b',
+        external: { channel: 'feishu', appId: 'app_demo', chatId: 'chat_demo', messageId: 'settled_' + i,
+          target: { projectId: 'p1', taskId: 'missing', kind: 'decision', itemId: 'd-' + i, itemRevision: 1, fingerprint: 'f' } }
+      })
+    })
+    assert.equal(capped.deliveries.filter(d => d.external?.target).length, 16)
+  } finally { f.coordinator.stop(); await f.worker.deactivate() }
+})

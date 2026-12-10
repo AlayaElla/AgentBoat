@@ -368,6 +368,7 @@ for (const agent of ['codex', 'antigravity']) test('项目主用探测超时后�
   try {
     await Promise.all([poll(), poll()])
     assert.equal(env.launches.length, 1)
+    assert.ok(env.launches[0].prompt.includes('$orca-project-coordinator'))
     assert.equal(env.launches[0].agent, agent === 'codex' ? 'antigravity' : 'codex')
     assert.deepEqual(env.launches[0].options, {})
     assert.equal(env.controls.length, 0)
@@ -486,9 +487,10 @@ for (const kind of ['原生', '旧队列', '旧提示词队列'] as const) test(
     if (native) assert.equal(delivery, undefined)
     else {
       assert.equal(delivery!.state, 'sent')
-      assert.equal(sent.body, delivery!.body)
+      assert.equal(delivery!.body, '')
+      assert.equal(delivery!.receiptHash, fingerprint(sent.body))
     }
-    const body = kind === '旧提示词队列' ? delivery!.body + '\n\n升级前的项目角色说明' : sent.body
+    const body = kind === '旧提示词队列' ? sent.body + '\n\n升级前的项目角色说明' : sent.body
     const sessionId = 'antigravity_lead'
     const mail = { kind: 'message', role: 'user', blocks: [{ type: 'text', text: `Orca mail\n${body}` }],
       from: { kind: 'agent', orchestration: { message: 'mail-notice', mailbox: `run:${p.runId}`, messages: [{ messageId: 'msg_first', runId: p.runId,

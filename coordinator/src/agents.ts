@@ -45,17 +45,24 @@ export async function readAgents(host: HostApi<'worker'>, read: Read, projects: 
     const workers = new Map<string, any[]>(), agents: LiveAgent[] = []
     const targetsList = local.slice(0, maxAgentWorkspaces)
     const listed = new Array<HostResult<'agents.list'>>(targetsList.length)
+    const fetchController = new AbortController()
+    const fetchSignal = AbortSignal.any([signal, fetchController.signal])
     let nextIndex = 0
     const fetchWorkspace = async () => {
-      while (nextIndex < targetsList.length) {
+      while (!fetchSignal.aborted && nextIndex < targetsList.length) {
         const index = nextIndex++
         const w = targetsList[index]
         const project = visible.get(projectKey('local', w.projectId!))
-        signal.throwIfAborted()
-        listed[index] = await host.call('agents.list', { workspaceId: w.id }, { signal }).catch(error => {
-          if (w === mainWorkspace && !project) return { agents: [] }
+        fetchSignal.throwIfAborted()
+        try {
+          listed[index] = await host.call('agents.list', { workspaceId: w.id }, { signal: fetchSignal }).catch(error => {
+            if (w === mainWorkspace && !project && !fetchSignal.aborted) return { agents: [] }
+            throw error
+          })
+        } catch (error) {
+          fetchController.abort(error)
           throw error
-        })
+        }
       }
     }
     await Promise.all(Array.from({ length: Math.min(8, targetsList.length) }, fetchWorkspace))

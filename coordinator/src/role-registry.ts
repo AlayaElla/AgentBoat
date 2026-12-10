@@ -9,8 +9,6 @@ export const roleReminder = {
   project: '先读 $orca-project-coordinator，按已绑定角色处理项目请求。核对当前会话、原 Run 和 Task，保留用户原话，派工、回报和验收沿用原任务及事项。禁用 Computer Use 及其他真实桌面、窗口或键鼠操控工具。'
 }
 
-export const projectDeliveryBody = (body: string) => `${body}\n\n${roleReminder.project}`
-
 type Role = { bot?: boolean; standby?: boolean; role: 'workspace-main'; directory: string } | { standby?: boolean; role: 'project-lead'; projectId: string; runId: string; agent?: string }
 const uuid = /^orca_session_id:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
 const chat = (value?: string, agent?: string) => /^orca_session_id:(?:claude|codex)_[\w-]+$/.test(value ?? '') ||

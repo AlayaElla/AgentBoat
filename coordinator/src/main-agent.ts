@@ -72,7 +72,7 @@ export async function switchLead(runtime: CoordinatorRuntime, input: LeadSwitch,
   else {
     const w = targets.workspaces.find(w => w.workspace === input.workspace)
     if (!w) fail('目标工作区已不可用，请刷新后选择')
-    const list = await runtime.installedAgents(w.workspace)
+    const list = await runtime.installedAgents(w.workspace, true)
     const id = input.agent ?? options.launch?.agent ?? defaultAgent(list)
     const selected = list.find(a => a.id === id)
     if (!selected) fail(`代理 ${id || '未设置'} 在当前工作区不可用，请刷新后选择`)
@@ -246,7 +246,7 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
     const t = await runtime.targets('display')
     const agentWorkspace = (t.workspaces.find(w => w.workspace === input?.workspace) ?? t.workspaces[0])?.workspace ?? ''
     const [bots, availableAgents] = await Promise.all([runtime.bots?.list().catch(() => undefined),
-      agentWorkspace ? runtime.installedAgents(agentWorkspace).catch(() => null) : []])
+      agentWorkspace ? runtime.installedAgents(agentWorkspace, true).catch(() => null) : []])
     const projectUsesCodex = setup && (await store.all()).some(p => !p.hidden && p.ref.hostId === 'local' &&
       [p.leadAgents?.primary?.agent, p.leadAgents?.backup?.agent, p.mainSession?.agent, p.backup?.agent].includes('codex'))
     return { workspaces: t.workspaces, agentWorkspace, availableAgents, ...(bots ? { bots } : {}), sessions: t.sessions.filter(s => s.online === 'online'),
