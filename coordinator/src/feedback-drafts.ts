@@ -22,11 +22,14 @@ export const emptySheet = (): Sheet => ({ entries: {}, versions: {}, floor: 0 })
 export const versionOf = (sheet: Sheet, key: string) => sheet.versions[key] ?? sheet.floor
 export function staleCleanupDelta(sheets: Sheets, projectId: string, isStale: (draft: Draft, key: string) => boolean): Delta | undefined {
   const sheet = sheets[projectId]
-  if (!sheet || sheet.attempt) return
+  if (!sheet) return
+  const clearDismissedRejected = !!sheet.attempt?.rejected && sheet.dismissed === feedbackFailure(sheet.attempt)
+  if (sheet.attempt && !clearDismissedRejected) return
   const items = Object.entries(sheet.entries)
     .filter(([key, draft]) => draft.superseded || isStale(draft, key))
     .map(([key]) => ({ key, version: versionOf(sheet, key), value: null as null }))
-  return items.length ? { projectId, items } : undefined
+  if (!items.length && !clearDismissedRejected) return
+  return { projectId, items, ...(clearDismissedRejected ? { attempt: { version: versionOf(sheet, 'attempt'), value: null } } : {}) }
 }
 export function applyDelta(sheets: Sheets, change: Delta) {
   const { projectId, items, attempt } = change

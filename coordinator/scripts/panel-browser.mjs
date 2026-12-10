@@ -162,6 +162,8 @@ async function setup(options = {}, hub) {
     const feedbackFiles = options.feedbackFiles ?? {};
     window.fixture = { project, projects, links, live, workspace, calls, hostCalls: [], stored, workspaceTarget: { workspaceId: 'identity:project-workspace', multipleConversations: true }, emit: (projectId = '') => events['project.changed']?.({ projectId }), openWorkspace: () => events['workspace.open']?.({}), race: false, prune: () => { task.acceptance[0].revision++; task.acceptance[0].fingerprint = 'new-version'; project.revision++; } };
     window.fixture.emitAgents = () => events['workspace.agentsChanged']?.({});
+    window.fixture.emitDrafts = () => events['panel.draftsChanged']?.({});
+    window.fixture.projectSessions = projectSessions;
     window.fixture.feedbackFiles = feedbackFiles;
     if (options.firstSetup) window.fixture.setup = {
       paths: ['/fixture/.agents/skills/agentboat-workspace', '/fixture/custom-codex/hooks.json'],
@@ -592,10 +594,116 @@ try {
 
     await page.getByRole('button', { name: '项目设置', exact: true }).click();
     await currentLayer().getByRole('heading', { name: '分工', exact: true }).waitFor();
-    await page.evaluate(() => { fixture.calls.length = 0; fixture.emitAgents(); });
-    await page.waitForFunction(() => fixture.calls.some(c => c.name === 'workspace.agents'));
-    await page.waitForTimeout(50);
-    assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c.name)), ['workspace.agents']);
+    await page.evaluate(() => { fixture.calls.length = 0; fixture.emitAgents(); fixture.emitAgents(); fixture.emitAgents(); });
+    await page.waitForFunction(() => fixture.calls.some(c => c.name === 'project.lead'));
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.lead').length), 1);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.overview').length), 0);
+  });
+  await setup({ width: 1040, inboxBatch: true });
+  await test('debounced note edits survive removing an attachment or re-clicking the active result button', async () => {
+    const body = await openReview();
+    const card = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
+    await card.getByRole('button', { name: '需要修改', exact: true }).click();
+    const field = card.getByRole('textbox', { name: '修改意见' });
+    const attach = async name => {
+      await field.evaluate((textarea, fileName) => {
+        const data = new DataTransfer();
+        data.items.add(new File(['附件内容'], fileName, { type: 'text/plain' }));
+        textarea.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+      }, name);
+      await card.getByRole('button', { name: '移除 ' + name, exact: true }).waitFor();
+    };
+    await attach('样例.txt');
+    await field.fill('第一段');
+    await page.waitForTimeout(320);
+    await field.fill('第一段加上第二段');
+    await card.getByRole('button', { name: '移除 样例.txt', exact: true }).click();
+    await card.getByRole('button', { name: '移除 样例.txt', exact: true }).waitFor({ state: 'detached' });
+    assert.equal(await card.getByRole('textbox', { name: '修改意见' }).inputValue(), '第一段加上第二段');
+    await page.waitForFunction(() => {
+      const draft = Object.values(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).find(d => d.itemId === 'a1');
+      return draft?.note === '第一段加上第二段' && !draft.attachments?.length;
+    });
+    await attach('二号.txt');
+    await card.getByRole('textbox', { name: '修改意见' }).fill('第三段修改意见');
+    await card.getByRole('button', { name: '需要修改', exact: true }).click();
+    assert.equal(await card.getByRole('textbox', { name: '修改意见' }).inputValue(), '第三段修改意见');
+    await card.getByRole('button', { name: '移除 二号.txt', exact: true }).waitFor();
+    await page.waitForFunction(() => {
+      const draft = Object.values(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).find(d => d.itemId === 'a1');
+      return draft?.note === '第三段修改意见' && draft.attachments?.some(f => f.name === '二号.txt');
+    });
+  });
+  await setup({ width: 1040, projectBackupRecovery: true });
+  await test('workspace.agentsChanged refreshes project lead online state and project-settings sessions with coalescing', async () => {
+    await page.evaluate(() => { fixture.project.activeSession.online = 'unknown'; fixture.live.ok = false; });
+    await project();
+    await page.evaluate(() => {
+      fixture.calls.length = 0;
+      fixture.project.activeSession.online = 'online';
+      fixture.live.ok = true;
+      fixture.emitAgents(); fixture.emitAgents(); fixture.emitAgents();
+    });
+    await currentLayer().getByText(/当前设计会话 · 在线/).waitFor();
+    assert.equal(await currentLayer().getByText(/agent 状态暂时读不到/).count(), 0);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.read').length), 1);
+
+    await page.evaluate(() => {
+      fixture.calls.length = 0;
+      fixture.project.activeSession.online = 'offline';
+      fixture.emitAgents(); fixture.emitAgents(); fixture.emitAgents();
+    });
+    await currentLayer().getByText(/当前设计会话 · 离线/).waitFor();
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.read').length), 1);
+
+    await page.evaluate(() => { fixture.project.activeSession.online = 'online'; });
+    await page.getByRole('button', { name: '项目设置', exact: true }).click();
+    await currentLayer().getByRole('heading', { name: '在线会话', exact: true }).waitFor();
+    assert.equal(await currentLayer().getByRole('button', { name: '将当前代管备用转正为主会话', exact: true }).count(), 0);
+    await page.evaluate(() => {
+      fixture.calls.length = 0;
+      fixture.project.activeSession.online = 'offline';
+      fixture.projectSessions.push({ handle: 'project-session-new', title: '新增在线会话', workspace: 'identity:test', workspaceName: '示例工作区', path: '/test', agent: 'codex', online: 'online' });
+      fixture.emitAgents(); fixture.emitAgents(); fixture.emitAgents();
+    });
+    await currentLayer().getByText('新增在线会话', { exact: true }).waitFor();
+    await currentLayer().getByRole('button', { name: '将当前代管备用转正为主会话', exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.lead').length), 1);
+  });
+  await setup({ width: 1040, inboxBatch: true, feedbackFiles: oldFiles,
+    stored: { 'panel.feedbackState': { p1: { ...oldSheet(), attempt: rejected } } } });
+  await test('closing a rejected failure toast clears the attempt and auto-cleans stale drafts, and dismissed rejected residue cleans on refresh', async () => {
+    await page.getByRole('alert').filter({ hasText: '项目已更新' }).waitFor();
+    assert.equal(await page.evaluate(() => Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length), 1);
+    await page.getByRole('button', { name: '关闭提示', exact: true }).click();
+    await page.waitForFunction(() => !fixture.stored['panel.feedbackState'].p1?.attempt && Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
+    await page.evaluate(({ sheet, attempt }) => {
+      const dismissed = JSON.stringify([attempt.input.requestId, true, attempt.reason]);
+      fixture.stored['panel.feedbackState'].p1 = { ...sheet, attempt, dismissed };
+    }, { sheet: oldSheet(), attempt: rejected });
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    await page.waitForFunction(() => !fixture.stored['panel.feedbackState'].p1?.attempt && Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
+  });
+  await setup({ width: 1040, inboxBatch: true });
+  await test('panel.draftsChanged intercepted during debounced editing re-renders after flush completes', async () => {
+    const body = await openReview();
+    const card = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
+    await card.getByRole('button', { name: '需要修改', exact: true }).click();
+    const field = card.getByRole('textbox', { name: '修改意见' });
+    await field.fill('先');
+    await field.fill('先输入一段');
+    await page.evaluate(() => {
+      const b = fixture.projects[1], task = b.tasks[0], item = task.acceptance[0];
+      const key = JSON.stringify([task.id, 'acceptance', item.id]);
+      fixture.stored['panel.feedbackState'].p2 = {
+        entries: { [key]: { taskId: task.id, kind: 'acceptance', itemId: item.id, itemRevision: item.revision,
+          title: item.title, signature: item.fingerprint, fingerprint: item.fingerprint, result: 'passed' } },
+        versions: { [key]: 1 }, floor: 0
+      };
+      fixture.emitDrafts();
+    });
+    await dock().getByRole('button', { name: '提交 2 条', exact: true }).waitFor();
+    await dock().getByRole('button', { name: /已选 2 条 · 2 个项目/ }).waitFor();
   });
   await setup({ width: 1040, inboxBatch: true, feedbackFiles: oldFiles,
     stored: { 'panel.feedbackState': { p1: { ...oldSheet(), attempt: rejected } } } });
@@ -1330,7 +1438,7 @@ try {
     await layer.getByLabel('Bot 代理').selectOption('claude');
     assert.equal(await layer.getByText(/输入 \/hooks/).count(), 0);
     await layer.getByLabel('Bot 代理').selectOption('codex');
-    await layer.getByText(/写入定义后.*SessionStart、UserPromptSubmit、PreToolUse 和 Stop.*Codex 会话所在 PATH 可运行 Node ≥22/).waitFor();
+    await layer.getByText(/写入定义后.*SessionStart、PreToolUse 和 Stop.*Codex 会话所在 PATH 可运行 Node ≥22/).waitFor();
     await layer.getByLabel('Bot 代理').selectOption('antigravity');
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => ['workspace.agent.switch', 'workspace.setup'].includes(c.name)).length), 0);
     await page.evaluate(() => { fixture.failSetup = true; });
@@ -1360,7 +1468,7 @@ try {
     });
     await layer.getByText(hookPath, { exact: true }).waitFor();
     await layer.getByRole('button', { name: '确认修复' }).click();
-    await layer.getByText(/Codex hook 定义已写入.*SessionStart、UserPromptSubmit、PreToolUse 和 Stop/).waitFor();
+    await layer.getByText(/Codex hook 定义已写入.*SessionStart、PreToolUse 和 Stop/).waitFor();
     assert.equal(await layer.getByRole('button', { name: '确认修复' }).count(), 0);
     const actions = await page.evaluate(() => fixture.calls.filter(c => ['workspace.agent.switch', 'workspace.setup'].includes(c.name)));
     assert.deepEqual(actions.map(c => c.input.setupConfirmation ?? c.input.confirmation), ['a'.repeat(64), 'a'.repeat(64), 'b'.repeat(64)]);
