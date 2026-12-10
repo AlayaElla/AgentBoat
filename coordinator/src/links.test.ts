@@ -1373,3 +1373,66 @@ test('scheduleCatalog serializes with peer changes (no TOCTOU hasPeers=false) an
     assert.equal((b.links as any).sentReportHash.size, 0)
   } finally { releaseSync?.(); a.links.stop(); b.links.stop(); proxy.closeAllConnections(); proxy.close() }
 })
+
+test('peer links share hasSummaryImage without leaking local paths, keep v0.1.56 compatibility, and stream summary comics', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'link-summary-image-'))
+  const root = path.join(temp, 'project'), shots = path.join(root, 'shots')
+  await mkdir(shots, { recursive: true })
+  const accBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6])
+  const decBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"></svg>')
+  const accPath = path.join(shots, 'comic-acc.png'), decPath = path.join(shots, 'comic-dec.svg')
+  const mdPath = path.join(shots, 'not-image.md'), realPath = path.join(shots, 'report.md')
+  await writeFile(accPath, accBytes); await writeFile(decPath, decBytes)
+  await writeFile(mdPath, '# nope'); await writeFile(realPath, '# real deliverable')
+
+  const a = await instance('listener'), b = await instance('dialer')
+  try {
+    const p = fresh({ ...refs[0], id: 'p1', path: root })
+    submitTask(p, {
+      id: 't-comic', title: '漫画验收', goal: '跨工作间同步', phase: 'ready',
+      artifacts: [{ id: 'doc', label: '说明文档', url: realPath, version: 'v1' }],
+      acceptance: [
+        { id: 'acc-1', title: '图卡一', details: '', summaryImage: accPath, artifactIds: ['doc'] },
+        { id: 'acc-md', title: '非法图', details: '文本', summaryImage: mdPath, artifactIds: ['doc'] }
+      ],
+      decisions: [
+        { id: 'dec-1', question: '选方案', summaryImage: decPath, options: ['甲', '乙'] }
+      ]
+    })
+    a.projects.splice(0, a.projects.length, p)
+    const invite = await a.links.invite()
+    const peerId = (await b.links.join(invite.invitation!.code)).peers[0].id
+    await a.links.share({ id: peerId, revision: (await a.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
+    await b.links.refresh()
+
+    const reportObj = (await b.links.snapshot()).peers[0].report!
+    const serialized = JSON.stringify(reportObj)
+    assert.equal(serialized.includes(temp), false)
+    assert.equal(serialized.includes('comic-acc.png'), false)
+    assert.equal(serialized.includes('comic-dec.svg'), false)
+
+    const remoteTask = reportObj.projects[0].feedback!.tasks[0]
+    assert.deepEqual(remoteTask.artifacts.map(x => x.id), ['doc'])
+    assert.equal(remoteTask.acceptance[0].hasSummaryImage, true)
+    assert.equal(remoteTask.acceptance[0].summaryImage, undefined)
+    // Non-empty fallback keeps older v0.1.56 peers (requiring non-empty details) 100% compatible.
+    assert.ok(remoteTask.acceptance[0].details.trim().length > 0)
+    assert.equal(remoteTask.decisions[0].hasSummaryImage, true)
+    assert.equal(remoteTask.decisions[0].summaryImage, undefined)
+
+    // Stream both acceptance and decision summary images over workspace.linkArtifact.
+    const accFile = await b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-1' })
+    assert.equal(accFile.type, 'image/png')
+    const accChunk = await b.links.readArtifact(peerId, accFile.key, 0)
+    assert.deepEqual(Buffer.from(accChunk, 'base64'), accBytes)
+
+    const decFile = await b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:decision:dec-1' })
+    assert.equal(decFile.type, 'image/svg+xml')
+    const decChunk = await b.links.readArtifact(peerId, decFile.key, 0)
+    assert.deepEqual(Buffer.from(decChunk, 'base64'), decBytes)
+
+    // Non-image summaryImage and unknown/withdrawn items are rejected.
+    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-md' }))
+    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:unknown' }))
+  } finally { a.links.stop(); b.links.stop(); await rm(temp, { recursive: true, force: true }) }
+})

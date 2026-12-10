@@ -25,7 +25,7 @@ import { applyDelta, delegatedFeedbackFileBytes, feedbackFileUnavailable, feedba
 import { roleRegistry, type roleReminder } from './role-registry'
 import { escalationWait } from '../scripts/worker-reports.mjs'
 import { businessQuestion, questionSourceId, questionWait } from '../scripts/orca-questions.mjs'
-import type { ProjectArtifactRef } from './protocol'
+import type { ProjectArtifactRef, SummaryImageRef } from './protocol'
 import { briefOverview, messageReceipt, projectRead, taskRead } from './cli-projection.mjs'
 import { kindFromFilename } from './artifact-kind'
 import { sourceDelivery } from './store'
@@ -1391,7 +1391,27 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     for (const artifact of Array.isArray(task.artifacts) ? task.artifacts : []) {
       if (!artifact?.expired) roots.add((await projectArtifactLocation(orca.host, ref, artifact?.url)).root)
     }
+    for (const item of [
+      ...(Array.isArray(task.acceptance) ? task.acceptance : []),
+      ...(Array.isArray(task.decisions) ? task.decisions : [])
+    ]) {
+      if (!item?.discarded && typeof item?.summaryImage === 'string' && item.summaryImage.trim()) {
+        roots.add((await projectArtifactLocation(orca.host, ref, item.summaryImage)).root)
+      }
+    }
     submitTask(p, task, [...roots])
+  }
+  async function registeredSummaryImage(input: SummaryImageRef) {
+    const ref = await requireProject(input.projectId)
+    if (ref.hostId !== 'local') fail('请选择本项目的本机摘要图')
+    const p = await store.register(ref)
+    if (p.hidden) fail('项目已隐藏，无法预览摘要图')
+    const task = p.tasks.find(t => t.id === input.taskId)
+    const item = input.kind === 'acceptance'
+      ? task?.acceptance.find(x => x.id === input.itemId && x.status !== 'discarded')
+      : task?.decisions.find(x => x.id === input.itemId && x.answer !== null)
+    if (!item?.summaryImage) fail('请选择本项目的本机摘要图')
+    return projectArtifactLocation(orca.host, ref, item.summaryImage)
   }
   async function registeredArtifact(input: ProjectArtifactRef, options?: { allowExpired?: boolean; allowHidden?: boolean }) {
     const ref = await requireProject(input.projectId)
@@ -1506,6 +1526,20 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     }
     const { root, url } = await registeredArtifact(ref, { allowExpired: false, allowHidden: false })
     if (/^https?:/i.test(url)) fail('仅支持预览本机图片成果')
+    const key = input.key === undefined ? undefined : text(input.key, '图片校验键', 128)
+    return readContainedImagePreview(root, url, input.offset, key)
+  })
+  orca.panels.handle('project.summaryImagePreview', async input => {
+    const kind = input.kind
+    if (kind !== 'acceptance' && kind !== 'decision') fail('事项类型不正确')
+    const ref: SummaryImageRef = {
+      projectId: text(input.projectId, '项目编号', 200),
+      taskId: text(input.taskId, '任务编号', 200),
+      kind,
+      itemId: text(input.itemId, '事项编号', 200)
+    }
+    const { root, url } = await registeredSummaryImage(ref)
+    if (/^https?:/i.test(url)) fail('仅支持预览本机摘要图')
     const key = input.key === undefined ? undefined : text(input.key, '图片校验键', 128)
     return readContainedImagePreview(root, url, input.offset, key)
   })

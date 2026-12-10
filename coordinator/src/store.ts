@@ -49,15 +49,21 @@ export function fresh(ref: ProjectRef): Project {
   return { version: 1, ref, revision: 0, runId: '', roles: { design: 'codex', code: 'codex', review: 'codex' },
     tasks: [], events: [], deliveries: [], requests: [] }
 }
-export function artifactUrl(value: unknown, root: string | string[]): string {
-  const url = text(value, '成果路径', 4096)
-  if (/^https?:\/\//i.test(url)) { new URL(url); return url }
-  if (!path.isAbsolute(url)) fail('成果应为项目内绝对路径或 HTTP(S) 链接')
+export function artifactUrl(value: unknown, root: string | string[], label = '成果'): string {
+  const url = text(value, `${label}路径`, 4096)
+  if (/^https?:\/\//i.test(url)) {
+    try { new URL(url) } catch { fail(`${label}应为项目内绝对路径或 HTTP(S) 链接`) }
+    return url
+  }
+  if (!path.isAbsolute(url)) fail(`${label}应为项目内绝对路径或 HTTP(S) 链接`)
   if (!(Array.isArray(root) ? root : [root]).some(base => {
     const relative = path.relative(base, url)
     return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
-  })) fail('成果路径不属于当前项目')
+  })) fail(`${label}路径不属于当前项目`)
   return path.resolve(url)
+}
+export function summaryImageUrl(value: unknown, root: string | string[]): string {
+  return artifactUrl(value, root, '摘要图')
 }
 
 
@@ -609,7 +615,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   const decisions = list(input.decisions ?? [], '待决定事项', 30)
   const linksOnly = !!old && !artifacts.length && !input.acceptance?.length && !input.executions?.length && !input.sourceIds?.length &&
     task.title === old.title && task.goal === old.goal && decisions.length > 0 &&
-    decisions.every(d => d.artifactIds !== undefined && d.discarded !== true && typeof d.id === 'string' &&
+    decisions.every(d => (d.artifactIds !== undefined || d.summaryImage !== undefined) && d.discarded !== true && typeof d.id === 'string' &&
       old.decisions.some(x => x.id === d.id.trim() && x.answer === undefined))
   if (!((expirations.size || linksOnly) && old?.phase === 'blocked' && phase === 'blocked' && task.progress === old.progress)) {
     delete task.blockedStatus
@@ -633,7 +639,14 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   for (const a of submittedItems('acceptance', list(input.acceptance ?? [], '验收项', 50))) {
     const artifactIds = strings(a.artifactIds, '关联成果')
     if (!artifactIds.length || artifactIds.some(id => !task.artifacts.some(x => x.id === id))) fail('验收项必须关联本任务已交付的成果')
-    const fields = { title: text(a.title, '验收标题', 200), details: text(a.details, '核对方式与预期', 8000), artifactIds }
+    const summaryImage = a.summaryImage === undefined ? undefined : summaryImageUrl(a.summaryImage, artifactRoots)
+    let details = ''
+    if (a.details !== undefined) {
+      if (typeof a.details !== 'string' || a.details.length > 8000) fail('核对方式与预期不能为空，且不能超过 8000 字符')
+      details = a.details.trim()
+    }
+    if (!details && !summaryImage) fail('核对方式与预期不能为空，且不能超过 8000 字符')
+    const fields = { title: text(a.title, '验收标题', 200), details, artifactIds, ...(summaryImage ? { summaryImage } : {}) }
     const af = fingerprint(fields)
     const aid = text(a.id, '验收编号', 200)
     const previous = task.acceptance.find(x => x.id === aid)
@@ -641,6 +654,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     if (artifactIds.some(id => task.artifacts.find(x => x.id === id)?.expired)) fail('验收项不能关联已过期的成果')
     const item: Acceptance = { ...previous, id: aid, ...fields, revision: (previous?.revision ?? 0) + 1, status: 'pending',
       history: [], fingerprint: af, submittedAt }
+    if (!summaryImage) delete item.summaryImage
     delete (item as Acceptance & SettledMarks).locatedAt
     if (previous) task.acceptance[task.acceptance.indexOf(previous)] = item
     else task.acceptance.push(item)
@@ -648,28 +662,32 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   for (const d of submittedItems('decision', decisions)) {
     const did = text(d.id, '决定编号', 200)
     const previous = task.decisions.find(x => x.id === did)
-    const question = text(d.question === undefined && (d.artifactIds !== undefined || d.orcaQuestionId !== undefined) ? previous?.question : d.question, '问题', 4000)
+    const question = text(d.question === undefined && (d.artifactIds !== undefined || d.summaryImage !== undefined || d.orcaQuestionId !== undefined) ? previous?.question : d.question, '问题', 4000)
     if (previous && previous.question !== question) fail('新问题请使用新的决定编号')
     const options = previous && d.options === undefined ? previous.options : strings(d.options ?? [], '选项', 10).map(x => text(x, '选项', 200))
     if (previous && JSON.stringify(previous.options) !== JSON.stringify(options)) fail('新选项请使用新的决定编号')
-    if (previous && d.artifactIds === undefined) continue
-    const artifactIds = d.artifactIds === undefined ? undefined : strings(d.artifactIds, '关联成果')
-    const changedArtifacts = JSON.stringify(previous?.artifactIds ?? []) !== JSON.stringify(artifactIds)
-    if (previous?.orcaQuestions?.length && changedArtifacts)
-      fail('原 Orca 问题的关联成果已固定，请先撤下原决定再登记新问题')
+    if (previous && d.artifactIds === undefined && d.summaryImage === undefined) continue
+    const artifactIds = d.artifactIds === undefined ? previous?.artifactIds : strings(d.artifactIds, '关联成果')
+    const changedArtifacts = d.artifactIds !== undefined && JSON.stringify(previous?.artifactIds ?? []) !== JSON.stringify(artifactIds)
+    const summaryImage = d.summaryImage === undefined ? previous?.summaryImage : summaryImageUrl(d.summaryImage, artifactRoots)
+    const changedSummaryImage = d.summaryImage !== undefined && previous?.summaryImage !== summaryImage
+    if (previous?.orcaQuestions?.length && (changedArtifacts || changedSummaryImage))
+      fail(changedArtifacts ? '原 Orca 问题的关联成果已固定，请先撤下原决定再登记新问题' : '原 Orca 问题的摘要图已固定，请先撤下原决定再登记新问题')
     if (previous?.answer !== undefined) {
       if (changedArtifacts) fail('只能更新待决定项的关联成果')
+      if (changedSummaryImage) fail('只能更新待决定项的摘要图')
       continue
     }
-    if (artifactIds?.some(id => !task.artifacts.some(a => a.id === id && !a.expired))) fail('待决定项只能关联本任务未过期的成果')
+    if (d.artifactIds !== undefined && artifactIds?.some(id => !task.artifacts.some(a => a.id === id && !a.expired))) fail('待决定项只能关联本任务未过期的成果')
     if (previous) {
-      previous.artifactIds = artifactIds
-      if (changedArtifacts) {
+      if (d.artifactIds !== undefined) previous.artifactIds = artifactIds
+      if (d.summaryImage !== undefined) previous.summaryImage = summaryImage
+      if (changedArtifacts || changedSummaryImage) {
         previous.presentedAt = submittedAt
         previous.presentationRevision = project.revision + 1
       }
     }
-    else task.decisions.push({ id: did, question, options, ...(artifactIds && { artifactIds }), history: [], presentedAt: submittedAt, presentationRevision: project.revision + 1 })
+    else task.decisions.push({ id: did, question, options, ...(summaryImage && { summaryImage }), ...(artifactIds && { artifactIds }), history: [], presentedAt: submittedAt, presentationRevision: project.revision + 1 })
   }
   for (const e of list(input.executions ?? [], '执行记录')) {
     const execution = { runId: text(e.runId, 'Run 编号', 200), taskId: text(e.taskId, 'Orca 任务编号', 200), dispatchId: text(e.dispatchId, '派工编号', 200), agent: text(e.agent, '执行代理', 100), submittedAt }

@@ -7,7 +7,7 @@ import { openArtifactStream, maxLinkFileBytes } from './link-files'
 import { fail, fingerprint, object, text } from './store'
 
 type Peer = { id: string; workspaceId: string; endpoint: string }
-type Source = { root: string; file: string; version: string }
+type Source = { root: string; file: string; version: string; maxBytes?: number; imageOnly?: boolean }
 type Connect = (url: string, route: string, headers: http.OutgoingHttpHeaders, signal: AbortSignal) => http.ClientRequest
 type Payload = { headers: http.OutgoingHttpHeaders; body: AsyncIterable<Buffer> }
 
@@ -117,7 +117,7 @@ export class ArtifactStream {
       const source = await this.source(p.id, wanted)
       log('authorized')
       stage = 'open_hash'
-      const { input, metadata: file, verify: verifyFile } = await openArtifactStream(source.root, source.file, signal)
+      const { input, metadata: file, verify: verifyFile } = await openArtifactStream(source.root, source.file, signal, { maxBytes: source.maxBytes, imageOnly: source.imageOnly })
       try {
         size = file.size
         log('ready')

@@ -27,9 +27,20 @@ type Pending = {
   resetTimeout: () => void; files?: LinkFile[]; transfer?: string
 }
 
+export const summaryImageArtifactId = (kind: 'acceptance' | 'decision', itemId: string) => `summary:${kind}:${itemId}`
+export function parseSummaryImageArtifactId(artifactId: string): { kind: 'acceptance' | 'decision'; itemId: string } | undefined {
+  if (artifactId.startsWith('summary:acceptance:')) {
+    const itemId = artifactId.slice('summary:acceptance:'.length)
+    if (itemId) return { kind: 'acceptance', itemId }
+  } else if (artifactId.startsWith('summary:decision:')) {
+    const itemId = artifactId.slice('summary:decision:'.length)
+    if (itemId) return { kind: 'decision', itemId }
+  }
+}
+
 export function artifactRef(raw: unknown): ArtifactRef {
   const r = object(raw)
-  return { projectId: text(r.projectId, '项目编号', 64), taskId: text(r.taskId, '任务编号', 200), artifactId: text(r.artifactId, '成果编号', 200) }
+  return { projectId: text(r.projectId, '项目编号', 64), taskId: text(r.taskId, '任务编号', 200), artifactId: text(r.artifactId, '成果编号', 240) }
 }
 
 export class LinkArtifacts {
@@ -209,7 +220,7 @@ export class LinkArtifacts {
     if (packet?.receipt === this.receipts.get(peer)) this.receipts.delete(peer)
   }
 
-  async packet(peer: string, lookup: (r: ArtifactRef) => Promise<{ root: string; file: string; version: string }>): Promise<ArtifactExchange | undefined> {
+  async packet(peer: string, lookup: (r: ArtifactRef) => Promise<{ root: string; file: string; version: string; maxBytes?: number; imageOnly?: boolean }>): Promise<ArtifactExchange | undefined> {
     const p = this.pending.get(peer), request = p?.direct ? undefined : p?.request, inbound = this.requests.get(peer)
     const receipt = this.receipts.get(peer)
     if (!inbound) return request || receipt ? { request, receipt } : undefined
@@ -226,8 +237,8 @@ export class LinkArtifacts {
     transfer.timer = setTimeout(() => this.finishServing(peer, 'timeout'), idleMs)
     try {
       if (Date.now() - transfer.started >= deadlineMs) fail('取文件超时，请重试')
-      const { root, file, version } = await lookup(inbound)
-      const part = await artifactPart(root, file, offset)
+      const { root, file, version, maxBytes, imageOnly } = await lookup(inbound)
+      const part = await artifactPart(root, file, offset, { maxBytes, imageOnly })
       if (part.files) transfer.size = part.files[0].size
       return { request, receipt, reply: { requestId, offset, version, ...part } }
     } catch (e) {

@@ -175,14 +175,19 @@ async function artifactMetadata(input: Awaited<ReturnType<typeof open>>, file: s
   return { name, size, type: fileType(name), sha256: hash.digest('hex') }
 }
 
-export async function openArtifactStream(root: string, file: string, signal: AbortSignal) {
-  const { input, size } = await openContained(root, file)
+export async function openArtifactStream(root: string, file: string, signal: AbortSignal, options?: { maxBytes?: number; imageOnly?: boolean }) {
+  const declaredType = fileType(file)
+  if (options?.imageOnly && !previewImageTypes.has(declaredType)) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
+  const limit = options?.maxBytes ?? (options?.imageOnly ? maxPreviewImageBytes : maxLinkFileBytes)
+  const { input, size, actual } = await openContained(root, file, false, limit)
   try {
+    if (options?.imageOnly && fileType(actual) !== declaredType) fail('成果实际文件类型与登记不符')
     const before = await input.stat()
     const metadata = await artifactMetadata(input, file, size, signal)
     const verify = async () => {
-      const current = await openContained(root, file)
+      const current = await openContained(root, file, false, limit)
       try {
+        if (options?.imageOnly && fileType(current.actual) !== declaredType) fail(reasonText('changed'))
         const after = await current.input.stat()
         if (before.ino !== after.ino || before.dev !== after.dev || before.size !== after.size || before.ctimeMs !== after.ctimeMs) fail(reasonText('changed'))
       } finally { await current.input.close() }
@@ -191,9 +196,13 @@ export async function openArtifactStream(root: string, file: string, signal: Abo
   } catch (e) { await input.close(); throw e }
 }
 
-export async function artifactPart(root: string, file: string, offset: number) {
-  const { input, size } = await openContained(root, file)
+export async function artifactPart(root: string, file: string, offset: number, options?: { maxBytes?: number; imageOnly?: boolean }) {
+  const declaredType = fileType(file)
+  if (options?.imageOnly && !previewImageTypes.has(declaredType)) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
+  const limit = options?.maxBytes ?? (options?.imageOnly ? maxPreviewImageBytes : maxLinkFileBytes)
+  const { input, size, actual } = await openContained(root, file, false, limit)
   try {
+    if (options?.imageOnly && fileType(actual) !== declaredType) fail('成果实际文件类型与登记不符')
     if (offset === -1) {
       return { files: [await artifactMetadata(input, file, size)] }
     }

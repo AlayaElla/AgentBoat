@@ -329,6 +329,19 @@ async function setup(options = {}, hub) {
         if (input.offset === undefined) return { name: file.name, type: file.type, size: atob(file.data).length, key: 'preview-' + artifact.id };
         return file.data;
       }
+      if (name === 'project.summaryImagePreview') {
+        const target = projects.find(p => p.ref.id === input.projectId)?.tasks.find(t => t.id === input.taskId);
+        const item = input.kind === 'decision'
+          ? target?.decisions.find(d => d.id === input.itemId)
+          : target?.acceptance.find(a => a.id === input.itemId);
+        if (!item?.summaryImage) throw Error('请选择本项目的本机摘要图');
+        const errKey = `summary:${input.kind}:${input.itemId}`;
+        if (window.fixture.previewErrors?.[errKey]) throw Error(window.fixture.previewErrors[errKey]);
+        const defaultPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+        const file = window.fixture.previewFiles?.[errKey] ?? { name: item.summaryImage.split('/').at(-1) || `${input.itemId}.png`, type: 'image/png', data: defaultPng };
+        if (input.offset === undefined) return { name: file.name, type: file.type, size: atob(file.data).length, key: 'summary-' + input.itemId };
+        return file.data;
+      }
       if (name === 'project.openArtifact' || name === 'project.openArtifactFolder') {
         const peer = window.fixture.links.peers.find(p => p.id === input.connectionId);
         const target = input.connectionId ? (peer?.report?.projects ?? peer?.offlineFeedback)?.find(p => p.id === input.projectId)?.feedback?.tasks.find(t => t.id === input.taskId) :
@@ -3114,6 +3127,99 @@ try {
       assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-remote-img')), true);
 
       // No horizontal overflow in narrow or wide viewport.
+      const scrollTarget = width >= 620 ? currentLayer() : page.locator('.home-layer');
+      assert.equal(await scrollTarget.evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    });
+    await setup({ width, delegatedFeedback: true, feedbackDecisions: true });
+    await test(`dual-track summaryImage cards show inline comic, hide plain text by default, keep deliverables clean, and support remote lazy load at ${width}px`, async () => {
+      const plainText = '纯文字伴随版：提交 hash abc1234；核对 /example/docs/readme.md；未验边界：真机暗色模式。';
+      const decisionText = '决策纯文字版：方案甲采用漫画双轨展示，方案乙保留纯列表。';
+      await page.evaluate(({ plainText, decisionText }) => {
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+        const t = fixture.project.tasks[0];
+        t.artifacts = [
+          { id: 'doc-real', label: '交付说明文档', version: 'v1', url: '/example/docs/readme.md' },
+          { id: 'shot-real', label: '真实成果截图', version: 'v1', url: '/example/shots/real.png' }
+        ];
+        t.acceptance = [
+          { id: 'acc-comic', title: '双轨漫画验收', details: plainText, summaryImage: '/example/comics/acc-comic.png', artifactIds: ['doc-real', 'shot-real'], revision: 2, status: 'pending', history: [], fingerprint: 'a'.repeat(64) },
+          { id: 'acc-empty-text', title: '纯图验收卡', details: '', summaryImage: '/example/comics/only-comic.png', artifactIds: ['doc-real'], revision: 1, status: 'pending', history: [], fingerprint: 'b'.repeat(64) }
+        ];
+        fixture.project.tasks[1].decisions[0].question = decisionText;
+        fixture.project.tasks[1].decisions[0].summaryImage = '/example/comics/decision-comic.png';
+        fixture.project.tasks[1].decisions[0].presentationRevision = 3;
+        const remoteTask = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
+        remoteTask.artifacts = [{ id: 'remote-doc', label: '对方说明', version: 'v1', url: 'https://example.com/doc' }];
+        remoteTask.acceptance[0].details = '对端纯文字说明：用于按需展开核对。';
+        remoteTask.acceptance[0].hasSummaryImage = true;
+        remoteTask.acceptance[0].artifactIds = ['remote-doc'];
+        fixture.peerFiles = {
+          'summary:acceptance:remote-a': { name: 'peer-comic.png', type: 'image/png', data: png, method: 'direct' }
+        };
+        fixture.project.revision++;
+        fixture.calls.length = 0;
+        fixture.emit('p1');
+      }, { plainText, decisionText });
+
+      const body = await openReview('页面交付');
+      const cardComic = body.locator('.card').filter({ has: page.getByRole('heading', { name: '双轨漫画验收', exact: true }) });
+      const cardEmpty = body.locator('.card').filter({ has: page.getByRole('heading', { name: '纯图验收卡', exact: true }) });
+
+      // Comic summaryImage loads inline via project.summaryImagePreview and does not appear in deliverables.
+      await cardComic.locator('.summary-image-wrap img.summary-image-img').waitFor();
+      assert.equal(await cardComic.locator('.summary-image-wrap img.summary-image-img').evaluate(img => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:')), true);
+      assert.equal(await cardComic.getByRole('button', { name: '打开成果 · 交付说明文档 · v1', exact: true }).count(), 1);
+      await cardComic.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
+      assert.equal(await cardComic.getByText('acc-comic').count(), 0);
+
+      // Plain text details hidden by default; toggle expands and collapses cleanly.
+      assert.equal(await cardComic.locator('.summary-plain-text').count(), 0);
+      const plainToggle = cardComic.getByRole('button', { name: '查看纯文字版 ▾', exact: true });
+      assert.equal(await plainToggle.getAttribute('aria-expanded'), 'false');
+      await plainToggle.click();
+      await cardComic.locator('.summary-plain-text').waitFor();
+      assert.equal((await cardComic.locator('.summary-plain-text').innerText()).includes(plainText), true);
+      assert.equal(await cardComic.getByRole('button', { name: '收起纯文字版 ▴', exact: true }).getAttribute('aria-expanded'), 'true');
+      await cardComic.getByRole('button', { name: '收起纯文字版 ▴', exact: true }).click();
+      assert.equal(await cardComic.locator('.summary-plain-text').count(), 0);
+
+      // Empty details card shows comic image without any plain-text toggle button.
+      await cardEmpty.scrollIntoViewIfNeeded();
+      await cardEmpty.locator('.summary-image-wrap img.summary-image-img').waitFor();
+      assert.equal(await cardEmpty.getByRole('button', { name: '查看纯文字版 ▾', exact: true }).count(), 0);
+
+      // Clicking comic image opens modal preview with Save button (and no Open Artifact button, zero extra fetch).
+      const beforeModalCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length);
+      await cardComic.getByRole('button', { name: '预览结果图 · 双轨漫画验收', exact: true }).click();
+      const dialog = page.locator('dialog.artifact-preview[open]');
+      await dialog.locator('img').waitFor();
+      assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
+      assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 0);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length), beforeModalCalls);
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await dialog.waitFor({ state: 'detached' });
+
+      // Decision card with summaryImage renders comic inline, hides question behind toggle, keeps radio options usable.
+      await row('设计决定').click();
+      const decisionBody = await page.locator('.wide-pane').count() ? currentLayer() : rail();
+      const decisionCard = decisionBody.locator('.card').filter({ has: page.getByRole('radio', { name: '方案甲', exact: true }) });
+      await decisionCard.scrollIntoViewIfNeeded();
+      await decisionCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
+      assert.equal(await decisionCard.locator('.summary-plain-text').count(), 0);
+      await decisionCard.getByRole('button', { name: '查看纯文字版 ▾', exact: true }).click();
+      assert.equal((await decisionCard.locator('.summary-plain-text').innerText()).includes(decisionText), true);
+      assert.equal(await decisionCard.getByRole('radio', { name: '方案甲', exact: true }).count(), 1);
+
+      // Cross-workspace hasSummaryImage lazy loads via workspace.linkArtifact with summary:acceptance:<id>.
+      const remoteBody = await openReview('对方页面交付');
+      const remoteCard = remoteBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 remote-a', exact: true }) });
+      await remoteCard.scrollIntoViewIfNeeded();
+      await remoteCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
+      assert.equal(await remoteCard.locator('.summary-image-wrap img.summary-image-img').evaluate(img => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:')), true);
+      assert.equal(await remoteCard.locator('.summary-plain-text').count(), 0);
+      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.linkArtifact' && c.input.artifactId === 'summary:acceptance:remote-a')), true);
+      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-summary:acceptance:remote-a')), true);
+
       const scrollTarget = width >= 620 ? currentLayer() : page.locator('.home-layer');
       assert.equal(await scrollTarget.evaluate(e => e.scrollWidth <= e.clientWidth), true);
     });

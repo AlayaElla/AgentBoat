@@ -24,6 +24,7 @@ test('compact prompts point to role skills and retain handoff, feedback and acce
   assert.match(project, /changes_requested.*ownerSource[\s\S]+再派返修/)
   assert.match(project, /paused.*原项与继续条件[\s\S]+reply-decision/)
   assert.match(project, /artifactIds[\s\S]+\.agentboat\/skill-reviews.json/)
+  assert.match(project, /summaryImage[\s\S]+纯文字沟通[\s\S]+Gemini娘\/氖猫[\s\S]+GPT龙娘[\s\S]+Claude娘[\s\S]+DeepSeek娘/)
   const brief = /短提示：「(.+)」/.exec(project)![1]
   assert.ok(brief.length < 100)
   assert.match(brief, /\$orca-project-coordinator「执行者」节.*禁桌面\/键鼠操控.*业务决定与用户直接反馈交主会话/)

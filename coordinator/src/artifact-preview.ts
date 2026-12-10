@@ -148,3 +148,22 @@ export async function previewArtifact(
     body.replaceChildren(retry)
   }
 }
+
+export function previewImageUrl(label: string, url: string) {
+  const dialog = document.createElement('dialog'), body = document.createElement('div')
+  dialog.className = 'artifact-preview'
+  dialog.setAttribute('aria-label', label)
+  const title = document.createElement('h2'), close = document.createElement('button')
+  title.textContent = label; close.textContent = '关闭'; close.onclick = () => dialog.close()
+  const status = document.createElement('p')
+  status.setAttribute('role', 'status')
+  const img = document.createElement('img')
+  img.alt = label
+  img.onerror = () => { status.textContent = '此图片无法预览' }
+  img.src = url
+  body.append(img)
+  dialog.append(title, close, body, status)
+  dialog.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation() })
+  dialog.addEventListener('close', () => dialog.remove(), { once: true })
+  document.body.append(dialog); dialog.showModal()
+}

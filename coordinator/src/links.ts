@@ -9,10 +9,10 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { actingMain, blockedRevision, projectCounts, attention, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, mainStatus, mainAgentStates, taskState, type AgentActivity, type AgentsSnapshot, type MainAgentActivity, type Project, type Task, type WorkspaceBinding } from './model'
 import { fail, fingerprint, object, revision, strings, taskTimestamp, text, type FeedbackItem } from './store'
 import { LinkMessages, type IncomingMessage, type MessageExchange, type WireMessage } from './link-messages'
-import { LinkArtifacts, artifactRef, streamTimeout, type ArtifactExchange, type ArtifactRef } from './link-artifacts'
+import { LinkArtifacts, artifactRef, parseSummaryImageArtifactId, streamTimeout, type ArtifactExchange, type ArtifactRef } from './link-artifacts'
 import { ArtifactStream } from './artifact-stream'
 import { artifactKind, knownArtifactKind } from './artifact-kind'
-import { LinkFiles } from './link-files'
+import { fileType, LinkFiles, maxPreviewImageBytes, previewImageTypes } from './link-files'
 import { feedbackFileUnavailable } from './feedback-drafts'
 import { setTimeout as delay } from 'node:timers/promises'
 import { validAgentId } from '../../workspace/agent-launch.mjs'
@@ -22,8 +22,8 @@ type Scope = 'none' | 'summary' | 'details'
 const catalogPollMin = 2_000, catalogPollMax = 8_000
 export interface Sharing { scope: Scope; allProjects: boolean; projectIds: string[]; delegateFeedback?: boolean }
 export type FeedbackTask = Pick<Task, 'id' | 'title' | 'phase' | 'blockedRevision' | 'blockedStatus'> & {
-  decisions: Omit<Task['decisions'][number], 'history'>[]
-  acceptance: Omit<Task['acceptance'][number], 'history'>[]
+  decisions: (Omit<Task['decisions'][number], 'history'> & { hasSummaryImage?: true })[]
+  acceptance: (Omit<Task['acceptance'][number], 'history'> & { hasSummaryImage?: true })[]
   artifacts: Task['artifacts']
   goal?: string; progress?: string
 }
@@ -112,12 +112,18 @@ const reportHash = (r: SharedReport) => fingerprint({ ...r, updatedAt: '' })
 const canDelegate = (p: Sharing) => p.scope === 'details' && p.delegateFeedback === true
 
 function delegatedProject(p: Project): DelegatedProject {
+  const sharedSummaryImage = (value?: string) => {
+    if (!value) return {}
+    if (/^https?:\/\//i.test(value)) return { summaryImage: value }
+    return { hasSummaryImage: true as const }
+  }
   return { revision: p.revision, attachmentFeedback: true, decisionAttachments: true, tasks: p.tasks.flatMap(t => {
     if (t.phase === 'paused') return []
-    const decisions = t.decisions.filter(d => d.answer === undefined).map(({ id, question, options, artifactIds, presentationRevision }) =>
-      ({ id, question, options, ...(presentationRevision !== undefined && { presentationRevision }),
+    const decisions = t.decisions.filter(d => d.answer === undefined).map(({ id, question, summaryImage, options, artifactIds, presentationRevision }) =>
+      ({ id, question, options, ...sharedSummaryImage(summaryImage), ...(presentationRevision !== undefined && { presentationRevision }),
         ...(artifactIds && { artifactIds: artifactIds.filter(id => t.artifacts.some(a => a.id === id && !a.expired)) }) }))
-    const acceptance = t.phase === 'ready' ? t.acceptance.filter(a => a.status === 'pending').map(({ id, title, details, artifactIds, revision, status, fingerprint }) => ({ id, title, details, artifactIds, revision, status, fingerprint })) : []
+    const acceptance = t.phase === 'ready' ? t.acceptance.filter(a => a.status === 'pending').map(({ id, title, details, summaryImage, artifactIds, revision, status, fingerprint }) =>
+      ({ id, title, details: details || (summaryImage ? '见摘要图' : details), ...sharedSummaryImage(summaryImage), artifactIds, revision, status, fingerprint })) : []
     const version = blockedRevision(t)
     if (!decisions.length && !acceptance.length && version === undefined) return []
     const ids = new Set([...acceptance, ...decisions].flatMap(a => a.artifactIds ?? []))
@@ -263,12 +269,33 @@ function receivedFeedback(raw: unknown): DelegatedProject {
     if (t.blockedRevision !== undefined && (t.phase !== 'blocked' || t.blockedStatus !== undefined && t.blockedStatus !== 'replied')) fail('对端受阻项格式不正确')
     return { id: text(t.id, '任务编号', 200), title: text(t.title, '任务名称', 200), phase: t.phase,
       ...(t.blockedRevision !== undefined && { blockedRevision: revision(t.blockedRevision), ...(t.blockedStatus && { blockedStatus: t.blockedStatus }), progress: text(t.progress, '受阻说明', 16000) }),
-      decisions: list(t.decisions, 100).map(d => ({ id: text(d.id, '决定编号', 200), question: text(d.question, '问题', 4000), options: strings(d.options, '选项', 10).map(x => text(x, '选项', 200)),
-        ...(d.presentationRevision !== undefined && { presentationRevision: revision(d.presentationRevision) }),
-        ...(d.artifactIds !== undefined && { artifactIds: strings(d.artifactIds, '关联成果') }) })),
+      decisions: list(t.decisions, 100).map(d => {
+        if (d.hasSummaryImage !== undefined && typeof d.hasSummaryImage !== 'boolean') fail('对端摘要图标记格式不正确')
+        const summaryImage = d.summaryImage === undefined ? undefined : text(d.summaryImage, '摘要图链接', 4096)
+        if (summaryImage !== undefined) {
+          if (!/^https?:\/\//i.test(summaryImage)) fail('对端摘要图链接格式不正确')
+          try { new URL(summaryImage) } catch { fail('对端摘要图链接格式不正确') }
+        }
+        return { id: text(d.id, '决定编号', 200), question: text(d.question, '问题', 4000), options: strings(d.options, '选项', 10).map(x => text(x, '选项', 200)),
+          ...(d.hasSummaryImage === true && { hasSummaryImage: true as const }),
+          ...(summaryImage && { summaryImage }),
+          ...(d.presentationRevision !== undefined && { presentationRevision: revision(d.presentationRevision) }),
+          ...(d.artifactIds !== undefined && { artifactIds: strings(d.artifactIds, '关联成果') }) }
+      }),
       acceptance: list(t.acceptance, 100).map(a => {
         if (t.phase !== 'ready' || a.status !== 'pending' || typeof a.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(a.fingerprint)) fail('对端验收格式不正确')
-        return { id: text(a.id, '验收编号', 200), title: text(a.title, '验收标题', 200), details: text(a.details, '验收步骤', 8000), artifactIds: strings(a.artifactIds, '成果编号'), revision: revision(a.revision), fingerprint: a.fingerprint, status: 'pending' }
+        if (a.hasSummaryImage !== undefined && typeof a.hasSummaryImage !== 'boolean') fail('对端摘要图标记格式不正确')
+        const summaryImage = a.summaryImage === undefined ? undefined : text(a.summaryImage, '摘要图链接', 4096)
+        if (summaryImage !== undefined) {
+          if (!/^https?:\/\//i.test(summaryImage)) fail('对端摘要图链接格式不正确')
+          try { new URL(summaryImage) } catch { fail('对端摘要图链接格式不正确') }
+        }
+        const hasSummary = a.hasSummaryImage === true || !!summaryImage
+        const details = a.details === '' && hasSummary ? '' : text(a.details, '验收步骤', 8000)
+        return { id: text(a.id, '验收编号', 200), title: text(a.title, '验收标题', 200), details,
+          ...(a.hasSummaryImage === true && { hasSummaryImage: true as const }),
+          ...(summaryImage && { summaryImage }),
+          artifactIds: strings(a.artifactIds, '成果编号'), revision: revision(a.revision), fingerprint: a.fingerprint, status: 'pending' }
       }),
       artifacts: list(t.artifacts, 1000).map(a => {
         const url = a.url === '' ? '' : text(a.url, '成果链接', 4096)
@@ -693,6 +720,31 @@ export class WorkspaceLinks {
   private async artifactSource(peer: Peer, ref: ArtifactRef) {
     const project = (await this.projects()).find(p => p.ref.id === ref.projectId)
     if (!project || project.ref.hostId !== 'local' || !canDelegate(peer) || !isProjectShared(project, peer)) fail(reasonText('denied'))
+    const summaryTarget = parseSummaryImageArtifactId(ref.artifactId)
+    if (summaryTarget) {
+      const task = project.tasks.find(t => t.id === ref.taskId)
+      const delegatedTask = delegatedProject(project).tasks.find(t => t.id === ref.taskId)
+      if (!task || !delegatedTask) fail(reasonText('withdrawn'))
+      let summaryImage: string | undefined
+      let version: string
+      if (summaryTarget.kind === 'acceptance') {
+        const item = task.acceptance.find(a => a.id === summaryTarget.itemId)
+        if (!item?.summaryImage) fail(reasonText('unregistered'))
+        if (!delegatedTask.acceptance.some(a => a.id === summaryTarget.itemId && a.hasSummaryImage)) fail(reasonText('withdrawn'))
+        summaryImage = item.summaryImage
+        version = `summary:acceptance:${item.revision}:${item.fingerprint.slice(0, 16)}`
+      } else {
+        const item = task.decisions.find(d => d.id === summaryTarget.itemId)
+        if (!item?.summaryImage) fail(reasonText('unregistered'))
+        if (!delegatedTask.decisions.some(d => d.id === summaryTarget.itemId && d.hasSummaryImage)) fail(reasonText('withdrawn'))
+        summaryImage = item.summaryImage
+        version = `summary:decision:${item.presentationRevision ?? 1}:${fingerprint(summaryImage).slice(0, 16)}`
+      }
+      if (/^https?:/i.test(summaryImage)) fail(reasonText('web'))
+      if (!previewImageTypes.has(fileType(summaryImage))) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
+      const { root, url } = await projectArtifactLocation(this.orca.host, project.ref, summaryImage)
+      return { root, file: url, version, maxBytes: maxPreviewImageBytes, imageOnly: true as const }
+    }
     const artifact = project.tasks.find(t => t.id === ref.taskId)?.artifacts.find(a => a.id === ref.artifactId)
     if (!artifact) fail(reasonText('unregistered'))
     if (artifact.expired) fail(reasonText('expired'))

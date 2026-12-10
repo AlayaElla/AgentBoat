@@ -2545,3 +2545,163 @@ test('T62 capacity old unknown native mail does not lower the limit or add archi
     console.log('T62 old unknown mail', JSON.stringify({ before: recordBytes(original), after: recordBytes(saved), archiveIO: 0 }))
   } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
 })
+
+test('summaryImage validates paths, allows empty details, bumps revisions and stays plain text in CLI reads', async () => {
+  const { taskRead, briefOverview } = await import('./cli-projection.mjs')
+  const { overview } = await import('./store')
+  const p = fresh(refs[0]), root = refs[0].path
+  const comic1 = path.join(root, 'shots', 'comic-v1.png'), comic2 = path.join(root, 'shots', 'comic-v2.png')
+  const baseTask = {
+    id: 'dual-track', title: '双轨展示', goal: '图配纯文字版', phase: 'ready' as const,
+    artifacts: [{ id: 'doc-v1', label: '成果文档', url: path.join(root, 'README.md'), version: 'v1' }]
+  }
+  for (const bad of ['', '   ', 'relative/comic.png', 'data:image/png;base64,AAAA', path.join(path.dirname(root), 'outside.png'), 'https://' + 'a'.repeat(4096) + '.png']) {
+    assert.throws(() => submitTask(p, { ...baseTask, acceptance: [{ id: 'a1', title: '验收一', details: '说明', summaryImage: bad, artifactIds: ['doc-v1'] }] }))
+  }
+  assert.throws(() => submitTask(p, { ...baseTask, acceptance: [{ id: 'a1', title: '验收一', details: '', artifactIds: ['doc-v1'] }] }), /核对方式与预期/)
+
+  // Acceptance with summaryImage and empty details is accepted, without mixing summaryImage into artifacts.
+  submitTask(p, {
+    ...baseTask,
+    acceptance: [{ id: 'a1', title: '验收一', details: '', summaryImage: comic1, artifactIds: ['doc-v1'] }],
+    decisions: [{ id: 'd1', question: '选哪个方案？', summaryImage: comic1, options: ['方案 A', '方案 B'] }]
+  })
+  assert.deepEqual(p.tasks[0].artifacts.map(a => a.id), ['doc-v1'])
+  assert.equal(p.tasks[0].acceptance[0].summaryImage, path.resolve(comic1))
+  assert.equal(p.tasks[0].acceptance[0].details, '')
+  assert.equal(p.tasks[0].acceptance[0].revision, 1)
+  assert.equal(p.tasks[0].decisions[0].summaryImage, path.resolve(comic1))
+  const firstPresRev = p.tasks[0].decisions[0].presentationRevision
+
+  // Identical resubmit does not bump revision; updating or removing summaryImage bumps revision / presentationRevision.
+  submitTask(p, {
+    ...baseTask,
+    acceptance: [{ id: 'a1', title: '验收一', details: '', summaryImage: comic1, artifactIds: ['doc-v1'] }],
+    decisions: [{ id: 'd1', summaryImage: comic1 }]
+  })
+  assert.equal(p.tasks[0].acceptance[0].revision, 1)
+  assert.equal(p.tasks[0].decisions[0].presentationRevision, firstPresRev)
+
+  p.revision++
+  submitTask(p, {
+    ...baseTask,
+    acceptance: [{ id: 'a1', title: '验收一', details: '纯文字核对要点', summaryImage: comic2, artifactIds: ['doc-v1'] }],
+    decisions: [{ id: 'd1', summaryImage: comic2 }]
+  })
+  assert.equal(p.tasks[0].acceptance[0].revision, 2)
+  assert.equal(p.tasks[0].acceptance[0].summaryImage, path.resolve(comic2))
+  assert.equal(p.tasks[0].acceptance[0].details, '纯文字核对要点')
+  assert.equal(p.tasks[0].decisions[0].summaryImage, path.resolve(comic2))
+  assert.equal(p.tasks[0].decisions[0].presentationRevision, p.revision + 1)
+
+  // CLI projections stay plain text with path reference only (no image bytes).
+  const readTask = taskRead(p, p.tasks[0], false)
+  assert.equal(readTask.task.acceptance[0].details, '纯文字核对要点')
+  assert.equal(readTask.task.acceptance[0].summaryImage, path.resolve(comic2))
+  assert.equal(readTask.task.decisions[0].question, '选哪个方案？')
+  assert.equal(readTask.task.decisions[0].summaryImage, path.resolve(comic2))
+  const brief = briefOverview(overview([p], { version: 1, revision: 0, runId: '', requests: [] }))
+  assert.equal(brief.attention.some(i => i.kind === 'review' && i.summary === '验收一'), true)
+  assert.equal(brief.attention.some(i => i.kind === 'decision' && i.summary === '选哪个方案？'), true)
+  assert.equal(JSON.stringify(brief).includes(comic2), false)
+
+  // Omitting summaryImage on acceptance clears it and bumps revision.
+  submitTask(p, {
+    ...baseTask,
+    acceptance: [{ id: 'a1', title: '验收一', details: '纯文字核对要点', artifactIds: ['doc-v1'] }]
+  })
+  assert.equal(p.tasks[0].acceptance[0].revision, 3)
+  assert.equal(p.tasks[0].acceptance[0].summaryImage, undefined)
+})
+
+test('project.summaryImagePreview streams contained local comic images without registering artifacts and rejects unsafe targets', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'summary-image-preview-'))
+  try {
+    const dir = path.join(temp, 'project'), shots = path.join(dir, 'shots'), outside = path.join(temp, 'outside')
+    await mkdir(shots, { recursive: true }); await mkdir(outside, { recursive: true })
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+    const webpBytes = Buffer.alloc(300_000, 0x42)
+    const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>')
+    await writeFile(path.join(shots, 'acc.png'), pngBytes)
+    await writeFile(path.join(shots, 'dec.webp'), webpBytes)
+    await writeFile(path.join(shots, 'card.svg'), svgBytes)
+    await writeFile(path.join(shots, 'notes.md'), '# not image')
+    await writeFile(path.join(shots, 'huge.png'), Buffer.alloc(10 * 1024 ** 2 + 1))
+    await writeFile(path.join(shots, 'real.md'), '# real deliverable')
+    await writeFile(path.join(outside, 'secret.png'), pngBytes)
+    const escapeLink = path.join(shots, 'escape')
+    await symlink(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const ref = { ...refs[0], id: 'p-sum', path: dir }
+    const remote = { ...refs[1], id: 'p-rem', hostId: 'remote' }
+    const p = fresh(ref)
+    submitTask(p, {
+      id: 't-sum', title: '漫画卡片', goal: '验证摘要图预览', phase: 'ready',
+      artifacts: [{ id: 'doc', label: '真实成果', url: path.join(shots, 'real.md'), version: 'v1' }],
+      acceptance: [
+        { id: 'a-png', title: 'PNG 卡片', details: '', summaryImage: path.join(shots, 'acc.png'), artifactIds: ['doc'] },
+        { id: 'a-svg', title: 'SVG 卡片', details: '文字版', summaryImage: path.join(shots, 'card.svg'), artifactIds: ['doc'] },
+        { id: 'a-md', title: '非图卡片', details: '', summaryImage: path.join(shots, 'notes.md'), artifactIds: ['doc'] },
+        { id: 'a-huge', title: '超限卡片', details: '', summaryImage: path.join(shots, 'huge.png'), artifactIds: ['doc'] },
+        { id: 'a-link', title: '逃逸卡片', details: '', summaryImage: path.join(escapeLink, 'secret.png'), artifactIds: ['doc'] },
+        { id: 'a-web', title: '外链卡片', details: '', summaryImage: 'https://example.com/comic.png', artifactIds: ['doc'] },
+        { id: 'a-miss', title: '缺失卡片', details: '', summaryImage: path.join(shots, 'missing.png'), artifactIds: ['doc'] }
+      ],
+      decisions: [
+        { id: 'd-webp', question: '选方案', summaryImage: path.join(shots, 'dec.webp'), options: ['A', 'B'] }
+      ]
+    })
+    // Confirm none of the summary images entered task.artifacts.
+    assert.deepEqual(p.tasks[0].artifacts.map(a => a.id), ['doc'])
+    // Manually inject an outside path to verify handler defense-in-depth.
+    p.tasks[0].acceptance.push({
+      ...p.tasks[0].acceptance[0], id: 'a-outside', summaryImage: `${dir}${path.sep}..${path.sep}outside${path.sep}secret.png`
+    })
+    const host = mockHost({ storage: { [`project:${ref.id}`]: p as any }, results: { 'workspace.list': { workspaces: [], truncated: false } } })
+    let c!: ReturnType<typeof createCoordinator>
+    const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [ref, remote] }, undefined, path.join(temp, 'exports')) } }, { host })
+    try {
+      const preview = (kind: 'acceptance' | 'decision', itemId: string, extra?: { offset?: number; key?: string; projectId?: string; taskId?: string }) =>
+        worker.request('project.summaryImagePreview', {
+          projectId: extra?.projectId ?? ref.id, taskId: extra?.taskId ?? 't-sum', kind, itemId,
+          ...(extra?.offset !== undefined ? { offset: extra.offset } : {}), ...(extra?.key !== undefined ? { key: extra.key } : {})
+        })
+      const readAll = async (kind: 'acceptance' | 'decision', itemId: string) => {
+        const info = await preview(kind, itemId) as { name: string; type: string; size: number; key: string }
+        assert.equal(JSON.stringify(info).includes(temp), false)
+        const parts: Buffer[] = []
+        let offset = 0
+        while (offset < info.size) {
+          const chunk = await preview(kind, itemId, { offset, key: info.key }) as string
+          const raw = Buffer.from(chunk, 'base64')
+          parts.push(raw)
+          offset += raw.length
+        }
+        return { info, bytes: Buffer.concat(parts) }
+      }
+      const acc = await readAll('acceptance', 'a-png')
+      assert.equal(acc.info.name, 'acc.png'); assert.equal(acc.info.type, 'image/png'); assert.deepEqual(acc.bytes, pngBytes)
+      const dec = await readAll('decision', 'd-webp')
+      assert.equal(dec.info.name, 'dec.webp'); assert.equal(dec.info.type, 'image/webp'); assert.deepEqual(dec.bytes, webpBytes)
+      const svg = await readAll('acceptance', 'a-svg')
+      assert.equal(svg.info.type, 'image/svg+xml'); assert.deepEqual(svg.bytes, svgBytes)
+
+      await assert.rejects(() => preview('acceptance', 'a-png', { offset: 0, key: 'stale' }), /图片已变化/)
+      await assert.rejects(() => preview('acceptance', 'a-md'), /仅支持预览 PNG、JPEG、GIF、WebP 或 SVG/)
+      await assert.rejects(() => preview('acceptance', 'a-huge'), /10 MiB/)
+      await assert.rejects(() => preview('acceptance', 'a-web'), /仅支持预览本机摘要图/)
+      await assert.rejects(() => preview('acceptance', 'a-png', { projectId: remote.id }), /本机摘要图/)
+      await assert.rejects(() => preview('acceptance', 'missing-id'), /本机摘要图/)
+      for (const [id, pattern] of [['a-outside', /不属于当前项目/], ['a-link', /不属于当前项目/], ['a-miss', /不存在或无法访问/]] as const) {
+        await assert.rejects(() => preview('acceptance', id), (err: unknown) => {
+          assert.ok(err instanceof Error)
+          assert.match(err.message, pattern)
+          assert.equal(err.message.includes(temp), false)
+          return true
+        })
+      }
+      await worker.request('project.visibility', { projectId: ref.id, revision: (await c.store.get(ref.id)).revision, hidden: true })
+      await assert.rejects(() => preview('acceptance', 'a-png'), /项目已隐藏/)
+    } finally { c.stop(); await worker.deactivate() }
+  } finally { await rm(temp, { recursive: true, force: true }) }
+})

@@ -12,13 +12,13 @@ export interface ProjectRef {
 export interface Artifact { id: string; label: string; url: string; version: string; kind?: import('./artifact-kind').ArtifactKind; registeredAt?: string; expired?: boolean; expiryReason?: string }
 interface UserFeedback { at: string; revision: number; result: string; note: string; source?: string; attachments?: import('./feedback-drafts').FeedbackAttachment[]; presentationRevision?: number }
 export interface Acceptance {
-  id: string; title: string; details: string; artifactIds: string[]; revision: number
+  id: string; title: string; details: string; summaryImage?: string; artifactIds: string[]; revision: number
   status: 'pending' | 'passed' | 'changes_requested' | 'discarded'; history: UserFeedback[]
   fingerprint: string; submittedAt?: string
 }
 interface Decision {
   // An omitted answer is pending. Null records a discard without inventing an answer.
-  id: string; question: string; options: string[]; artifactIds?: string[]; answer?: string | null; history: UserFeedback[]
+  id: string; question: string; summaryImage?: string; options: string[]; artifactIds?: string[]; answer?: string | null; history: UserFeedback[]
   orcaQuestions?: { id: string; runId: string; from: string }[]; presentedAt?: string; presentationRevision?: number
 }
 export interface Task {

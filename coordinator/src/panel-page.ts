@@ -1,6 +1,6 @@
 import type {} from 'orca/frame'
 import type { ProjectArtifactRef } from './protocol'
-import { previewArtifact, previewableImageTypes, readArtifactBytes, type PreviewFileInfo } from './artifact-preview'
+import { previewArtifact, previewImageUrl, previewableImageTypes, readArtifactBytes, type PreviewFileInfo } from './artifact-preview'
 import { artifactKind, artifactKindLabels } from './artifact-kind'
 import { artifactTitle, latestTaskArtifacts } from './artifact-versions.mjs'
 import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
@@ -1198,7 +1198,10 @@ type InlineImageEntry = {
   url?: string; blob?: Blob; name?: string; type?: string; size?: number
   method?: import('./link-artifacts').StreamMethod; error?: string; promise?: Promise<void>
 }
-type InlineImageSpec = { projectId: string; taskId: string; artifact: Artifact }
+type InlineImageSpec =
+  | { kind: 'artifact'; projectId: string; taskId: string; artifact: Artifact }
+  | { kind: 'summary'; projectId: string; taskId: string; itemKind: 'acceptance' | 'decision'; itemId: string; title: string; summaryImage?: string; hasSummaryImage?: true }
+const summaryImageArtifactId = (kind: 'acceptance' | 'decision', itemId: string) => `summary:${kind}:${itemId}`
 const inlineImages = new Map<string, InlineImageEntry>()
 const inlineImageSpecs = new Map<string, InlineImageSpec>()
 const renderedInlineKeys = new Set<string>()
@@ -1252,6 +1255,12 @@ function runRemoteImageLoad<T>(peerId: string, work: () => Promise<T>): Promise<
 }
 const inlineImageCacheKey = (projectId: string, taskId: string, ar: Artifact) =>
   JSON.stringify([projectId, taskId, ar.id, ar.version, ar.url])
+const summaryImageCacheKey = (projectId: string, taskId: string, itemKind: 'acceptance' | 'decision', itemId: string, versionTag: string, sourceTag: string) =>
+  JSON.stringify(['summary', projectId, taskId, itemKind, itemId, versionTag, sourceTag])
+function hasCardSummaryImage(projectId: string, item: { summaryImage?: string; hasSummaryImage?: true }) {
+  if (isRemote(projectId)) return item.hasSummaryImage === true || !!(item.summaryImage && /^https?:\/\//i.test(item.summaryImage))
+  return !!item.summaryImage
+}
 function isInlineImageArtifact(projectId: string, ar: Artifact): boolean {
   if (ar.expired || artifactKind(ar) !== 'image' || /^https?:\/\//i.test(ar.url)) return false
   if (isRemote(projectId)) return !ar.url
@@ -1266,7 +1275,7 @@ function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
   }
   const spec = inlineImageSpecs.get(cacheKey)
   if (!spec) return Promise.resolve()
-  const { projectId, taskId, artifact } = spec
+  const { projectId, taskId } = spec
   if (isRemote(projectId)) {
     const unavailable = remoteUnavailable(projectId)
     if (unavailable) {
@@ -1285,7 +1294,8 @@ function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
       let file: PreviewFileInfo, bytes: Uint8Array<ArrayBuffer> | null
       if (isRemote(projectId)) {
         const [peerId, sourceProject] = JSON.parse(projectId) as [string, string]
-        const ref = { id: peerId, projectId: sourceProject, taskId, artifactId: artifact.id }
+        const artifactId = spec.kind === 'artifact' ? spec.artifact.id : summaryImageArtifactId(spec.itemKind, spec.itemId)
+        const ref = { id: peerId, projectId: sourceProject, taskId, artifactId }
         const fetched = await runRemoteImageLoad(peerId, async () => {
           const info = await req('workspace.linkArtifact', ref, 120_000) as PreviewFileInfo
           if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
@@ -1294,8 +1304,18 @@ function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
           return { info, data }
         })
         file = fetched.info; bytes = fetched.data
+      } else if (spec.kind === 'summary') {
+        const ref = { projectId, taskId, kind: spec.itemKind, itemId: spec.itemId }
+        const fetched = await runLocalImageLoad(async () => {
+          const info = await req('project.summaryImagePreview', ref) as PreviewFileInfo
+          if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
+          if (info.size > maxInlineImageBytes) throw Error('图片超过 10 MiB 预览上限')
+          const data = await readArtifactBytes(info, (key, offset) => req('project.summaryImagePreview', { ...ref, key, offset }))
+          return { info, data }
+        })
+        file = fetched.info; bytes = fetched.data
       } else {
-        const ref = { projectId, taskId, artifactId: artifact.id }
+        const ref = { projectId, taskId, artifactId: spec.artifact.id }
         const fetched = await runLocalImageLoad(async () => {
           const info = await req('project.artifactPreview', ref) as PreviewFileInfo
           if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
@@ -1375,6 +1395,103 @@ async function previewImageArtifact(projectId: string, taskId: string, artifact:
     () => req('project.artifactPreview', ref),
     (key, offset) => req('project.artifactPreview', { ...ref, key, offset }), { openAction })
 }
+async function previewSummaryImage(cacheKey: string) {
+  const spec = inlineImageSpecs.get(cacheKey)
+  if (!spec || spec.kind !== 'summary') return
+  let cached = inlineImages.get(cacheKey)
+  if (cached?.status === 'loading' && cached.promise) {
+    await cached.promise
+    cached = inlineImages.get(cacheKey)
+  }
+  const { projectId, taskId, itemKind, itemId, title } = spec
+  if (cached?.status === 'ready' && cached.blob && cached.name && cached.type) {
+    touchInlineImage(cacheKey, cached)
+    const ref = isRemote(projectId) ? (() => {
+      const [id, sourceProject] = JSON.parse(projectId) as [string, string]
+      return { id, projectId: sourceProject, taskId, artifactId: summaryImageArtifactId(itemKind, itemId) }
+    })() : undefined
+    return previewArtifact(title, ref,
+      () => Promise.reject(Error('cached')), () => Promise.reject(Error('cached')),
+      { cached: { name: cached.name, type: cached.type, size: cached.size ?? cached.blob.size, blob: cached.blob, method: cached.method } })
+  }
+  if (isRemote(projectId)) {
+    const [id, sourceProject] = JSON.parse(projectId) as [string, string]
+    const ref = { id, projectId: sourceProject, taskId, artifactId: summaryImageArtifactId(itemKind, itemId) }
+    return previewArtifact(title, ref,
+      () => req('workspace.linkArtifact', ref, 120_000),
+      (key, offset) => req('workspace.readLinkArtifact', { id, key, offset }))
+  }
+  const ref = { projectId, taskId, kind: itemKind, itemId }
+  return previewArtifact(title, undefined,
+    () => req('project.summaryImagePreview', ref),
+    (key, offset) => req('project.summaryImagePreview', { ...ref, key, offset }))
+}
+function summaryImageBlock(
+  projectId: string,
+  taskId: string,
+  itemKind: 'acceptance' | 'decision',
+  itemId: string,
+  title: string,
+  summaryImage: string | undefined,
+  hasSummaryImage: true | undefined,
+  versionTag: string
+) {
+  if (summaryImage && /^https?:\/\//i.test(summaryImage)) {
+    return el('div', { class: 'summary-image-wrap', 'data-key': `summary-img-${itemKind}-${itemId}` },
+      el('button', {
+        type: 'button', class: 'summary-image-btn', title, 'aria-label': `预览结果图 · ${title}`,
+        onclick: () => { previewImageUrl(title, summaryImage) }
+      }, el('span', { class: 'summary-image-media' },
+        el('img', { class: 'summary-image-img', 'data-key': 'img', src: summaryImage, alt: title, loading: 'lazy', decoding: 'async' }))))
+  }
+  const cacheKey = summaryImageCacheKey(projectId, taskId, itemKind, itemId, versionTag, hasSummaryImage ? 'peer' : summaryImage ?? '')
+  renderedInlineKeys.add(cacheKey)
+  inlineImageSpecs.set(cacheKey, { kind: 'summary', projectId, taskId, itemKind, itemId, title, summaryImage, hasSummaryImage })
+  const entry = inlineImages.get(cacheKey)
+  if (entry?.status === 'error') {
+    return el('div', { class: 'summary-image-wrap is-error', 'data-key': `summary-img-${itemKind}-${itemId}` },
+      el('div', { class: 'summary-image-fallback' },
+        el('span', { class: 'xs muted any' }, `${title} · ${entry.error || '结果图加载失败'}`),
+        row(button('重试预览', () => { void loadInlineImage(cacheKey, true) }, 'sm'))))
+  }
+  const media = entry?.status === 'ready' && entry.url
+    ? el('img', {
+        class: 'summary-image-img', 'data-key': 'img', src: entry.url, alt: title, decoding: 'async',
+        onerror: () => {
+          const currentEntry = inlineImages.get(cacheKey)
+          if (currentEntry && currentEntry.url && currentEntry.url === entry.url) {
+            URL.revokeObjectURL(currentEntry.url)
+            inlineImageBytes = Math.max(0, inlineImageBytes - (currentEntry.size ?? 0))
+            inlineImages.set(cacheKey, { status: 'error', error: '图片无法解码' })
+            schedulePreviewRender()
+          }
+        }
+      })
+    : el('span', { class: 'summary-image-sk', 'data-key': 'sk', role: 'status', 'aria-label': `正在加载结果图 · ${title}` })
+  return el('div', {
+    class: 'summary-image-wrap', 'data-key': `summary-img-${itemKind}-${itemId}`,
+    'data-preview-key': entry ? undefined : cacheKey
+  }, el('button', {
+    type: 'button', class: 'summary-image-btn', title, 'aria-label': `预览结果图 · ${title}`,
+    onclick: () => { void previewSummaryImage(cacheKey) }
+  }, el('span', { class: 'summary-image-media' }, media)))
+}
+function plainTextDetails(detailKey: string, textValue: string, tagName: 'p' | 'h3' = 'p', cls = 'any') {
+  if (!textValue.trim()) return null
+  const expanded = expandedDetails.has(detailKey)
+  const bodyId = `${active.key}-plain-${shortHash(detailKey)}`
+  return el('div', { class: 'card-details-wrap summary-plain-wrap', 'data-key': 'plain-' + detailKey },
+    el('button', {
+      type: 'button', class: 'btn text sm details-toggle summary-plain-toggle',
+      'aria-expanded': String(expanded), 'aria-controls': bodyId,
+      onclick: () => {
+        if (expanded) expandedDetails.delete(detailKey)
+        else expandedDetails.add(detailKey)
+        render()
+      }
+    }, expanded ? '收起纯文字版 ▴' : '查看纯文字版 ▾'),
+    expanded ? el(tagName, { id: bodyId, class: `${cls} card-details summary-plain-text` }, textValue) : null)
+}
 function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string, ids?: string[]) {
   const matched = t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired)
   if (!matched.length) return null
@@ -1391,7 +1508,7 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
   const thumbs = visible.map(ar => {
     const cacheKey = inlineImageCacheKey(projectId, t.id, ar)
     renderedInlineKeys.add(cacheKey)
-    inlineImageSpecs.set(cacheKey, { projectId, taskId: t.id, artifact: ar })
+    inlineImageSpecs.set(cacheKey, { kind: 'artifact', projectId, taskId: t.id, artifact: ar })
     const entry = inlineImages.get(cacheKey)
     const title = artifactTitle(ar)
     if (entry?.status === 'error') {
@@ -1593,7 +1710,15 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       }
       // Controls can also be mounted in an inline row of the same task.
       const group = `${active.key}-${projectId}-${k}-${only ?? 'full'}`
-      return keyed(card(collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any'),
+      const hasSummary = hasCardSummaryImage(projectId, d)
+      const summaryTitle = d.question.split(/\r?\n/)[0].slice(0, 60) || '待决定说明图'
+      return keyed(card(
+        hasSummary
+          ? [
+              summaryImageBlock(projectId, t.id, 'decision', d.id, summaryTitle, d.summaryImage, d.hasSummaryImage, String(d.presentationRevision ?? 1)),
+              plainTextDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'p', 'any')
+            ]
+          : collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any'),
         attentionArtifacts(projectId, t, `decision-${d.id}`, d.artifactIds),
         [...d.options, '其他'].map(option => check(option, option === '其他' ? draft?.answer !== undefined && !d.options.includes(draft.answer) : draft?.answer === option,
           () => answer(option === '其他' ? '' : option), { type: 'radio', name: group, value: option })),
@@ -1603,8 +1728,14 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
     }), acceptance.map(a => {
       const base = acceptanceDraft(t.id, a)
       const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
+      const hasSummary = hasCardSummaryImage(projectId, a)
       return keyed(card(el('h3', { class: 'h2 any' }, a.title),
-        collapsibleDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details, 'p', 'any'),
+        hasSummary
+          ? [
+              summaryImageBlock(projectId, t.id, 'acceptance', a.id, a.title, a.summaryImage, a.hasSummaryImage, `${a.revision}:${a.fingerprint}`),
+              plainTextDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details, 'p', 'any')
+            ]
+          : collapsibleDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details, 'p', 'any'),
         attentionArtifacts(projectId, t, `acceptance-${a.id}`, a.artifactIds),
         row(...Object.keys(feedbackActions).map(result => resultButton(k, base, draft, result)),
           draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null), fileFields(k, draft, noteField(k, draft))), k)
