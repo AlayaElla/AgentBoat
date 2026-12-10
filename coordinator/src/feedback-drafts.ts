@@ -20,6 +20,14 @@ export type Sheets = Record<string, Sheet>
 export type Delta = { projectId: string; exact?: boolean; items: { key: string; version: number; value?: Draft | null }[]; attempt?: { version: number; value: Attempt | null }; dismiss?: string }
 export const emptySheet = (): Sheet => ({ entries: {}, versions: {}, floor: 0 })
 export const versionOf = (sheet: Sheet, key: string) => sheet.versions[key] ?? sheet.floor
+export function staleCleanupDelta(sheets: Sheets, projectId: string, isStale: (draft: Draft, key: string) => boolean): Delta | undefined {
+  const sheet = sheets[projectId]
+  if (!sheet || sheet.attempt) return
+  const items = Object.entries(sheet.entries)
+    .filter(([key, draft]) => draft.superseded || isStale(draft, key))
+    .map(([key]) => ({ key, version: versionOf(sheet, key), value: null as null }))
+  return items.length ? { projectId, items } : undefined
+}
 export function applyDelta(sheets: Sheets, change: Delta) {
   const { projectId, items, attempt } = change
   if (typeof projectId !== 'string' || !projectId || Object.hasOwn(Object.prototype, projectId) || !Array.isArray(items)) throw Error('草稿格式不正确')
@@ -48,6 +56,12 @@ export function applyDelta(sheets: Sheets, change: Delta) {
     sheet.versions.attempt = attempt.version + 1
   }
   if (change.dismiss && change.dismiss === feedbackFailure(sheet.attempt)) sheet.dismissed = change.dismiss
+  if (!sheet.attempt) {
+    for (const [key, entry] of Object.entries(sheet.entries)) if (entry.superseded) {
+      delete sheet.entries[key]
+      sheet.versions[key] = versionOf(sheet, key) + 1
+    }
+  }
   if (!sheet.attempt && !Object.keys(sheet.entries).length && (attempt || Object.keys(sheet.versions).length > 64)) {
     sheet.floor = Math.max(sheet.floor, ...Object.values(sheet.versions)) + 1
     sheet.versions = {}
