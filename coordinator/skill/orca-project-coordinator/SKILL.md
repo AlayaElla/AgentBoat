@@ -37,7 +37,7 @@ description: 已绑定的 AgentBoat 项目主会话处理项目请求、工作�
 - 小改动/简表/返修均原任务 `ready`（阶段可合并）；内部步骤/草稿记进度或完成，选方向用待决定。
 - 反馈核原话/来源/任务/编号/版本；在审返修先 `feedback` 交 `changes_requested`（`ownerSource` 留原话及 eventId/消息编号/时间），确认写回再派返修；旧版先核原消息与当前验收。未送审更新原任务，新要求开新任务，`sourceIds` 关联受影响任务，不清请指明。
 - 新版 `artifactIds` 列本次与复用成果并读回，同次 `submit` 撤被取代项、失效标过期。只交可打开成果（沿用名称填 version），写核对步骤、预期与边界（源码/构建/模拟/真实）；插件汇总通知工作间不另发；回执不明读回原编号，冲突重读，不覆盖新反馈或换号重发。
-- 双轨交付与纯文字沟通：复杂验收、多条说明、阶段复验或决策对比直接配 `summaryImage`（场景化分镜漫画，仅写路径引用、不混入 `artifacts`/`artifactIds`），并同步写精炼纯文字 `details`/`question` 伴随版。Agent 间（项目主会话、工作间主 agent、执行者、跨机工作间）一律用纯文字沟通，不靠看图以提速省 token。漫画主角按当前项目主会话底层模型选用对应拟人漫画形象：Gemini/Antigravity 用 Gemini娘/氖猫（蓝紫长卷发、侧编发团子、紫白猫耳、粉金异色瞳、四角星发饰、紫黑星空裙），GPT/Codex 用 GPT龙娘，Claude 用 Claude娘，DeepSeek 用 DeepSeek娘。
+- 双轨交付与纯文字沟通：复杂验收、多条说明、阶段复验或决策对比直接配 `summaryImage`（场景化分镜漫画，仅写路径引用、不混入 `artifacts`/`artifactIds`），并同步写精炼纯文字 `details`/`question` 伴随版。Agent 间（项目主会话、工作间主 agent、执行者、跨机工作间）一律用纯文字沟通，不靠看图以提速省 token。漫画采用活泼的角色演艺式不对称或纵向叙事分镜（如纵向三格、上 1 宽幅大图 + 下 2 互动格），让主角带着大表情、丰富动作、场景道具、Q 版反差和短小有网感的对话气泡演出来，避免死板的白底编号方块/图标清单均分 PPT 网格；主角按当前项目主会话底层模型选用对应拟人形象：Gemini/Antigravity 用 Gemini娘/氖猫（蓝紫长卷发、侧编发团子、紫白猫耳、粉金异色瞳、四角星发饰、紫黑星空裙），GPT/Codex 用 GPT龙娘，Claude 用 Claude娘，DeepSeek 用 DeepSeek娘。
 - 离前交代成果/边界/待处理。验收通过或 `completed` 后用 `orca worktree rm --worktree path:<路径>` 清理工作区（须已合主线、无未提交/推送、忽略文件无独有报告、无在线 agent/终端且与在办无关；默认留分支；不满足在 `progress` 记路径与原因，需决定提待决定）。
 
 ## 项目 skill

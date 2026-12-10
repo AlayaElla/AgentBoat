@@ -48,7 +48,7 @@
 - `submit` 回执含 requestId、原提交时间、Run、revision 和本次登记的执行记录。回执不明时按原编号读取；重放同一输入会返回原凭证。
 - 验收逐项显式填写本轮需打开核对的完整 `artifactIds`。同一验收编号更新时，这个数组整体替换原关联，「等你处理」按这份清单展示。比如在 `artifacts` 登记 `delivery-v2` 后，用 `{"id":"check-layout","title":"首页布局","details":"核对窄窗口中的主按钮","artifactIds":["delivery-v2"]}` 更新原验收。确需一起复核的既有成果可列入同一数组。提交后用 `read <projectId> --task <taskId>` 核对当前版本和清单。
 - 核对内容、`summaryImage` 或关联成果变化会开启新一版。验收的 `revision`、`status`、`history` 由插件维护。此前用户结论在任务详情的「记录」中可查。此前已登记的成果仍可从任务详情的「成果」或 `read <projectId> --task <taskId> --full` 找到。
-- `acceptance[].summaryImage` 与 `decisions[].summaryImage` 为可选结果描述图，仅存项目内绝对路径或 HTTP(S) 链接引用（绝不嵌入图片字节，不混入 `artifacts`/`artifactIds`）。配图时面板直接展示结果图并默认折叠 `details`/`question` 纯文字伴随版；`acceptance` 配有 `summaryImage` 时 `details` 可精简或为空。Agent 间读取 `read` / `overview` 直接使用纯文字版沟通。修改待决定项的 `summaryImage` 会更新 `presentationRevision`。
+- `acceptance[].summaryImage` 与 `decisions[].summaryImage` 为可选结果描述图，仅存项目内绝对路径或 HTTP(S) 链接引用（绝不嵌入图片字节，不混入 `artifacts`/`artifactIds`）。配图时面板按原图自然比例高度展示结果图并默认折叠 `details`/`question` 纯文字伴随版，点击预览弹窗支持点击空白处或按 Esc 关闭；`acceptance` 配有 `summaryImage` 时 `details` 可精简或为空。Agent 间读取 `read` / `overview` 直接使用纯文字版沟通。漫画采用活泼角色演艺式不对称或纵向分镜（避免呆板均分 PPT 编号卡片），主角按当前主会话模型对应拟人形象绘制。修改待决定项的 `summaryImage` 会更新 `presentationRevision`。
 - 决定的 `artifactIds` 选填，只能填写本任务已登记且未过期的成果编号。关联成果会在决定选项旁提供打开入口。给既有待决定项补关联时，保留任务阶段，`decisions` 只需提交 `{"id":"原决定编号","artifactIds":["成果编号"]}`。省略 `artifactIds` 保留原关联，传 `[]` 清除关联。问题、选项和答复方式沿用原记录。对方工作间需开放此项目的任务详情并允许代为处理，才能从同步的决定卡打开成果。
 - 在 acceptance 或 decisions 中用 `{"id":"旧项编号","discarded":true,"reason":"已由新版取代"}` 撤下待验收、需要修改的验收项或待决定项。沿用同一验收编号提交有变化的核对内容或成果，会更新当前版本。插件保存最近一次反馈及当前事项关联的成果。
 - 在 artifacts 中用 `{"id":"成果编号","expired":true,"reason":"已失效"}` 标为过期，原因选填。先撤下或处理引用它的待验收项，或更新、撤下、处理引用它的待决定项。可在同一次提交里更新或撤下。过期成果仅在任务详情和完整读取中保留。

@@ -60,6 +60,16 @@ async function showPdf(bytes: Uint8Array, body: HTMLElement, dialog: HTMLDialogE
   await draw()
 }
 
+function attachBlankClose(dialog: HTMLDialogElement, body: HTMLElement) {
+  const isBlank = (target: EventTarget | null) => target === dialog || target === body
+  let blankDown = false
+  dialog.addEventListener('pointerdown', e => { blankDown = e.button === 0 && isBlank(e.target) })
+  dialog.addEventListener('click', e => {
+    if (isBlank(e.target) && (blankDown || e.detail === 0)) dialog.close()
+    blankDown = false
+  })
+}
+
 export async function previewArtifact(
   label: string,
   ref: (ArtifactRef & { id: string }) | undefined,
@@ -83,6 +93,7 @@ export async function previewArtifact(
     dialog.append(open)
   }
   dialog.append(body, status)
+  attachBlankClose(dialog, body)
   dialog.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation() })
   dialog.addEventListener('close', () => dialog.remove(), { once: true })
   document.body.append(dialog); dialog.showModal()
@@ -163,6 +174,7 @@ export function previewImageUrl(label: string, url: string) {
   img.src = url
   body.append(img)
   dialog.append(title, close, body, status)
+  attachBlankClose(dialog, body)
   dialog.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation() })
   dialog.addEventListener('close', () => dialog.remove(), { once: true })
   document.body.append(dialog); dialog.showModal()

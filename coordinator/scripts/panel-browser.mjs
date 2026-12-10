@@ -3055,12 +3055,12 @@ try {
       assert.equal(await card1.getByText('已过期旧图').count(), 0);
       const singleStyle = await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => ({
         complete: img.complete, naturalWidth: img.naturalWidth, src: img.src,
-        maxHeight: getComputedStyle(img).maxHeight, objectFit: getComputedStyle(img).objectFit
+        maxHeight: getComputedStyle(img).maxHeight, maxWidth: getComputedStyle(img).maxWidth
       }));
       assert.equal(singleStyle.complete && singleStyle.naturalWidth > 0, true);
       assert.equal(singleStyle.src.startsWith('blob:'), true);
-      assert.equal(singleStyle.maxHeight, '220px');
-      assert.equal(singleStyle.objectFit, 'contain');
+      assert.equal(singleStyle.maxHeight, 'none');
+      assert.equal(singleStyle.maxWidth, '100%');
 
       // Card 2: 5 images -> 2-column grid capped at 4 + expand button + img-4 error fallback + img-5 lazy.
       await card2.locator('.artifact-gallery.grid .artifact-thumb-img').first().waitFor();
@@ -3136,15 +3136,20 @@ try {
       const decisionText = '决策纯文字版：方案甲采用漫画双轨展示，方案乙保留纯列表。';
       await page.evaluate(({ plainText, decisionText }) => {
         const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+        const tallSvg = btoa('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="520"><rect width="240" height="520" fill="#6366f1"/></svg>');
         const t = fixture.project.tasks[0];
         t.artifacts = [
           { id: 'doc-real', label: '交付说明文档', version: 'v1', url: '/example/docs/readme.md' },
           { id: 'shot-real', label: '真实成果截图', version: 'v1', url: '/example/shots/real.png' }
         ];
         t.acceptance = [
-          { id: 'acc-comic', title: '双轨漫画验收', details: plainText, summaryImage: '/example/comics/acc-comic.png', artifactIds: ['doc-real', 'shot-real'], revision: 2, status: 'pending', history: [], fingerprint: 'a'.repeat(64) },
+          { id: 'acc-comic', title: '双轨漫画验收', details: plainText, summaryImage: '/example/comics/acc-comic.svg', artifactIds: ['doc-real', 'shot-real'], revision: 2, status: 'pending', history: [], fingerprint: 'a'.repeat(64) },
           { id: 'acc-empty-text', title: '纯图验收卡', details: '', summaryImage: '/example/comics/only-comic.png', artifactIds: ['doc-real'], revision: 1, status: 'pending', history: [], fingerprint: 'b'.repeat(64) }
         ];
+        fixture.previewFiles = {
+          'summary:acceptance:acc-comic': { name: 'acc-comic.svg', type: 'image/svg+xml', data: tallSvg },
+          'shot-real': { name: 'real.svg', type: 'image/svg+xml', data: tallSvg }
+        };
         fixture.project.tasks[1].decisions[0].question = decisionText;
         fixture.project.tasks[1].decisions[0].summaryImage = '/example/comics/decision-comic.png';
         fixture.project.tasks[1].decisions[0].presentationRevision = 3;
@@ -3165,11 +3170,20 @@ try {
       const cardComic = body.locator('.card').filter({ has: page.getByRole('heading', { name: '双轨漫画验收', exact: true }) });
       const cardEmpty = body.locator('.card').filter({ has: page.getByRole('heading', { name: '纯图验收卡', exact: true }) });
 
-      // Comic summaryImage loads inline via project.summaryImagePreview and does not appear in deliverables.
+      // Comic summaryImage loads inline via project.summaryImagePreview at natural height (not squished) and does not appear in deliverables.
       await cardComic.locator('.summary-image-wrap img.summary-image-img').waitFor();
-      assert.equal(await cardComic.locator('.summary-image-wrap img.summary-image-img').evaluate(img => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:')), true);
+      const summaryImgMetrics = await cardComic.locator('.summary-image-wrap img.summary-image-img').evaluate(img => ({
+        ok: img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:'),
+        height: img.getBoundingClientRect().height,
+        maxHeight: getComputedStyle(img).maxHeight
+      }));
+      assert.equal(summaryImgMetrics.ok, true);
+      assert.equal(summaryImgMetrics.maxHeight, 'none');
+      assert.ok(summaryImgMetrics.height > 420, `expected natural height > 420px, got ${summaryImgMetrics.height}`);
       assert.equal(await cardComic.getByRole('button', { name: '打开成果 · 交付说明文档 · v1', exact: true }).count(), 1);
+      await cardComic.locator('.artifact-gallery.single').scrollIntoViewIfNeeded();
       await cardComic.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
+      assert.ok((await cardComic.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.getBoundingClientRect().height)) > 220);
       assert.equal(await cardComic.getByText('acc-comic').count(), 0);
 
       // Plain text details hidden by default; toggle expands and collapses cleanly.
@@ -3188,7 +3202,7 @@ try {
       await cardEmpty.locator('.summary-image-wrap img.summary-image-img').waitFor();
       assert.equal(await cardEmpty.getByRole('button', { name: '查看纯文字版 ▾', exact: true }).count(), 0);
 
-      // Clicking comic image opens modal preview with Save button (and no Open Artifact button, zero extra fetch).
+      // Clicking comic image opens modal preview; clicking image keeps it open, clicking blank area around image or backdrop closes it.
       const beforeModalCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length);
       await cardComic.getByRole('button', { name: '预览结果图 · 双轨漫画验收', exact: true }).click();
       const dialog = page.locator('dialog.artifact-preview[open]');
@@ -3196,7 +3210,13 @@ try {
       assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
       assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 0);
       assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length), beforeModalCalls);
-      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await dialog.locator('img').click();
+      assert.equal(await dialog.count(), 1);
+      await dialog.locator('> div').click({ position: { x: 4, y: 4 } });
+      await dialog.waitFor({ state: 'detached' });
+      await cardComic.getByRole('button', { name: '预览结果图 · 双轨漫画验收', exact: true }).click();
+      await dialog.locator('img').waitFor();
+      await page.mouse.click(4, 4);
       await dialog.waitFor({ state: 'detached' });
 
       // Decision card with summaryImage renders comic inline, hides question behind toggle, keeps radio options usable.
