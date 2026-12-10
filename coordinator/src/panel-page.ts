@@ -1,6 +1,6 @@
 import type {} from 'orca/frame'
 import type { ProjectArtifactRef } from './protocol'
-import { previewArtifact } from './artifact-preview'
+import { previewArtifact, previewableImageTypes, readArtifactBytes, type PreviewFileInfo } from './artifact-preview'
 import { artifactKind, artifactKindLabels } from './artifact-kind'
 import { artifactTitle, latestTaskArtifacts } from './artifact-versions.mjs'
 import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
@@ -125,6 +125,7 @@ function clearChoices(id: string) { editChoices(id, Object.keys(choices(id)).map
 const inlineRows = new Map<string, Frame>()
 const expandedRows = new Set<string>(), folded = new Map<string, boolean>()
 const collapsedInboxGroups = new Set<string>()
+const expandedGalleries = new Set<string>(), expandedDetails = new Set<string>()
 let error = '', notice = '', busy = false, more = false, nav = 0, refreshing = false, refreshSeq = 0
 let changesDuringFeedback: Map<string, number> | undefined
 let overviewIssue = ''
@@ -327,7 +328,7 @@ function updateNode(old: Node, next: Node) {
   }
   for (const { name } of Array.from(old.attributes)) if (name !== 'data-navigating' && !(name === 'open' && old instanceof HTMLDetailsElement) && !next.hasAttribute(name)) old.removeAttribute(name)
   for (const { name, value } of Array.from(next.attributes)) if (old.getAttribute(name) !== value) old.setAttribute(name, value)
-  for (const event of ['onclick', 'onchange', 'oninput', 'onblur', 'onkeydown', 'oncontextmenu', 'onpaste', 'ondragover', 'ondrop'] as const) (old as any)[event] = next[event]
+  for (const event of ['onclick', 'onchange', 'oninput', 'onblur', 'onkeydown', 'oncontextmenu', 'onpaste', 'ondragover', 'ondrop', 'onerror'] as const) (old as any)[event] = next[event]
   if (next.dataset.skip !== undefined) return
   updateChildren(old, next)
   if (old instanceof HTMLInputElement && next instanceof HTMLInputElement) {
@@ -1086,17 +1087,12 @@ function closeArtifactMenu(restoreFocus = false) {
   node.remove()
   if (restoreFocus) opener.focus({ preventScroll: true })
 }
-function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, artifact: Artifact) {
-  const kind = artifactKindLabels[artifactKind(artifact)]
-  const badge = tag(kind, 'artifact-kind')
-  badge.setAttribute('aria-hidden', 'true')
-  entry.insertBefore(badge, entry.querySelector('.chev'))
-  entry.setAttribute('aria-description', [kind, entry.getAttribute('aria-description')].filter(Boolean).join(' · '))
+function attachArtifactMenu(entry: HTMLElement, projectId: string, taskId: string, artifact: Artifact, onPrimaryOpen?: () => void) {
   const ref = current?.ref.id === projectId ? current.ref : all.projects.find(p => p.ref.id === projectId)?.ref
   const web = /^https?:\/\//i.test(artifact.url), sharedFile = isRemote(projectId) && !artifact.url
   const reveal = !isRemote(projectId) && ref?.hostId === 'local' && !!artifact.url && !web
   if (!reveal && !web && !sharedFile) return entry
-  entry.title += reveal ? ' · 右键打开所在文件夹' : ' · 右键查看操作'
+  entry.title = [entry.title, reveal ? '右键打开所在文件夹' : '右键查看操作'].filter(Boolean).join(' · ')
   entry.setAttribute('aria-haspopup', 'menu')
   function show(opener: HTMLElement, x: number, y: number) {
     closeArtifactMenu()
@@ -1105,7 +1101,7 @@ function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, ar
     const extra = reveal ? action('打开所在文件夹', () => openArtifactFolder({ projectId, taskId, artifactId: artifact.id }, artifact.label)) : web
       ? action('在系统浏览器打开', () => openArtifactExternal(artifact.url))
       : action('预览或保存共享文件', () => previewSharedArtifact(projectId, taskId, artifact))
-    const open = action('打开成果', () => { opener.click() })
+    const open = action('打开成果', () => { if (onPrimaryOpen) onPrimaryOpen(); else opener.click() })
     const node = el('div', { class: 'artifact-menu', role: 'menu', 'aria-label': '成果操作', onkeydown: (e: KeyboardEvent) => {
       if (e.key === 'Tab') { closeArtifactMenu(true); return }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
@@ -1129,9 +1125,287 @@ function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, ar
   }
   return entry
 }
+function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, artifact: Artifact) {
+  const kind = artifactKindLabels[artifactKind(artifact)]
+  const badge = tag(kind, 'artifact-kind')
+  badge.setAttribute('aria-hidden', 'true')
+  entry.insertBefore(badge, entry.querySelector('.chev'))
+  entry.setAttribute('aria-description', [kind, entry.getAttribute('aria-description')].filter(Boolean).join(' · '))
+  return attachArtifactMenu(entry, projectId, taskId, artifact)
+}
 function artifactButtons(projectId: string, t: FeedbackTask, ids?: string[]) {
   return t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired).map(ar =>
     artifactEntry(button(`打开成果 · ${artifactTitle(ar)}`, () => openArtifact(projectId, t.id, ar), 'sm'), projectId, t.id, ar))
+}
+const maxInlineImageBytes = 10 * 1024 ** 2, maxInlineCachedImages = 40, maxInlineCachedBytes = 64 * 1024 ** 2
+const maxLocalImageConcurrency = 3
+const inlineImageExt = /\.(?:png|jpe?g|gif|webp|svg)$/i
+type InlineImageEntry = {
+  status: 'loading' | 'ready' | 'error'
+  url?: string; blob?: Blob; name?: string; type?: string; size?: number
+  method?: import('./link-artifacts').StreamMethod; error?: string; promise?: Promise<void>
+}
+type InlineImageSpec = { projectId: string; taskId: string; artifact: Artifact }
+const inlineImages = new Map<string, InlineImageEntry>()
+const inlineImageSpecs = new Map<string, InlineImageSpec>()
+const renderedInlineKeys = new Set<string>()
+let inlineImageBytes = 0, previewRenderScheduled = false
+function schedulePreviewRender() {
+  if (previewRenderScheduled || !all) return
+  previewRenderScheduled = true
+  requestAnimationFrame(() => { previewRenderScheduled = false; if (all) render() })
+}
+function touchInlineImage(cacheKey: string, entry: InlineImageEntry) {
+  inlineImages.delete(cacheKey)
+  inlineImages.set(cacheKey, entry)
+}
+function evictInlineImages() {
+  for (const [k, entry] of inlineImages) {
+    if (inlineImages.size <= maxInlineCachedImages && inlineImageBytes <= maxInlineCachedBytes) break
+    if (entry.status === 'loading' || renderedInlineKeys.has(k)) continue
+    if (entry.url) URL.revokeObjectURL(entry.url)
+    inlineImageBytes = Math.max(0, inlineImageBytes - (entry.size ?? 0))
+    inlineImages.delete(k)
+  }
+}
+window.addEventListener('pagehide', () => {
+  for (const entry of inlineImages.values()) if (entry.url) URL.revokeObjectURL(entry.url)
+  inlineImages.clear()
+  inlineImageBytes = 0
+})
+let activeLocalImageLoads = 0
+const localImageQueue: (() => void)[] = []
+function runLocalImageLoad<T>(work: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeLocalImageLoads++
+      work().then(resolve, reject).finally(() => {
+        activeLocalImageLoads--
+        localImageQueue.shift()?.()
+      })
+    }
+    if (activeLocalImageLoads < maxLocalImageConcurrency) start()
+    else localImageQueue.push(start)
+  })
+}
+const remoteImageByPeer = new Map<string, Promise<unknown>>()
+function runRemoteImageLoad<T>(peerId: string, work: () => Promise<T>): Promise<T> {
+  const prior = remoteImageByPeer.get(peerId) ?? Promise.resolve()
+  const next = prior.then(work, work)
+  const settled = next.then(() => {}, () => {})
+  remoteImageByPeer.set(peerId, settled)
+  void settled.finally(() => { if (remoteImageByPeer.get(peerId) === settled) remoteImageByPeer.delete(peerId) })
+  return next
+}
+const inlineImageCacheKey = (projectId: string, taskId: string, ar: Artifact) =>
+  JSON.stringify([projectId, taskId, ar.id, ar.version, ar.url])
+function isInlineImageArtifact(projectId: string, ar: Artifact): boolean {
+  if (ar.expired || artifactKind(ar) !== 'image' || /^https?:\/\//i.test(ar.url)) return false
+  if (isRemote(projectId)) return !ar.url
+  const trimmed = ar.url.trim()
+  return !!trimmed && (!/\.\w+$/.test(trimmed) || inlineImageExt.test(trimmed))
+}
+function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
+  const existing = inlineImages.get(cacheKey)
+  if (existing && (!retry || existing.status === 'loading')) {
+    if (existing.status === 'ready') touchInlineImage(cacheKey, existing)
+    return existing.promise ?? Promise.resolve()
+  }
+  const spec = inlineImageSpecs.get(cacheKey)
+  if (!spec) return Promise.resolve()
+  const { projectId, taskId, artifact } = spec
+  if (isRemote(projectId)) {
+    const unavailable = remoteUnavailable(projectId)
+    if (unavailable) {
+      inlineImages.set(cacheKey, { status: 'error', error: unavailable })
+      schedulePreviewRender()
+      return Promise.resolve()
+    }
+  }
+  if (existing?.url) {
+    URL.revokeObjectURL(existing.url)
+    inlineImageBytes = Math.max(0, inlineImageBytes - (existing.size ?? 0))
+  }
+  const entry: InlineImageEntry = { status: 'loading' }
+  const work = async () => {
+    try {
+      let file: PreviewFileInfo, bytes: Uint8Array<ArrayBuffer> | null
+      if (isRemote(projectId)) {
+        const [peerId, sourceProject] = JSON.parse(projectId) as [string, string]
+        const ref = { id: peerId, projectId: sourceProject, taskId, artifactId: artifact.id }
+        const fetched = await runRemoteImageLoad(peerId, async () => {
+          const info = await req('workspace.linkArtifact', ref, 120_000) as PreviewFileInfo
+          if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
+          if (info.size > maxInlineImageBytes) throw Error('图片超过 10 MiB，请点击打开查看')
+          const data = await readArtifactBytes(info, (key, offset) => req('workspace.readLinkArtifact', { id: peerId, key, offset }))
+          return { info, data }
+        })
+        file = fetched.info; bytes = fetched.data
+      } else {
+        const ref = { projectId, taskId, artifactId: artifact.id }
+        const fetched = await runLocalImageLoad(async () => {
+          const info = await req('project.artifactPreview', ref) as PreviewFileInfo
+          if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
+          if (info.size > maxInlineImageBytes) throw Error('图片超过 10 MiB，请点击打开查看')
+          const data = await readArtifactBytes(info, (key, offset) => req('project.artifactPreview', { ...ref, key, offset }))
+          return { info, data }
+        })
+        file = fetched.info; bytes = fetched.data
+      }
+      if (!bytes) throw Error('图片读取未完成')
+      const blob = new Blob([bytes], { type: file.type })
+      const url = URL.createObjectURL(blob)
+      inlineImageBytes += file.size
+      Object.assign(entry, { status: 'ready', url, blob, name: file.name, type: file.type, size: file.size, method: file.method, error: undefined, promise: undefined })
+      touchInlineImage(cacheKey, entry)
+      evictInlineImages()
+    } catch (e) {
+      Object.assign(entry, { status: 'error', error: e instanceof Error ? e.message : '预览加载失败', promise: undefined })
+    }
+    schedulePreviewRender()
+  }
+  entry.promise = work()
+  inlineImages.set(cacheKey, entry)
+  if (retry) schedulePreviewRender()
+  return entry.promise
+}
+const observedPreviewNodes = new WeakSet<Element>()
+const previewObserver = typeof IntersectionObserver !== 'undefined' ? new IntersectionObserver((entries, observer) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue
+    const node = entry.target as HTMLElement
+    observer.unobserve(node)
+    observedPreviewNodes.delete(node)
+    if (node.closest('[inert]')) continue
+    const k = node.dataset.previewKey
+    if (k) void loadInlineImage(k)
+  }
+}, { rootMargin: '100px 0px', threshold: 0 }) : undefined
+function observePendingPreviews() {
+  for (const node of Array.from(root.querySelectorAll<HTMLElement>('[data-preview-key]'))) {
+    if (node.closest('[inert]')) continue
+    const k = node.dataset.previewKey
+    if (!k || inlineImages.has(k)) continue
+    if (!previewObserver) { void loadInlineImage(k); continue }
+    if (observedPreviewNodes.has(node)) continue
+    observedPreviewNodes.add(node)
+    previewObserver.observe(node)
+  }
+}
+async function previewImageArtifact(projectId: string, taskId: string, artifact: Artifact) {
+  const cacheKey = inlineImageCacheKey(projectId, taskId, artifact)
+  let cached = inlineImages.get(cacheKey)
+  if (cached?.status === 'loading' && cached.promise) {
+    await cached.promise
+    cached = inlineImages.get(cacheKey)
+  }
+  const openAction = { label: '打开成果', run: () => { void openArtifact(projectId, taskId, artifact) } }
+  if (cached?.status === 'ready' && cached.blob && cached.name && cached.type) {
+    touchInlineImage(cacheKey, cached)
+    const ref = isRemote(projectId) ? (() => {
+      const [id, sourceProject] = JSON.parse(projectId) as [string, string]
+      return { id, projectId: sourceProject, taskId, artifactId: artifact.id }
+    })() : undefined
+    return previewArtifact(artifactTitle(artifact), ref,
+      () => Promise.reject(Error('cached')), () => Promise.reject(Error('cached')),
+      { cached: { name: cached.name, type: cached.type, size: cached.size ?? cached.blob.size, blob: cached.blob, method: cached.method }, openAction })
+  }
+  if (isRemote(projectId)) {
+    const [id, sourceProject] = JSON.parse(projectId) as [string, string]
+    const ref = { id, projectId: sourceProject, taskId, artifactId: artifact.id }
+    return previewArtifact(artifactTitle(artifact), ref,
+      () => req('workspace.linkArtifact', ref, 120_000),
+      (key, offset) => req('workspace.readLinkArtifact', { id, key, offset }), { openAction })
+  }
+  const ref = { projectId, taskId, artifactId: artifact.id }
+  return previewArtifact(artifactTitle(artifact), undefined,
+    () => req('project.artifactPreview', ref),
+    (key, offset) => req('project.artifactPreview', { ...ref, key, offset }), { openAction })
+}
+function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string, ids?: string[]) {
+  const matched = t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired)
+  if (!matched.length) return null
+  const images = matched.filter(ar => isInlineImageArtifact(projectId, ar))
+  const others = matched.filter(ar => !isInlineImageArtifact(projectId, ar))
+  const otherButtons = others.map(ar =>
+    artifactEntry(button(`打开成果 · ${artifactTitle(ar)}`, () => openArtifact(projectId, t.id, ar), 'sm'), projectId, t.id, ar))
+  if (!images.length) return otherButtons
+  const galleryKey = JSON.stringify([projectId, t.id, itemKey])
+  const showAll = expandedGalleries.has(galleryKey)
+  const visible = images.length > 4 && !showAll ? images.slice(0, 4) : images
+  const remaining = images.length - visible.length
+  const single = images.length === 1
+  const thumbs = visible.map(ar => {
+    const cacheKey = inlineImageCacheKey(projectId, t.id, ar)
+    renderedInlineKeys.add(cacheKey)
+    inlineImageSpecs.set(cacheKey, { projectId, taskId: t.id, artifact: ar })
+    const entry = inlineImages.get(cacheKey)
+    const title = artifactTitle(ar)
+    if (entry?.status === 'error') {
+      return el('div', { class: 'artifact-thumb is-error', 'data-key': ar.id },
+        el('div', { class: 'artifact-thumb-fallback' },
+          el('span', { class: 'xs muted any' }, `${title} · ${entry.error || '预览加载失败'}`),
+          row(
+            button('重试预览', () => { void loadInlineImage(cacheKey, true) }, 'sm'),
+            button('打开成果', () => openArtifact(projectId, t.id, ar), 'text sm')
+          )))
+    }
+    const media = entry?.status === 'ready' && entry.url
+      ? el('img', {
+          class: 'artifact-thumb-img', 'data-key': 'img', src: entry.url, alt: title, decoding: 'async',
+          onerror: () => {
+            const currentEntry = inlineImages.get(cacheKey)
+            if (currentEntry && currentEntry.url && currentEntry.url === entry.url) {
+              URL.revokeObjectURL(currentEntry.url)
+              inlineImageBytes = Math.max(0, inlineImageBytes - (currentEntry.size ?? 0))
+              inlineImages.set(cacheKey, { status: 'error', error: '图片无法解码' })
+              schedulePreviewRender()
+            }
+          }
+        })
+      : el('span', { class: 'artifact-thumb-sk', 'data-key': 'sk', role: 'status', 'aria-label': `正在加载图片 · ${title}` })
+    const trigger = el('button', {
+      type: 'button', class: 'artifact-thumb-btn', title, 'aria-label': `预览图片 · ${title}`,
+      onclick: () => { void previewImageArtifact(projectId, t.id, ar) }
+    }, el('span', { class: 'artifact-thumb-media' }, media),
+      el('span', { class: 'artifact-thumb-cap' }, el('span', { class: 'trunc' }, title)))
+    attachArtifactMenu(trigger, projectId, t.id, ar, () => { void openArtifact(projectId, t.id, ar) })
+    return el('div', { class: 'artifact-thumb', 'data-key': ar.id, 'data-preview-key': entry ? undefined : cacheKey }, trigger)
+  })
+  const toggle = images.length > 4
+    ? button(showAll ? '收起图片' : `展开其余 ${remaining} 张`, () => {
+        if (showAll) expandedGalleries.delete(galleryKey)
+        else expandedGalleries.add(galleryKey)
+        render()
+      }, 'text sm artifact-gallery-more')
+    : null
+  return [
+    el('div', { class: `artifact-gallery ${single ? 'single' : 'grid'}`, 'data-key': 'gallery-' + itemKey },
+      el('div', { class: 'artifact-gallery-grid' }, thumbs), toggle),
+    ...otherButtons
+  ]
+}
+const isLongDetails = (value: string) => value.trim().length > 120 || value.split(/\r?\n/).length > 3
+function shortHash(value: string) {
+  let hash = 2166136261
+  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619)
+  return (hash >>> 0).toString(36)
+}
+function collapsibleDetails(detailKey: string, textValue: string, tagName: 'p' | 'h3' = 'p', cls = 'any') {
+  if (!textValue) return null
+  if (!isLongDetails(textValue)) return el(tagName, { class: cls }, textValue)
+  const expanded = expandedDetails.has(detailKey)
+  const bodyId = `${active.key}-details-${shortHash(detailKey)}`
+  return el('div', { class: 'card-details-wrap', 'data-key': 'details-' + detailKey },
+    el(tagName, { id: bodyId, class: `${cls} card-details${expanded ? '' : ' clamped'}` }, textValue),
+    el('button', {
+      type: 'button', class: 'btn text sm details-toggle', 'aria-expanded': String(expanded), 'aria-controls': bodyId,
+      onclick: () => {
+        if (expanded) expandedDetails.delete(detailKey)
+        else expandedDetails.add(detailKey)
+        render()
+      }
+    }, expanded ? '收起' : '展开说明'))
 }
 const feedbackActions: Record<string, string> = { passed: '通过', changes_requested: '需要修改', discarded: '丢弃' }
 const feedbackNoteLabels: Record<string, string> = { passed: '通过留言（选填）', changes_requested: '修改意见', discarded: '丢弃原因（选填）' }
@@ -1264,7 +1538,8 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       }
       // Controls can also be mounted in an inline row of the same task.
       const group = `${active.key}-${projectId}-${k}-${only ?? 'full'}`
-      return keyed(card(el('h3', { class: 'h2 any' }, d.question), artifactButtons(projectId, t, d.artifactIds),
+      return keyed(card(collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any'),
+        attentionArtifacts(projectId, t, `decision-${d.id}`, d.artifactIds),
         [...d.options, '其他'].map(option => check(option, option === '其他' ? draft?.answer !== undefined && !d.options.includes(draft.answer) : draft?.answer === option,
           () => answer(option === '其他' ? '' : option), { type: 'radio', name: group, value: option })),
         fileFields(k, draft, draft?.answer !== undefined && !d.options.includes(draft.answer)
@@ -1273,11 +1548,17 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
     }), acceptance.map(a => {
       const base = acceptanceDraft(t.id, a)
       const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
-      return keyed(card(el('h3', { class: 'h2 any' }, a.title), el('p', { class: 'any' }, a.details),
-        artifactButtons(projectId, t, a.artifactIds),
+      return keyed(card(el('h3', { class: 'h2 any' }, a.title),
+        collapsibleDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details, 'p', 'any'),
+        attentionArtifacts(projectId, t, `acceptance-${a.id}`, a.artifactIds),
         row(...Object.keys(feedbackActions).map(result => resultButton(base, draft, result)),
           draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null), fileFields(k, draft, noteField(k, draft))), k)
-    }), blocked ? keyed(card(callout(t.progress || t.goal || '任务受阻', 'danger'),
+    }), blocked ? keyed(card((() => {
+      const blockedText = t.progress || t.goal || '任务受阻'
+      return isLongDetails(blockedText)
+        ? el('div', { class: 'callout danger', role: 'alert' }, collapsibleDetails(JSON.stringify([projectId, t.id, 'blocked', t.id]), blockedText, 'p', 'any'))
+        : callout(blockedText, 'danger')
+    })(),
       draft?.result === 'discarded' ? noteField(k, draft) : input(`${blockedNoteLabel} ${k}`, draft?.note ?? '', 'textarea', note => {
         const latest = choices(projectId)[k]
         chooseBuffered(projectId, { ...(latest?.result === 'discarded' ? base : latest ?? base), note })
@@ -2087,6 +2368,7 @@ function render() {
   }
   const animations: PendingAnimation[] = []
   renderCache = { inboxByProject: new Map(), projectCounts: new Map() }
+  renderedInlineKeys.clear()
   try {
     actionIds = {}
     const atHome = active === homeFrame, depth = stack.length - 1, masked = !wideInbox && !atHome
@@ -2113,6 +2395,7 @@ function render() {
     updateChildren(root, el('div', {}, header, el('div', { class: `layers${wideInbox && !atHome ? ' has-pane' : ''}`, 'data-key': 'layers', inert: busy }, homeLayer, pane), dock()))
     pendingAnimations = undefined
     flushAnimations(animations)
+    observePendingPreviews()
     if (artifactMenu && (!artifactMenu.opener.isConnected || !artifactMenu.opener.hasAttribute('aria-haspopup') || artifactMenu.opener.closest('[inert]'))) closeArtifactMenu()
   } finally {
     renderCache = undefined

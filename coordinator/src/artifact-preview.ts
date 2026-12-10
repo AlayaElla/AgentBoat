@@ -2,7 +2,27 @@ import type {} from 'orca/frame'
 import type { ArtifactRef, StreamMethod } from './link-artifacts'
 import { kindFromFilename } from './artifact-kind'
 
-type FileInfo = { name: string; type: string; size: number; key: string; method?: StreamMethod }
+export type PreviewFileInfo = { name: string; type: string; size: number; key: string; method?: StreamMethod }
+export type PreviewOptions = {
+  cached?: { name: string; type: string; size: number; blob: Blob; method?: StreamMethod }
+  openAction?: { label: string; run: () => void }
+}
+export const previewableImageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml'] as const
+
+export async function readArtifactBytes(
+  file: PreviewFileInfo,
+  read: (key: string, offset: number) => Promise<string>,
+  aborted?: () => boolean
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const bytes = new Uint8Array(file.size)
+  for (let offset = 0; offset < bytes.length;) {
+    const raw = atob(await read(file.key, offset))
+    if (aborted?.()) return null
+    if (!raw.length || offset + raw.length > bytes.length) throw Error('成果读取不完整，请重新获取')
+    for (let i = 0; i < raw.length; i++) bytes[offset++] = raw.charCodeAt(i)
+  }
+  return bytes
+}
 
 async function showPdf(bytes: Uint8Array, body: HTMLElement, dialog: HTMLDialogElement) {
   const base = new URL('./assets/pdf/', document.baseURI)
@@ -40,57 +60,82 @@ async function showPdf(bytes: Uint8Array, body: HTMLElement, dialog: HTMLDialogE
   await draw()
 }
 
-export async function previewArtifact(label: string, ref: (ArtifactRef & { id: string }) | undefined, getFile: () => Promise<FileInfo>, read: (key: string, offset: number) => Promise<string>) {
+export async function previewArtifact(
+  label: string,
+  ref: (ArtifactRef & { id: string }) | undefined,
+  getFile: () => Promise<PreviewFileInfo>,
+  read: (key: string, offset: number) => Promise<string>,
+  options?: PreviewOptions
+) {
   const dialog = document.createElement('dialog'), body = document.createElement('div')
   dialog.className = 'artifact-preview'
   dialog.setAttribute('aria-label', label)
   const title = document.createElement('h2'), close = document.createElement('button')
   title.textContent = label; close.textContent = '关闭'; close.onclick = () => dialog.close()
   const status = document.createElement('p')
-  status.setAttribute('role', 'status'); status.textContent = ref ? '正在从对方取文件…' : '正在读取附件…'
-  dialog.append(title, close, body, status)
+  status.setAttribute('role', 'status')
+  status.textContent = options?.cached ? '' : ref ? '正在从对方取文件…' : '正在读取附件…'
+  dialog.append(title, close)
+  if (options?.openAction) {
+    const open = document.createElement('button')
+    open.textContent = options.openAction.label
+    open.onclick = () => { dialog.close(); options.openAction!.run() }
+    dialog.append(open)
+  }
+  dialog.append(body, status)
   dialog.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation() })
   dialog.addEventListener('close', () => dialog.remove(), { once: true })
   document.body.append(dialog); dialog.showModal()
   const methodLabel = (method: StreamMethod) => method === 'direct' ? '整文件直传' : '分块传输'
-  const progress = ref && orca.plugin.on('workspace.artifactProgress', p => {
+  const progress = !options?.cached && ref ? orca.plugin.on('workspace.artifactProgress', p => {
     if (p.id === ref.id && p.projectId === ref.projectId && p.taskId === ref.taskId && p.artifactId === ref.artifactId)
       status.textContent = !p.size ? methodLabel(p.method) : `${methodLabel(p.method)} ${(p.received / 1e6).toFixed(1)}/${(p.size / 1e6).toFixed(1)} MB`
-  })
+  }) : undefined
   try {
-    const file = await getFile().finally(() => progress?.dispose())
-    if (!dialog.open) return
-    const bytes = new Uint8Array(file.size)
-    for (let offset = 0; offset < bytes.length;) {
-      const raw = atob(await read(file.key, offset))
+    let fileName: string, fileType: string, fileMethod: StreamMethod | undefined
+    let blob: Blob
+    let rawBytes: Uint8Array | undefined
+    if (options?.cached) {
+      fileName = options.cached.name
+      fileType = options.cached.type
+      fileMethod = options.cached.method
+      blob = options.cached.blob
+    } else {
+      const file = await getFile().finally(() => progress?.dispose())
       if (!dialog.open) return
-      if (!raw.length || offset + raw.length > bytes.length) throw Error('成果读取不完整，请重新获取')
-      for (let i = 0; i < raw.length; i++) bytes[offset++] = raw.charCodeAt(i)
+      const bytes = await readArtifactBytes(file, read, () => !dialog.open)
+      if (!bytes || !dialog.open) return
+      fileName = file.name; fileType = file.type; fileMethod = file.method
+      rawBytes = bytes
+      blob = new Blob([bytes], { type: file.type })
     }
-    status.textContent = !ref ? '' : kindFromFilename(file.name) === 'web'
-      ? '对方共享的是单个网页文件，当前无法直接打开。可保存到本机，或请对方分享网页链接。' : file.method ? methodLabel(file.method) : ''
+    status.textContent = !ref ? '' : kindFromFilename(fileName) === 'web'
+      ? '对方共享的是单个网页文件，当前无法直接打开。可保存到本机，或请对方分享网页链接。' : fileMethod ? methodLabel(fileMethod) : ''
     const save = document.createElement('button')
     save.textContent = '保存到本机'
     save.onclick = async () => {
       try {
         if (!orca.files) throw Error('请在 Orca 桌面面板中保存')
         save.disabled = true
-        if ((await orca.files.saveAs({ suggestedName: file.name, data: bytes })).status === 'saved') status.textContent = '已保存'
+        const data = rawBytes ?? new Uint8Array(await blob.arrayBuffer())
+        if ((await orca.files.saveAs({ suggestedName: fileName, data })).status === 'saved') status.textContent = '已保存'
       } catch { status.textContent = '暂时无法保存，请在 Orca 桌面面板中重试' }
       finally { save.disabled = false }
     }
     dialog.append(save)
-    if (['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml'].includes(file.type)) {
+    if ((previewableImageTypes as readonly string[]).includes(fileType)) {
       const img = document.createElement('img')
-      const url = URL.createObjectURL(new Blob([bytes], { type: file.type }))
+      const url = URL.createObjectURL(blob)
       dialog.addEventListener('close', () => URL.revokeObjectURL(url), { once: true })
       img.alt = label; img.onerror = () => { status.textContent = '此图片无法预览' }; img.src = url
       body.append(img)
-    } else if (file.type === 'application/pdf') {
+    } else if (fileType === 'application/pdf') {
+      const bytes = rawBytes ?? new Uint8Array(await blob.arrayBuffer())
       try { await showPdf(bytes.slice(), body, dialog) }
       catch { status.textContent = '此 PDF 无法预览，可以保存到本机查看' }
     }
-    else if (file.type === 'text/plain' || file.type === 'text/markdown') {
+    else if (fileType === 'text/plain' || fileType === 'text/markdown') {
+      const bytes = rawBytes ?? new Uint8Array(await blob.arrayBuffer())
       const pre = document.createElement('pre')
       pre.textContent = new TextDecoder().decode(bytes); body.append(pre)
     }
@@ -99,7 +144,7 @@ export async function previewArtifact(label: string, ref: (ArtifactRef & { id: s
     status.textContent = e instanceof Error ? e.message : '暂时无法查看此成果'
     const retry = document.createElement('button')
     retry.textContent = '重试'
-    retry.onclick = () => { dialog.close(); void previewArtifact(label, ref, getFile, read) }
+    retry.onclick = () => { dialog.close(); void previewArtifact(label, ref, getFile, read, options?.openAction ? { openAction: options.openAction } : undefined) }
     body.replaceChildren(retry)
   }
 }

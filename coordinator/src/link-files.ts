@@ -8,6 +8,8 @@ import { artifactUrl, fail, fingerprint, object } from './store'
 import { feedbackFileBytes, feedbackFileCount, feedbackPartBytes, type FeedbackAttachment, type FeedbackTarget } from './feedback-drafts'
 
 export const maxLinkFileBytes = feedbackFileBytes, maxLinkFiles = feedbackFileCount
+export const maxPreviewImageBytes = 10 * 1024 ** 2, previewImageChunkBytes = 256 * 1024
+export const previewImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml'])
 const maxOutgoingFiles = 100 * 1024 ** 2, maxReceivedFiles = 1024 ** 3
 export const fileChunkBytes = feedbackPartBytes
 // 160 KB of base64 leaves room for control fields in the 180 KB sync envelope.
@@ -99,7 +101,7 @@ async function readChunk(input: Awaited<ReturnType<typeof open>>, size: number, 
 }
 
 // Check the registered name, its resolved location and the opened file before reading any bytes.
-async function openContained(root: string, file: string, canonicalRoot = false) {
+async function openContained(root: string, file: string, canonicalRoot = false, maxBytes = maxLinkFileBytes) {
   const base = await realpath(root)
   if (canonicalRoot && path.relative(root, base)) fail(reasonText('outside'))
   // macOS can register a canonical filename while the project uses a root alias such as /var.
@@ -116,14 +118,43 @@ async function openContained(root: string, file: string, canonicalRoot = false) 
   if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) fail(reasonText('outside'))
   const info = await lstat(target)
   if (!info.isFile() || path.relative(actual, path.resolve(base, path.relative(anchor, target)))) fail(reasonText('special'))
-  if (info.size > maxLinkFileBytes) fail(reasonText('too_large'))
+  if (info.size > maxBytes) fail(maxBytes === maxPreviewImageBytes ? '图片超过 10 MiB 预览上限' : reasonText('too_large'))
   const input = await open(actual, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
   try {
     const [pinned, current] = await Promise.all([input.stat(), lstat(target)])
     if (!pinned.isFile() || pinned.ino !== info.ino || pinned.dev !== info.dev || pinned.size !== info.size || !current.isFile() || current.ino !== pinned.ino || current.dev !== pinned.dev ||
       path.relative(actual, await realpath(target))) fail(reasonText('changed'))
-    return { input, size: pinned.size }
+    return { input, size: pinned.size, actual, stat: pinned }
   } catch (e) { await input.close(); throw e }
+}
+
+export async function readContainedImagePreview(root: string, file: string, offset?: number, expectedKey?: string):
+  Promise<{ name: string; type: string; size: number; key: string } | string> {
+  const declaredType = fileType(file)
+  if (!previewImageTypes.has(declaredType)) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
+  let opened: Awaited<ReturnType<typeof openContained>>
+  try {
+    opened = await openContained(root, file, false, maxPreviewImageBytes)
+  } catch (e) {
+    if ((e as { code?: string })?.code === 'invalid_request') throw e
+    fail('成果文件不存在或无法访问')
+  }
+  const { input, size, actual, stat: pinned } = opened
+  try {
+    if (fileType(actual) !== declaredType) fail('成果实际文件类型与登记不符')
+    if (size > maxPreviewImageBytes) fail('图片超过 10 MiB 预览上限')
+    const key = fingerprint([pinned.dev, pinned.ino, pinned.size, pinned.mtimeMs, pinned.ctimeMs])
+    if (offset === undefined) {
+      const [name] = safeNames([path.basename(file)])
+      return { name, type: declaredType, size, key }
+    }
+    if (expectedKey !== undefined && expectedKey !== key) fail('图片已变化，请重试')
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) fail('图片分块位置不正确')
+    const bytes = Buffer.alloc(Math.min(previewImageChunkBytes, size - offset))
+    const { bytesRead } = await input.read(bytes, 0, bytes.length, offset)
+    if (bytesRead !== bytes.length) fail('图片已变化，请重试')
+    return bytes.toString('base64')
+  } finally { await input.close() }
 }
 
 export async function readContainedArtifact(root: string, file: string, limit: number) {

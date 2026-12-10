@@ -15,7 +15,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { CoordinatorRuntime } from './runtime'
 import { assertProjectIdle, OrcaRuntime, revealArtifact } from './runtime'
 import { artifactKind } from './artifact-kind'
-import { LinkFiles } from './link-files'
+import { LinkFiles, maxPreviewImageBytes, previewImageChunkBytes } from './link-files'
 import { feedbackPartBytes } from './feedback-drafts'
 import { attention, groupedAttention, taskState } from './model'
 import { inboxLimit, openRunMail, questionWait, questionMaxAge } from '../scripts/orca-questions.mjs'
@@ -942,6 +942,110 @@ test('local artifact actions validate registered paths and archived tasks before
       assert.equal(host.calls.some(c => c.method === 'workspace.open'), false)
       assert.equal(host.callsOf('editor.open').length, 2)
       assert.deepEqual(revealed, [[file, false], [await realpath(docs), true]])
+    } finally { c.stop(); await worker.deactivate() }
+  } finally { await rm(temp, { recursive: true, force: true }) }
+})
+
+test('local artifactPreview streams whitelisted images and rejects unsafe, expired, unregistered or oversized files', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'agentboat-artifact-preview-'))
+  const dir = path.join(temp, 'project'), outside = path.join(temp, 'outside')
+  const docs = path.join(dir, 'images'), escapeLink = path.join(dir, 'escape-link')
+  const ref = { ...refs[1], path: dir }, p = fresh(ref)
+  const remote = { ...ref, id: 'remote', hostId: 'remote-host' }
+  let c!: ReturnType<typeof createCoordinator>
+  try {
+    await Promise.all([mkdir(docs, { recursive: true }), mkdir(outside, { recursive: true })])
+    await symlink(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir')
+    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=', 'base64')
+    const webpBytes = Buffer.alloc(previewImageChunkBytes + 1024, 0x5a)
+    const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00bb7f"/></svg>')
+    const hugeBytes = Buffer.alloc(maxPreviewImageBytes + 1, 0x42)
+    await Promise.all([
+      writeFile(path.join(docs, 'shot.png'), pngBytes),
+      writeFile(path.join(docs, 'large.webp'), webpBytes),
+      writeFile(path.join(docs, 'vector.svg'), svgBytes),
+      writeFile(path.join(docs, 'huge.png'), hugeBytes),
+      writeFile(path.join(docs, 'old.png'), pngBytes),
+      writeFile(path.join(docs, 'notes.md'), '# markdown'),
+      writeFile(path.join(docs, 'report.pdf'), '%PDF-1.4'),
+      writeFile(path.join(docs, 'raw.bmp'), 'BM'),
+      writeFile(path.join(outside, 'secret.png'), pngBytes),
+      mkdir(path.join(docs, 'folder.png'))
+    ])
+    const artifact = (id: string, url: string) => ({ id, label: id, version: 'v1', url })
+    submitTask(p, { ...deliverable, artifacts: [
+      artifact('png', path.join(docs, 'shot.png')),
+      artifact('webp', path.join(docs, 'large.webp')),
+      artifact('svg', path.join(docs, 'vector.svg')),
+      artifact('huge', path.join(docs, 'huge.png')),
+      artifact('expired', path.join(docs, 'old.png')),
+      artifact('md', path.join(docs, 'notes.md')),
+      artifact('pdf', path.join(docs, 'report.pdf')),
+      artifact('bmp', path.join(docs, 'raw.bmp')),
+      artifact('missing', path.join(docs, 'missing.png')),
+      artifact('folder', path.join(docs, 'folder.png')),
+      artifact('link', path.join(escapeLink, 'secret.png')),
+      artifact('web', 'https://example.com/pic.png')
+    ], acceptance: [] })
+    p.tasks[0].artifacts.find(a => a.id === 'expired')!.expired = true
+    p.tasks[0].artifacts.push(artifact('outside', `${dir}${path.sep}..${path.sep}outside${path.sep}secret.png`))
+    const host = mockHost({ storage: { [`project:${ref.id}`]: p as any }, results: { 'workspace.list': { workspaces: [], truncated: false } } })
+    const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [refs[0], ref, remote] }, undefined, path.join(temp, 'exports')) } }, { host })
+    try {
+      const preview = (artifactId: string, extra?: { offset?: number; key?: string; projectId?: string; taskId?: string }) =>
+        worker.request('project.artifactPreview', { projectId: extra?.projectId ?? ref.id, taskId: extra?.taskId ?? deliverable.id, artifactId,
+          ...(extra?.offset !== undefined ? { offset: extra.offset } : {}), ...(extra?.key !== undefined ? { key: extra.key } : {}) })
+      const readAll = async (artifactId: string) => {
+        const meta = await preview(artifactId)
+        assert.equal(typeof meta, 'object')
+        const info = meta as { name: string; type: string; size: number; key: string }
+        assert.equal(JSON.stringify(info).includes(temp), false)
+        assert.equal(JSON.stringify(info).includes(dir), false)
+        const parts: Buffer[] = []
+        let offset = 0
+        while (offset < info.size) {
+          const chunk = await preview(artifactId, { offset, key: info.key })
+          assert.equal(typeof chunk, 'string')
+          const raw = Buffer.from(chunk as string, 'base64')
+          parts.push(raw)
+          offset += raw.length
+        }
+        return { info, bytes: Buffer.concat(parts) }
+      }
+      const png = await readAll('png')
+      assert.equal(png.info.name, 'shot.png')
+      assert.equal(png.info.type, 'image/png')
+      assert.deepEqual(png.bytes, pngBytes)
+      const webp = await readAll('webp')
+      assert.equal(webp.info.name, 'large.webp')
+      assert.equal(webp.info.type, 'image/webp')
+      assert.equal(webp.info.size, webpBytes.length)
+      assert.deepEqual(webp.bytes, webpBytes)
+      const svg = await readAll('svg')
+      assert.equal(svg.info.type, 'image/svg+xml')
+      assert.deepEqual(svg.bytes, svgBytes)
+      await assert.rejects(() => preview('png', { offset: 0, key: 'stale-key' }), /图片已变化/)
+      await assert.rejects(() => preview('png', { offset: -1, key: png.info.key }), /分块位置/)
+      await assert.rejects(() => preview('png', { offset: pngBytes.length, key: png.info.key }), /分块位置/)
+      for (const id of ['md', 'pdf', 'bmp']) await assert.rejects(() => preview(id), /仅支持预览 PNG、JPEG、GIF、WebP 或 SVG/)
+      await assert.rejects(() => preview('web'), /仅支持预览本机图片成果/)
+      await assert.rejects(() => preview('expired'), /已过期/)
+      await assert.rejects(() => preview('huge'), /10 MiB/)
+      await assert.rejects(() => preview('unregistered'), /请选择本项目的本机成果/)
+      await assert.rejects(() => preview('png', { taskId: 'other-task' }), /请选择本项目的本机成果/)
+      await assert.rejects(() => preview('png', { projectId: refs[0].id }), /请选择本项目的本机成果/)
+      await assert.rejects(() => preview('png', { projectId: remote.id }), /请选择本项目的本机成果/)
+      for (const [id, pattern] of [['outside', /不属于当前项目/], ['link', /不属于当前项目/], ['folder', /普通文件/], ['missing', /不存在或无法访问/]] as const) {
+        await assert.rejects(() => preview(id), (err: unknown) => {
+          assert.ok(err instanceof Error)
+          assert.match(err.message, pattern)
+          assert.equal(err.message.includes(temp), false)
+          assert.equal(err.message.includes(dir), false)
+          return true
+        })
+      }
+      await worker.request('project.visibility', { projectId: ref.id, revision: (await c.store.get(ref.id)).revision, hidden: true })
+      await assert.rejects(() => preview('png'), /项目已隐藏/)
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
 })

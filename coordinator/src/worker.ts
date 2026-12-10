@@ -14,7 +14,7 @@ import { OrcaRuntime, defaultExecutable, projectArtifactLocation, readTimeout, t
 import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, retainRecent, receiveEvent, recordSource, submitTask, submittedReports, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash, linkMessageHistory } from './link-messages'
-import { feedbackAttachment, feedbackBytes, fileType, LinkFiles } from './link-files'
+import { feedbackAttachment, feedbackBytes, fileType, LinkFiles, readContainedImagePreview } from './link-files'
 import { attention, groupedAttention, isProjectShared, type OwnerQuestion } from './model'
 import { mainAgent, switchLead, takeoverView, recoverTakeover, type WorkspaceSetup } from './main-agent'
 import { applySetup, previewSetup, validateCodexHome } from '../../workspace/install.mjs'
@@ -1367,13 +1367,15 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     }
     submitTask(p, task, [...roots])
   }
-  async function registeredArtifact(input: ProjectArtifactRef) {
+  async function registeredArtifact(input: ProjectArtifactRef, options?: { allowExpired?: boolean; allowHidden?: boolean }) {
     const ref = await requireProject(input.projectId)
     if (ref.hostId !== 'local') fail('请选择本项目的本机成果')
     const p = await store.register(ref)
+    if (options?.allowHidden === false && p.hidden) fail('项目已隐藏，无法预览成果')
     const task = p.tasks.find(t => t.id === input.taskId)
     const a = task?.artifacts.find(x => x.id === input.artifactId)
     if (!a) fail('请选择本项目的本机成果')
+    if (options?.allowExpired === false && a.expired) fail('成果已过期，无法预览')
     return projectArtifactLocation(orca.host, ref, a.url)
   }
   async function registeredFeedbackFile(input: FeedbackTarget & { attachmentId: string }, caller?: { runId: string; caller: string }) {
@@ -1458,6 +1460,17 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (!directory && !info.isFile()) fail('成果文件不存在或无法访问')
     await runtime.revealArtifact(file, directory)
     return { opened: true }
+  })
+  orca.panels.handle('project.artifactPreview', async input => {
+    const ref = {
+      projectId: text(input.projectId, '项目编号', 200),
+      taskId: text(input.taskId, '任务编号', 200),
+      artifactId: text(input.artifactId, '成果编号', 200)
+    }
+    const { root, url } = await registeredArtifact(ref, { allowExpired: false, allowHidden: false })
+    if (/^https?:/i.test(url)) fail('仅支持预览本机图片成果')
+    const key = input.key === undefined ? undefined : text(input.key, '图片校验键', 128)
+    return readContainedImagePreview(root, url, input.offset, key)
   })
 
   let lastInventory: { at: number; inventory: TargetInventory } | undefined

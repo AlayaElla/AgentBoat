@@ -300,14 +300,33 @@ async function setup(options = {}, hub) {
       }
       if (name === 'workspace.linkArtifact') {
         if (window.fixture.artifactError) throw Error(window.fixture.artifactError);
+        if (window.fixture.previewErrors?.[input.artifactId]) throw Error(window.fixture.previewErrors[input.artifactId]);
         if (window.fixture.delayArtifact) {
           events['workspace.artifactProgress']({ ...input, method: 'chunks', received: 1200000, size: 3100000 });
           await new Promise(resolve => { window.fixture.finishArtifact = resolve; });
         }
-        const f = window.fixture.peerFile;
-        return { method: f.method || 'direct', key: 'test-file', name: f.name, size: atob(f.data).length, type: f.type };
+        const f = window.fixture.peerFiles?.[input.artifactId] ?? window.fixture.peerFile;
+        const key = window.fixture.peerFiles?.[input.artifactId] ? 'peer-' + input.artifactId : 'test-file';
+        return { method: f.method || 'direct', key, name: f.name, size: atob(f.data).length, type: f.type };
       }
-      if (name === 'workspace.readLinkArtifact') return window.fixture.peerFile.data;
+      if (name === 'workspace.readLinkArtifact') {
+        if (input.key?.startsWith('peer-')) {
+          const id = input.key.slice(5);
+          if (window.fixture.peerFiles?.[id]) return window.fixture.peerFiles[id].data;
+        }
+        return window.fixture.peerFile.data;
+      }
+      if (name === 'project.artifactPreview') {
+        const target = projects.find(p => p.ref.id === input.projectId)?.tasks.find(t => t.id === input.taskId);
+        const artifact = target?.artifacts.find(a => a.id === input.artifactId);
+        if (!artifact) throw Error('请选择本项目的本机成果');
+        if (artifact.expired) throw Error('成果已过期，无法预览');
+        if (window.fixture.previewErrors?.[input.artifactId]) throw Error(window.fixture.previewErrors[input.artifactId]);
+        const defaultPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+        const file = window.fixture.previewFiles?.[input.artifactId] ?? { name: artifact.url.split('/').at(-1) || `${artifact.id}.png`, type: 'image/png', data: defaultPng };
+        if (input.offset === undefined) return { name: file.name, type: file.type, size: atob(file.data).length, key: 'preview-' + artifact.id };
+        return file.data;
+      }
       if (name === 'project.openArtifact' || name === 'project.openArtifactFolder') {
         const peer = window.fixture.links.peers.find(p => p.id === input.connectionId);
         const target = input.connectionId ? (peer?.report?.projects ?? peer?.offlineFeedback)?.find(p => p.id === input.projectId)?.feedback?.tasks.find(t => t.id === input.taskId) :
@@ -2868,6 +2887,128 @@ try {
         }
       });
     }
+  }
+  for (const width of [400, 1160]) {
+    await setup({ width, delegatedFeedback: true });
+    await test(`attention cards render inline image gallery, cache previews, clamp long details and avoid overflow at ${width}px`, async () => {
+      const longDetails = [
+        '第一行验收说明：请检查顶部导航、卡片层级与图像比例是否在窄侧栏与宽屏详情栏都保持清晰紧凑，无横向溢出。',
+        '第二行验收说明：单图展示采用清晰主图预览，多图展示采用两列缩略图网格，超过四张支持按需展开其余图片。',
+        '第三行验收说明：点击任意缩略图可直接打开模态大图预览并支持保存到本机，同时保留右键菜单与编辑器打开入口。',
+        '第四行验收说明：长段文字说明默认折叠为三行，展开后在刷新或事件推送时保持用户的展开状态不被重置。'
+      ].join('\n');
+      await page.evaluate(details => {
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+        const t = fixture.project.tasks[0];
+        t.artifacts = [
+          { id: 'img-single', label: '首页主图', version: 'v1', url: '/example/shots/home.png' },
+          { id: 'img-expired', label: '已过期旧图', version: 'v0', url: '/example/shots/old.png', expired: true },
+          { id: 'doc-md', label: '说明文档', version: 'v1', url: '/example/docs/readme.md' },
+          { id: 'img-1', label: '截图 1', version: 'v1', url: '/example/shots/1.png' },
+          { id: 'img-2', label: '截图 2', version: 'v1', url: '/example/shots/2.png' },
+          { id: 'img-3', label: '截图 3', version: 'v1', url: '/example/shots/3.png' },
+          { id: 'img-4', label: '截图 4', version: 'v1', url: '/example/shots/4.png' },
+          { id: 'img-5', label: '截图 5', version: 'v1', url: '/example/shots/5.png' }
+        ];
+        t.acceptance[0].details = details;
+        t.acceptance[0].artifactIds = ['img-single', 'img-expired', 'doc-md'];
+        t.acceptance[1].artifactIds = ['img-1', 'img-2', 'img-3', 'img-4', 'img-5'];
+        fixture.previewErrors = { 'img-4': '临时读取失败' };
+        const remoteTask = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
+        remoteTask.artifacts = [
+          { id: 'remote-img', label: '对方截图', version: 'v1', kind: 'image', url: '' },
+          { id: 'web', label: '网页预览', version: 'v1', url: 'https://example.com/preview' }
+        ];
+        remoteTask.acceptance[0].artifactIds = ['remote-img', 'web'];
+        fixture.peerFiles = { 'remote-img': { name: 'remote.png', type: 'image/png', data: png, method: 'direct' } };
+        fixture.project.revision++;
+        fixture.calls.length = 0;
+        fixture.emit('p1');
+      }, longDetails);
+      const body = await openReview('页面交付');
+      const card1 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
+      const card2 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a2', exact: true }) });
+      await card1.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
+      assert.equal(await card1.locator('.artifact-thumb').count(), 1);
+      assert.equal(await card1.getByRole('button', { name: '打开成果 · 说明文档 · v1', exact: true }).count(), 1);
+      assert.equal(await card1.getByText('已过期旧图').count(), 0);
+      const singleStyle = await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => ({
+        complete: img.complete, naturalWidth: img.naturalWidth, src: img.src,
+        maxHeight: getComputedStyle(img).maxHeight, objectFit: getComputedStyle(img).objectFit
+      }));
+      assert.equal(singleStyle.complete && singleStyle.naturalWidth > 0, true);
+      assert.equal(singleStyle.src.startsWith('blob:'), true);
+      assert.equal(singleStyle.maxHeight, '220px');
+      assert.equal(singleStyle.objectFit, 'contain');
+
+      // Card 2: 5 images -> 2-column grid capped at 4 + expand button + img-4 error fallback + img-5 lazy.
+      await card2.locator('.artifact-gallery.grid .artifact-thumb-img').first().waitFor();
+      await card2.getByRole('button', { name: '重试预览', exact: true }).waitFor();
+      assert.equal(await card2.locator('.artifact-thumb').count(), 4);
+      assert.equal(await card2.getByRole('button', { name: '展开其余 1 张', exact: true }).count(), 1);
+      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.artifactPreview' && c.input.artifactId === 'img-5')), false);
+
+      // Retry failed img-4 and expand remaining 5th image.
+      await page.evaluate(() => { delete fixture.previewErrors['img-4']; });
+      await card2.getByRole('button', { name: '重试预览', exact: true }).click();
+      await card2.locator('.artifact-thumb.is-error').waitFor({ state: 'detached' });
+      await card2.getByRole('button', { name: '展开其余 1 张', exact: true }).click();
+      await page.waitForFunction(() => document.querySelectorAll('.artifact-gallery.grid img.artifact-thumb-img').length === 5);
+      await card2.getByRole('button', { name: '收起图片', exact: true }).waitFor();
+
+      // Cache prevents duplicate requests across refresh and when opening modal preview.
+      const beforeRefreshCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length);
+      await page.evaluate(() => { fixture.emit('p1'); });
+      await page.waitForTimeout(100);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
+      assert.equal(await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.src), singleStyle.src);
+      await card1.getByRole('button', { name: '预览图片 · 首页主图 · v1', exact: true }).click();
+      const dialog = page.locator('dialog.artifact-preview[open]');
+      await dialog.locator('img').waitFor();
+      assert.equal(await dialog.locator('img').evaluate(img => img.complete && img.naturalWidth > 0), true);
+      assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
+      assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 1);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await dialog.waitFor({ state: 'detached' });
+
+      // Right-click menu on thumbnail retains folder/open actions.
+      const singleThumb = card1.getByRole('button', { name: '预览图片 · 首页主图 · v1', exact: true });
+      await rightClickArtifact(singleThumb);
+      const menu = page.getByRole('menu', { name: '成果操作' });
+      await menu.waitFor();
+      assert.equal(await menu.getByRole('menuitem', { name: '打开所在文件夹', exact: true }).count(), 1);
+      assert.equal(await menu.getByRole('menuitem', { name: '打开成果', exact: true }).count(), 1);
+      await page.keyboard.press('Escape');
+      await menu.waitFor({ state: 'detached' });
+
+      // Long details default 3-line clamp + expand/collapse preserved across refresh.
+      const detailsNode = card1.locator('.card-details');
+      assert.equal(await detailsNode.evaluate(el => el.classList.contains('clamped') && getComputedStyle(el).webkitLineClamp === '3'), true);
+      const toggle = card1.getByRole('button', { name: '展开说明', exact: true });
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      await toggle.click();
+      assert.equal(await detailsNode.evaluate(el => !el.classList.contains('clamped')), true);
+      assert.equal(await card1.getByRole('button', { name: '收起', exact: true }).getAttribute('aria-expanded'), 'true');
+      await page.evaluate(() => { fixture.emit('p1'); });
+      await page.waitForTimeout(80);
+      assert.equal(await detailsNode.evaluate(el => !el.classList.contains('clamped')), true);
+      await card1.getByRole('button', { name: '收起', exact: true }).click();
+      assert.equal(await detailsNode.evaluate(el => el.classList.contains('clamped')), true);
+
+      // Cross-workspace shared image loads inline via workspace.linkArtifact + workspace.readLinkArtifact.
+      const remoteBody = await openReview('对方页面交付');
+      const remoteCard = remoteBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 remote-a', exact: true }) });
+      await remoteCard.scrollIntoViewIfNeeded();
+      await remoteCard.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
+      assert.equal(await remoteCard.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.complete && img.naturalWidth > 0), true);
+      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.linkArtifact' && c.input.artifactId === 'remote-img')), true);
+      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-remote-img')), true);
+
+      // No horizontal overflow in narrow or wide viewport.
+      const scrollTarget = width >= 620 ? currentLayer() : page.locator('.home-layer');
+      assert.equal(await scrollTarget.evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    });
   }
   }
   }

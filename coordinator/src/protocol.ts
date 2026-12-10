@@ -6,6 +6,7 @@ export type ProjectLeadRequest = ProjectLeadSwitch & { startOnly?: boolean; temp
 export type SetupPreview = { paths: string[]; backupRoot: string; codexHooks: string; codexHome?: string; confirmation?: string; error?: string }
 export type WorkspaceSwitchChoice = Omit<LeadSwitch, 'revision'> & { setupConfirmation?: string }
 export type ProjectArtifactRef = import('./link-artifacts').ArtifactRef
+export type ArtifactPreviewInfo = { name: string; type: string; size: number; key: string }
 export type ProjectWriteReceipt = {
   project: Pick<Project, 'ref' | 'revision' | 'runId'> & { hidden?: boolean }
   projectId: string; revision: number
@@ -56,6 +57,7 @@ declare module 'orca' {
     'project.expireArtifact': { input: { projectId: string; revision: number; taskId: string; artifactId: string }; output: Snapshot }
     'project.openArtifact': { input: ProjectArtifactRef & { connectionId?: string }; output: { opened: boolean } }
     'project.openArtifactFolder': { input: ProjectArtifactRef; output: { opened: boolean } }
+    'project.artifactPreview': { input: ProjectArtifactRef & { offset?: number; key?: string }; output: ArtifactPreviewInfo | string }
     'project.bind': { input: { operation: 'bind'; projectId: string; revision: number; requestId: string; runId: string; caller?: string; currentRunId?: string; token?: string }; output: Snapshot }
     'project.agent.read': { input: { projectId: string; taskId?: string; sourceId?: string; full?: boolean }; output: import('./cli-projection.mjs').ProjectRead | import('./cli-projection.mjs').TaskRead | Snapshot | { source: import('./model').SourceEvent } }
     'project.agent.submit': { input: { operation: 'submit'; projectId: string; revision: number; requestId: string; runId?: string; caller?: string; task: unknown }; output: {
