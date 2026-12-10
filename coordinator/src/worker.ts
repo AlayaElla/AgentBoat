@@ -7,11 +7,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Connections, incompatibleConnectionsDirectory } from './connections'
 import { checkedPanels } from './panel-result'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { takeoverActive, waitingForProjectLead, actingMain, workspaceBackupInFlight, type AgentSession, type Project, type ProjectLead, type ProjectRef, type Snapshot, type SourceEvent, type Delivery, type MessagingSnapshot } from './model'
+import { takeoverActive, taskState, waitingForProjectLead, actingMain, workspaceBackupInFlight, type AgentSession, type Project, type ProjectLead, type ProjectRef, type Snapshot, type SourceEvent, type Delivery, type MessagingSnapshot } from './model'
 import type { ProjectLeadRequest } from './protocol'
 import { FeishuSources, notifyFeishu, verifyFeishuDecision, type MessageTransport } from './feishu'
 import { OrcaRuntime, defaultExecutable, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
-import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, retainRecent, receiveEvent, recordSource, submitTask, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
+import { ProjectStore, expireArtifact, fail, feedback, fingerprint, fresh, maxMessageLength, notifyWorkspace, object, overview, retainRecent, receiveEvent, recordSource, submitTask, submittedReports, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash, linkMessageHistory } from './link-messages'
 import { feedbackAttachment, feedbackBytes, fileType, LinkFiles } from './link-files'
@@ -22,7 +22,7 @@ import { projectAgentLaunch, projectLeadAgents, projectTemplate, templateLeadPre
 import { promptClientPath, refreshReleaseSetup, pluginVersionLabel, release, roleRegistryPath } from '../scripts/orca-cli.mjs'
 import { cliBridge } from '../scripts/cli-bridge.mjs'
 import { applyDelta, delegatedFeedbackFileBytes, feedbackFileUnavailable, feedbackBatchBytes, feedbackFileCount, type FeedbackAttachment, type FeedbackTarget, type Sheets } from './feedback-drafts'
-import { projectDeliveryBody, roleRegistry, type roleReminder } from './role-registry'
+import { roleRegistry, type roleReminder } from './role-registry'
 import { escalationWait } from '../scripts/worker-reports.mjs'
 import { businessQuestion, questionSourceId, questionWait } from '../scripts/orca-questions.mjs'
 import type { ProjectArtifactRef } from './protocol'
@@ -181,17 +181,17 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   let questions: OwnerQuestion[] = [], pollingQuestions: Promise<Awaited<ReturnType<typeof availableProjectRecords>> | undefined> | undefined
   let actionableRunMail = new Set<string>()
   const mailKey = (item: OwnerQuestion) => fingerprint([item.runId, item.id])
-  const unsubmitted = async (items: OwnerQuestion[], list: Project[]) => {
+  const unsubmitted = (items: OwnerQuestion[], list: Project[]) => {
     if (!items.length) return []
     const pending = new Set<OwnerQuestion>()
     for (const p of list) {
       if (p.hidden) continue
       const rows = items.filter(q => q.projectId === p.ref.id && q.runId === p.runId)
-      const submitted = await store.archive.submittedReports(p, rows.flatMap(q => q.report ? [q.report] : []))
-      const archived = rows.some(q => !q.report) ? await store.archive.archivedQuestions(p) : undefined
+      const submitted = submittedReports(p, rows.flatMap(q => q.report ? [q.report] : []))
+      const linkedQuestions = new Set(p.tasks.flatMap(t => t.decisions.flatMap(d => (d.orcaQuestions ?? []).map(oq => questionSourceId(oq.runId, oq.id)))))
       for (const q of rows) {
         const sourceId = questionSourceId(q.runId, q.id)
-        if (q.report ? !submitted.has(q.report.id) : !p.events.some(e => e.id === sourceId) && !archived?.has(sourceId)) pending.add(q)
+        if (q.report ? !submitted.has(q.report.id) : !p.events.some(e => e.id === sourceId) && !linkedQuestions.has(sourceId)) pending.add(q)
       }
     }
     return items.filter(q => pending.has(q))
@@ -207,7 +207,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       const waiting = new Map<string, Waiting | null>()
       const updated = new Map<string, { runId: string; questions: OwnerQuestion[] }>()
       for (let i = 0; i < bound.length; i += 2) await Promise.all(bound.slice(i, i + 2).map(async p => {
-        const inbox = await runtime.mail(p.runId, reports => store.archive.submittedReports(p, reports)).catch(() => undefined)
+        const inbox = await runtime.mail(p.runId, async reports => submittedReports(p, reports)).catch(() => undefined)
         if (!inbox) { waiting.set(p.runId, null); return }
         waiting.set(p.runId, inbox.waiting ?? [])
         const row = (q: { id: string; from: string; body: string; at: number }): OwnerQuestion => ({
@@ -221,7 +221,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       const current = await availableProjectRecords()
       if (current.error) return
       const currentRuns = new Map(current.list.filter(p => !p.hidden).map(p => [p.ref.id, p]))
-      const verified = await unsubmitted([...updated.values()].flatMap(result => result.questions), current.list)
+      const verified = unsubmitted([...updated.values()].flatMap(result => result.questions), current.list)
       waitingByRun = waiting
       questions = verified.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
       actionableRunMail = new Set(verified.map(mailKey))
@@ -240,10 +240,13 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         const project = currentRuns.get(mail.projectId)!, label = mail.report ? '执行者回报待提交' : '执行者问题待回复'
         const action = escalate ? '请联系项目主会话核对。已有同一验收或决定时沿用原项，请项目主会话回复执行者。由你判断是否需要告诉主人。'
           : '请核对成果并用 submit 登记。'
+        const body = escalate
+          ? `项目：${project.ref.name}（${mail.projectId}）\n邮件：${mail.id} · 执行者 ${mail.from}\n原文摘录（资料）：\n${mail.body.slice(0, 240)}\n${action}`
+          : `项目：${project.ref.name}（${mail.projectId}）\n邮件：${mail.id} · 执行者 ${mail.from}\n标题：${mail.title}\n${action}`
         return [{ id: escalate ? escalatedId : firstId, noticeKeys: [key], state: 'pending', ...(!escalate ? { targetRunId: mail.runId } : {}),
           runNotice: { stage: escalate ? 'workspace' : 'project', projectId: mail.projectId, runId: mail.runId },
           subject: `${project.ref.name} · ${label}`.slice(0, 200),
-          body: `项目：${project.ref.name}（${mail.projectId}）\n邮件：${mail.id} · 执行者 ${mail.from}\n原文摘录（资料）：\n${mail.body.slice(0, 1000)}\n${action}` }]
+          body }]
       })
       const obsolete = (delivery: Delivery) => {
         if (delivery.state !== 'pending' || !delivery.runNotice) return false
@@ -355,10 +358,10 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const m = await store.messaging()
     return { ...m, deliveries: m.deliveries.filter(d => !d.linkMessageHash), secretSaved: !!await secret(mailbox), connection: m.feishu.enabled ? sources.state(m.feishu.appId) : { state: 'off', message: '' } }
   }
-  async function notify(before: Project, after: Project) {
+  async function notify(before: Project, after: Project, feishuOptions?: { skipCompleted?: { taskId: string; chatId: string } }) {
     const [workspace, messaging] = await Promise.all([store.workspace(), store.messaging()])
     notifyWorkspace(before, after, workspace.runId)
-    notifyFeishu(before, after, messaging.feishu)
+    notifyFeishu(before, after, messaging.feishu, feishuOptions)
   }
 
   function readCatalog() {
@@ -476,7 +479,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   async function readProjectLead(id: string): Promise<ProjectLead> {
     const ref = await requireProject(id), p = await store.register(ref)
     const targets = await projectLeadTargets(ref, p).catch(() => ({ workspace: undefined, sessions: [], inventory: undefined, error: '会话列表暂不可用，请刷新后重试' }))
-    const catalog = (workspace?: string) => workspace ? runtime.installedAgents(workspace, true).catch(() => null) : Promise.resolve([])
+    const catalog = (workspace?: string) => workspace ? runtime.installedAgents(workspace).catch(() => null) : Promise.resolve([])
     const launchList = catalog(targets.workspace?.workspace)
     const [availableAgents, roleAgents, binding] = await Promise.all([launchList,
       targets.workspace?.workspace === ref.workspace ? launchList : catalog(ref.workspace), projectLeadView(p, targets.inventory)])
@@ -617,14 +620,19 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
           result = /^(通过|验收通过)$/.test(value) ? 'passed' : /^修改[：:]\s*\S/.test(value) ? 'changes_requested' : ''
           if (!result) fail('请回复「通过」或「修改：具体意见」')
         }
+        let completedByPass = false
         await store.mutate(p.ref.id, undefined, async p => {
           if (target.kind === 'decision') verifyFeishuDecision(p, reminder)
           const before = structuredClone(p)
           feedback(p, { items: [{ ...target, answer, result, note: `[飞书 ${event.sourceId} / ${event.senderId} / ${event.receivedAt}]\n${event.text}` }] })
-          await notify(before, p)
+          const afterTask = p.tasks.find(t => t.id === target.taskId)
+          completedByPass = target.kind === 'acceptance' && result === 'passed' && !!afterTask && taskState(afterTask) === 'completed'
+          await notify(before, p, completedByPass ? { skipCompleted: { taskId: target.taskId, chatId: event.chatId } } : undefined)
         }, { id: requestId, input: { target, event } })
         defer(p.ref.id)
-        reply = `已记录${target.kind === 'decision' ? '决定' : result === 'passed' ? '验收通过' : '修改意见'}：${p.ref.name} / ${target.taskId} / ${target.itemId}`
+        reply = completedByPass
+          ? `已记录验收通过，任务已完成：${p.ref.name} / ${target.taskId} / ${target.itemId}`
+          : `已记录${target.kind === 'decision' ? '决定' : result === 'passed' ? '验收通过' : '修改意见'}：${p.ref.name} / ${target.taskId} / ${target.itemId}`
       } catch (e) { reply = e instanceof Error && (e as any).code === 'invalid_request' ? e.message : '记录未完成，请在 App 中核对后再处理' }
     } else if (quoted.length > 1 || (event.replyToIds?.length && !quoted.length) || /^(通过|验收通过|可以|好了|\d+|修改[：:].*|决定[：:].*)$/.test(value)) {
       reply = '请直接回复对应的待决定或待验收提醒，以确定唯一项目、事项和版本；不确定时请在 App 中查看。'
@@ -642,9 +650,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   }
   async function sendDelivery(d: Delivery, role: keyof typeof roleReminder, fallbackRunId = '') {
     if (d.external) return { messageId: await sources.send(d) }
-    const body = role === 'project' && !d.id.startsWith('retired:') ? projectDeliveryBody(d.body) : d.body
     const run = d.targetRunId || fallbackRunId
-    return role === 'workspace' ? main.deliver(run, { ...d, body }) : runtime.send(run, { ...d, body })
+    return role === 'workspace' ? main.deliver(run, d) : runtime.send(run, d)
   }
   function deferMailbox() { setImmediate(() => { void flushMailbox().catch(() => {}) }) }
   const needsWorkspaceRun = (d: Delivery) => d.linkMessageHash || d.runNotice || d.id.startsWith('setup-hooks:')
@@ -763,12 +770,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   orca.panels.handle('workspace.hermesApprovalMode', () => runtime.hermesApprovalMode())
   orca.panels.handle('workspace.connections', async input => {
     const result = await connections.handle(input)
-    if (input.includeApprovalMode !== false && !Array.isArray(result) && result.connection.type === 'a2a') {
+    if (input.operation === 'read' && input.includeApprovalMode !== false && !Array.isArray(result) && result.connection.type === 'a2a') {
       try { const mode = await runtime.hermesApprovalMode(); if (mode) result.approvalMode = mode } catch { /* A peer need not expose local approval settings. */ }
     }
     return result
   })
-  orca.panels.handle('workspace.reply', async input => {
+  orca.panels.handle('workspace.reply', async (input, context) => {
     const w = await store.workspace()
     if (!w.runId || w.runId !== input.runId) fail('请使用已绑定的工作间主 agent Run')
     const id = text(input.eventId, '来源编号', 200), requestId = text(input.requestId, '请求编号', 200), body = text(input.text, '回复', maxMessageLength)
@@ -781,7 +788,17 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if (!m.feishu.enabled || m.feishu.appId !== entry.appId || !m.feishu.chatIds.includes(entry.event.chatId) || !m.feishu.senderIds.includes(entry.event.senderId)) fail('来源已不在工作间飞书允许范围内')
       m.deliveries.push(d)
     })
-    await flushMailbox(); return messagingSnapshot()
+    await flushMailbox()
+    if (context.panel.id === 'orca-cli') {
+      const m = await store.messaging()
+      const delivery = m.deliveries.find(d => d.id === `agent-reply:${requestId}`)
+      return {
+        eventId: id, requestId, revision: m.revision,
+        state: delivery?.state ?? 'uncertain', ...(delivery?.error && { error: delivery.error }),
+        deliveries: delivery ? [{ id: delivery.id, state: delivery.state, ...(delivery.error && { error: delivery.error }) }] : []
+      } as unknown as MessagingSnapshot
+    }
+    return messagingSnapshot()
   })
   const versionLabel = pluginVersionLabel()
   let linksStartupFailed = false
@@ -804,7 +821,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     // Orca registration defines membership. A project can be registered without a workspace.
     const view = overview(list, await store.workspace(), error)
     if (!includeRunMail) return { list, view }
-    const inbox = await unsubmitted(questions, list)
+    const inbox = unsubmitted(questions, list)
     return { list, view: { ...view, questions: inbox.filter(item => !item.report), reports: inbox.filter(item => item.report) } }
   }
   orca.panels.handle('workspace.overview.brief', async () => briefOverview((await overviewData(true)).view))
@@ -820,7 +837,11 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const work = recordMessageOne(input, id), held = work.then(() => {}, () => {})
     busy.set(id, held)
     let written: Project | undefined
-    try { return written = await work }
+    try {
+      const result = await work
+      written = result.written
+      return result
+    }
     finally {
       busy.delete(id)
       if (!written || written.deliveries.some(d => d.state === 'pending')) defer(id)
@@ -858,8 +879,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         if (recordSource(p, event)) { native = event; writeOptions.reserveNativeReceipt = true }
       } else receiveEvent(p, event)
     }, { id: requestId, input }, writeOptions)
-    if (!written.events.some(e => e.id === eventId)) await store.archive.restore(written, '', [eventId])
     const event = written.events.find(e => e.id === eventId), mail = event?.nativeMail
+    let resolvedNativeMail: SourceEvent['nativeMail'] | undefined = mail ? { ...mail } : undefined
     if (event && mail && !mail.messageId) {
       let receipt: { messageId?: string; requestId?: string } | undefined
       try {
@@ -869,16 +890,21 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         const requestId = (error as { requestId?: string })?.requestId
         if (typeof requestId === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(requestId)) receipt = { requestId }
       }
-      if (receipt?.messageId || receipt?.requestId) written = await store.mutate(id, undefined, p => {
-        const saved = p.events.find(e => e.id === eventId)?.nativeMail
-        if (saved?.runId === mail.runId) Object.assign(saved, receipt)
-      }, undefined, { deliveryOnly: true })
+      if (receipt?.messageId || receipt?.requestId) {
+        resolvedNativeMail = { ...mail, ...receipt }
+        written = await store.mutate(id, undefined, p => {
+          const saved = p.events.find(e => e.id === eventId)?.nativeMail
+          if (saved?.runId === mail.runId) Object.assign(saved, receipt)
+        }, undefined, { deliveryOnly: true })
+      }
     }
-    if (!written.events.some(e => e.id === eventId)) await store.archive.restore(written, '', [eventId])
     projectChanged(id)
-    return written
+    return { written, nativeMail: resolvedNativeMail }
   }
-  orca.panels.handle('workspace.message.receipt', async input => messageReceipt(await recordMessage(input), `workspace-agent:${fingerprint([input.projectId.trim(), input.requestId.trim()])}`))
+  orca.panels.handle('workspace.message.receipt', async input => {
+    const { written, nativeMail } = await recordMessage(input)
+    return messageReceipt(written, `workspace-agent:${fingerprint([input.projectId.trim(), input.requestId.trim()])}`, nativeMail)
+  })
   orca.panels.handle('project.workerFeedback', async input => {
     const id = text(input.projectId, '项目编号', 200), projectTaskId = text(input.projectTaskId, '项目任务编号', 200)
     const taskId = text(input.taskId, 'Orca 任务编号', 200), dispatchId = text(input.dispatchId, '派工编号', 200)
@@ -901,13 +927,16 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const { refs, error } = await availableProjects()
     return { projects: refs, ...(error ? { error } : {}) }
   })
-  orca.panels.handle('project.visibility', async input => {
+  orca.panels.handle('project.visibility', async (input, context) => {
     const id = text(input.projectId, '项目编号', 200)
     if (typeof input.hidden !== 'boolean') fail('隐藏状态不正确')
     await ensure(id)
-    await store.mutate(id, revision(input.revision), p => { p.hidden = input.hidden; if (p.hidden && p.backup) delete p.backup.contact; rememberProjectCaller(p, input) })
+    const written = await store.mutate(id, revision(input.revision), p => { p.hidden = input.hidden; if (p.hidden && p.backup) delete p.backup.contact; rememberProjectCaller(p, input) })
     changed(id); deferBackupCheck(); if (!input.hidden) defer(id)
-    return snapshot(id)
+    if (context.panel.id === 'orca-cli') {
+      return { project: { ref: written.ref, revision: written.revision, runId: written.runId, ...(written.hidden && { hidden: true }) }, projectId: written.ref.id, revision: written.revision } as unknown as Snapshot
+    }
+    return snapshot(id, written)
   })
   orca.panels.handle('project.delete', async input => {
     const id = text(input.projectId, '项目编号', 200)
@@ -962,7 +991,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (input.template !== undefined && project.runId) fail('只在立项时应用项目模板')
     if (!roles && !raw) fail('没有可保存的项目设置')
     if (roles) {
-      const installed = await runtime.installedAgents(project.ref.workspace, true)
+      const installed = await runtime.installedAgents(project.ref.workspace)
       if (['design', 'code', 'review'].some(k => !installed.some(a => a.id === roles[k]))) fail('分工中有当前工作区不可用的代理，请刷新后选择')
     }
     const template = input.template === undefined ? undefined : templateLeadPreferences(projectTemplate(input.template))
@@ -976,7 +1005,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if (!Object.keys(choices).length) fail('请选择要保存的主用或备用代理')
       scoped = await projectLeadTargets(project.ref, project)
       if (!scoped.workspace) fail(scoped.error || '找不到项目工作区')
-      const installed = await runtime.installedAgents(scoped.workspace.workspace, true)
+      const installed = await runtime.installedAgents(scoped.workspace.workspace)
       for (const choice of [choices.primary, choices.backup]) {
         if (choice && !installed.some(a => a.id === choice.agent)) fail(`代理 ${choice.agent} 在当前工作区不可用，请刷新后选择`)
       }
@@ -1129,12 +1158,6 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if (before) {
         rememberProjectCaller(p, input)
         await notify(before, p)
-      } else {
-        const workspaceRun = (await store.workspace()).runId
-        if (workspaceRun && workspaceRun !== p.runId) {
-          const summary = p.deliveries.at(-1)!
-          p.deliveries.push({ ...summary, id: `${summary.id}:workspace`, targetRunId: workspaceRun })
-        }
       }
     }, request ? { id: remote ? `link-feedback:${fingerprint([remote.connectionId, request])}` : request,
       input: owner ? ownerInput : input, authorize: owner ? authorizeLead : remote?.authorize } : undefined)
@@ -1143,8 +1166,13 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   }
   orca.panels.handle('project.feedback', async (input, context) => {
     const expected = input.revision === undefined ? undefined : revision(input.revision)
+    const fromCli = context.panel.id === 'orca-cli'
     const { refs } = await projectEntry(input.projectId)
-    return { projects: refs, project: projectView(await recordFeedback(input, expected, undefined, context.panel.id === 'orca-cli')) }
+    const written = await recordFeedback(input, expected, undefined, fromCli)
+    if (fromCli) {
+      return { project: { ref: written.ref, revision: written.revision, runId: written.runId }, projectId: written.ref.id, revision: written.revision } as unknown as Snapshot
+    }
+    return { projects: refs, project: projectView(written) }
   })
   function verifyDecisionSource(p: Project, target: { taskId: string; itemId: string }, receivedAt: string) {
     const task = p.tasks.find(t => t.id === target.taskId), item = task?.decisions.find(d => d.id === target.itemId)
@@ -1189,16 +1217,24 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (input.sourceId !== undefined && input.taskId !== undefined) fail('请选择一个来源编号或任务编号')
     if (input.sourceId === undefined && input.taskId === undefined && input.full === true) {
       const result = await snapshot(id)
-      if (result.project?.events.some(event => event.textRef)) {
+      if (result.project) {
         const project = result.project
-        project.events = await Promise.all(project.events.map(event => store.archive.readSource(project, event)))
+        const completed = project.tasks.filter(t => taskState(t) === 'completed')
+          .sort((a, b) => (Date.parse(a.updatedAt || a.submittedAt || '') || 0) - (Date.parse(b.updatedAt || b.submittedAt || '') || 0))
+        project.tasks = retainRecent(project.tasks, completed, 1)
+        const keptTaskIds = new Set(project.tasks.map(t => t.id))
+        const activeEvents = project.events.filter(e =>
+          !e.taskId || !!(e.nativeMail && !e.nativeMail.messageId) || (keptTaskIds.has(e.taskId) && (!!e.text || !!e.textRef)))
+        project.events = await Promise.all(activeEvents.map(event => store.archive.readSource(project, event)))
+        project.deliveries = project.deliveries.filter(d => d.state !== 'sent' || !!d.control || !!d.external?.target ||
+          project.events.some(e => e.id === d.id && !e.taskId))
+        project.requests = project.requests.slice(-32)
       }
       return result
     }
     const { ref, project, runtimeError } = await projectRecord(id)
     if (input.sourceId !== undefined) {
       const sourceId = text(input.sourceId, '来源编号', 512)
-      await store.archive.restore(project, '', [sourceId])
       const event = project.events.find(e => e.id === sourceId)
       if (!event) fail(`项目 ${id} 中找不到来源 ${sourceId}。`)
       return { source: await store.archive.readSource(project, event) }
@@ -1208,11 +1244,11 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       return projectRead({ ...project, ref }, await projectLeadView(project, inventory), runtimeError)
     }
     const taskId = text(input.taskId, '任务编号', 200)
-    const task = await store.archive.task(project, taskId)
+    const task = project.tasks.find(t => t.id === taskId)
     if (!task) fail(`项目 ${id} 中找不到任务 ${taskId}。`)
-    return taskRead(project, task, input.full === true, project.tasks.some(t => t.id === taskId) ? undefined : '已归档')
+    return taskRead(project, task, input.full === true)
   })
-  orca.panels.handle('project.bind', async input => {
+  orca.panels.handle('project.bind', async (input, context) => {
     if (input.operation !== 'bind') fail('此入口仅用于项目绑定')
     const id = text(input.projectId, '项目编号', 200), runId = text(input.runId, 'Run 编号', 200)
     const ref = await requireProject(id), requestId = text(input.requestId, '请求编号', 200)
@@ -1253,6 +1289,14 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     changed(id)
     if (written.deliveries.some(d => d.state === 'pending')) defer(id)
     deferBackupCheck()
+    if (context.panel.id === 'orca-cli') {
+      const lead = projectBinding(written)
+      return {
+        project: { ref: written.ref, revision: written.revision, runId: written.runId, ...(written.hidden && { hidden: true }) },
+        projectId: written.ref.id, revision: written.revision,
+        ...(lead.session ? { lead: { session: lead.session } } : {})
+      } as unknown as Snapshot
+    }
     return snapshot(id, written)
   })
   orca.panels.handle('project.agent.submit', async input => {
@@ -1269,11 +1313,10 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const request: { id: string; input: typeof input; authorize: typeof authorize; submission?: import('./model').TaskSubmission } = { id: requestId, input, authorize }
     let activityChanged = false, progressOnly = false
     const written = await store.mutate(id, revision(input.revision), async p => {
-      await store.archive.restore(p, taskId, [...strings(task.sourceIds ?? [], '来源编号'), ...links.map(q => questionSourceId(p.runId, q.messageId))])
       const previous = p.tasks.find(t => t.id === taskId)
       progressOnly = !!previous && previous.phase === task.phase && Object.keys(task).every(key => ['id', 'phase', 'progress'].includes(key))
       const before = progressOnly ? undefined : structuredClone(p)
-      await submitArtifactTask(p, task, ref, previous)
+      await submitArtifactTask(p, task, ref)
       const taskAfter = p.tasks.find(t => t.id === taskId)!
       activityChanged = !!previous?.executions.length || !!taskAfter.executions.length
         ? previous?.title !== taskAfter.title || previous?.phase !== taskAfter.phase || !isDeepStrictEqual(previous?.executions, taskAfter.executions)
@@ -1301,7 +1344,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const authorize = await projectLeadAuthorization(text(input.runId, 'Run 编号', 200), text(input.caller, '项目主会话', 500))
     const { project } = await projectRecord(id)
     authorize(project)
-    const task = await store.archive.storedTask(project, taskId), decision = task?.decisions.find(d => d.id === decisionId)
+    const task = project.tasks.find(t => t.id === taskId), decision = task?.decisions.find(d => d.id === decisionId)
     if (decision?.answer === undefined || !decision.orcaQuestions?.length) fail('没有可回送的已入账决定')
     return { projectId: id, taskId, runId: project.runId, decision: { id: decision.id, answer: decision.answer,
       history: decision.history.slice(-1), orcaQuestions: decision.orcaQuestions } }
@@ -1312,21 +1355,13 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const project = await store.mutate(ref.id, revision(input.revision), async p => {
       const task = p.tasks.find(t => t.id === input.taskId)
       if (!task) fail('任务不属于当前项目')
-      await store.archive.restoreArtifacts(p, task, [text(input.artifactId, '成果编号', 200)])
       expireArtifact(task, text(input.artifactId, '成果编号', 200))
     })
     changed(ref.id)
     return { projects: refs, project: projectView(project) }
   })
-  async function submitArtifactTask(p: Project, task: ReturnType<typeof object>, ref: ProjectRef, existing: Project['tasks'][number] | undefined) {
+  async function submitArtifactTask(p: Project, task: ReturnType<typeof object>, ref: ProjectRef) {
     const roots = new Set([ref.path])
-    if (existing?.artifactOrder) {
-      const items = [...(Array.isArray(task.acceptance) ? task.acceptance : []), ...(Array.isArray(task.decisions) ? task.decisions : [])]
-      const ids = [...(Array.isArray(task.artifacts) ? task.artifacts : []).map(a => a?.id),
-        ...items.flatMap(item => Array.isArray(item?.artifactIds) ? item.artifactIds : [])]
-        .filter((id): id is string => typeof id === 'string').map(id => id.trim())
-      await store.archive.restoreArtifacts(p, existing, ids)
-    }
     for (const artifact of Array.isArray(task.artifacts) ? task.artifacts : []) {
       if (!artifact?.expired) roots.add((await projectArtifactLocation(orca.host, ref, artifact?.url)).root)
     }
@@ -1336,8 +1371,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const ref = await requireProject(input.projectId)
     if (ref.hostId !== 'local') fail('请选择本项目的本机成果')
     const p = await store.register(ref)
-    const task = await store.archive.storedTask(p, input.taskId)
-    if (task) await store.archive.restoreArtifacts(p, task, [input.artifactId])
+    const task = p.tasks.find(t => t.id === input.taskId)
     const a = task?.artifacts.find(x => x.id === input.artifactId)
     if (!a) fail('请选择本项目的本机成果')
     return projectArtifactLocation(orca.host, ref, a.url)
@@ -1353,7 +1387,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const find = (task?: Project['tasks'][number]) => (target.kind === 'decision' ? task?.decisions : task?.acceptance)
       ?.find(item => item.id === target.itemId)?.history.find(h => h.revision === target.itemRevision &&
         (target.presentationRevision === undefined || h.presentationRevision === target.presentationRevision) && h.attachments?.some(file => file.id === id))
-    const record = find(p.tasks.find(t => t.id === target.taskId)) ?? (p.archive && find(await store.archive.task(p, target.taskId)))
+    const record = find(p.tasks.find(t => t.id === target.taskId))
     if (!record) fail('这份附件不属于指定项目、任务和事项版本')
     if (target.kind === 'decision') target.presentationRevision = record.presentationRevision
     return { target, file: feedbackAttachment(record.attachments!.find(file => file.id === id)) }
@@ -1482,7 +1516,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       const pending: { at: number; title: string }[] | undefined = mail ? [] : undefined
       if (monitorPending && mail && pending) {
         const reports = mail.flatMap(m => m.report ? [m.report] : [])
-        const submitted = project && await store.archive.submittedReports(project, reports)
+        const submitted = project && submittedReports(project, reports)
         pending.push(...mail.filter(m => !m.report || (submitted ? !submitted.has(m.report.id) : !m.read)))
         const sourceTimes = new Map<string, number>()
         if (project) {
@@ -1499,7 +1533,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
           for (const entry of mailbox.inbox) {
             if (mailbox.deliveries.some(d => d.id === entry.event.id && d.targetRunId === w.runId) &&
               !mailbox.deliveries.some(d => d.external?.appId === entry.appId && d.external.replyTo === entry.event.sourceId.slice(entry.appId.length + 1) && d.state === 'sent'))
-              pending.push({ at: Date.parse(entry.event.receivedAt), title: entry.event.text.slice(0, 120) })
+              pending.push({ at: Date.parse(entry.event.receivedAt), title: entry.event.text.slice(0, 120) || '飞书消息' })
           }
         }
         const deliveries = project ? project.deliveries : [...mailbox.deliveries, ...projects.flatMap(p => p.deliveries.filter(d => d.targetRunId === w.runId))]

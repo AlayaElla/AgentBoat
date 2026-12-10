@@ -4,13 +4,13 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { testCoordinator as createCoordinator } from './test-runtime'
-import { fresh, submitTask } from './store'
+import { fingerprint, fresh, submitTask } from './store'
 import { refs } from './fixtures'
 import { LinkFiles } from './link-files'
 import type { Project, Snapshot, SourceEvent } from './model'
 
-const baseline = process.env.AGENTBOAT_CAPACITY_BASELINE === '1'
 const at = '2026-12-03T06:38:00.000Z'
+const laterAt = '2026-12-03T06:39:00.000Z'
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
 const caller = 'orca_session_id:synthetic-capacity-lead'
 
@@ -19,7 +19,7 @@ function body(id: string, length: number) {
   return line.repeat(Math.ceil(length / line.length)).slice(0, length)
 }
 
-function capacityFixture(large = true) {
+function capacityFixture(large = true, unaccountedSources = true) {
   const project = fresh(refs[0])
   project.runId = 'run_synthetic_capacity'
   project.mainAgentHandle = caller
@@ -42,15 +42,15 @@ function capacityFixture(large = true) {
     const id = `source-${i}`
     task.sourceIds.push(id)
     project.events.push({ id, source: 'workspace-agent', sourceId: `original-message-${i}`, threadId: `original-thread-${i % active.length}`,
-      chatId: 'synthetic-chat', senderId: 'synthetic-owner', taskId: task.id, receivedAt: at,
+      chatId: 'synthetic-chat', senderId: 'synthetic-owner', taskId: task.id, receivedAt: unaccountedSources ? laterAt : at,
       replyToIds: [`original-parent-${i % active.length}`], text: body(id, large ? (i < 2 ? 1602 : 1603) : 160) })
   }
-  for (const task of project.tasks) {
-    task.updatedAt = at; task.submittedAt = at
+  for (const [idx, task] of project.tasks.entries()) {
+    const ts = idx < old.length ? `2026-11-${String(1 + (idx % 28)).padStart(2, '0')}T00:${String(Math.floor(idx / 28)).padStart(2, '0')}:${String(idx % 60).padStart(2, '0')}.000Z` : at
+    task.updatedAt = ts; task.submittedAt = ts
     for (const item of task.acceptance) item.submittedAt = at
     for (const item of task.decisions) item.presentedAt = at
   }
-  // The active data alone must exceed the old budget after every completed task is archived.
   const target = large ? 111_410 : 1400
   const remaining = target - bytes(active)
   assert.ok(remaining > 0)
@@ -67,9 +67,13 @@ function capacityFixture(large = true) {
   return { project, old: structuredClone(project.tasks.slice(0, old.length)), active, sources: structuredClone(project.events) }
 }
 
-async function harness(project: Project) {
+async function harness(project: Project, workspaceRunId = 'run_workspace') {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-synthetic-capacity-'))
-  const host = mockHost({ storage: { 'project:p1': project as any, 'project:p2': fresh(refs[1]) as any } })
+  const host = mockHost({ storage: {
+    'project:p1': project as any,
+    'project:p2': fresh(refs[1]) as any,
+    workspace: { version: 1, revision: 0, runId: workspaceRunId, requests: [] }
+  } })
   const sent: { run: string; body: string }[] = []
   const io = { gets: 0, sets: 0, readBytes: 0, writeBytes: 0 }
   let failWrite = false
@@ -120,11 +124,74 @@ function assertSource(actual: SourceEvent | undefined, original: SourceEvent) {
   for (const [key, value] of Object.entries(original)) assert.deepEqual(actual[key as keyof SourceEvent], value, key)
 }
 
-test(baseline ? '0.1.66 rejects real project.feedback after exhausting safe compaction and preserves its attachment draft'
-  : 'oversized active sources support feedback, original-version replay, submit, dispatch and exact reads after restart', async () => {
-  const fixture = capacityFixture()
+test('200KB-full legacy project auto-slims on both user feedback and workspace message without deadlocking', async () => {
+  // Build a >200KB project stuffed with old completed tasks, settled event shells, legacy fields and 120 old requests.
+  const makeFullLegacy = () => {
+    const project = fresh(refs[0])
+    project.runId = 'run_legacy_200k'
+    project.mainAgentHandle = caller
+    ;(project as any).archive = { id: '00000000-0000-4000-8000-000000000001', start: 0, end: 123, taskCount: 9 }
+    for (let i = 0; i < 160; i++) {
+      submitTask(project, {
+        id: `done-${i}`, title: `历史已完成任务 ${i}`, goal: '已完成的旧目标内容'.repeat(40),
+        phase: 'completed', progress: '已完成进度描述'.repeat(30),
+        executions: [{ runId: 'run_old', taskId: `ot-${i}`, dispatchId: `od-${i}`, agent: 'codex' }]
+      })
+      const t = project.tasks.at(-1)!
+      t.updatedAt = `2026-01-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`
+      t.submittedAt = t.updatedAt
+      t.sourceIds.push(`settled-${i}`)
+      project.events.push({ id: `settled-${i}`, source: 'owner-feedback', sourceId: `sf-${i}`, threadId: `t-${i}`, chatId: '', senderId: 'owner', taskId: t.id, text: '旧正文未清零'.repeat(20), receivedAt: t.updatedAt })
+    }
+    submitTask(project, {
+      id: 'active-0', title: '当前活跃任务', goal: '等待用户反馈', phase: 'ready',
+      artifacts: [{ id: 'a0', label: '成果', version: 'v1', url: 'https://example.com/a0' }],
+      acceptance: [{ id: 'review', title: '核对', details: '查看成果', artifactIds: ['a0'] }]
+    })
+    for (let i = 0; i < 120; i++) project.requests.push({ id: `old-req-${i}`, fingerprint: fingerprint(i) })
+    assert.ok(bytes(project) > 200_000, `expected >200KB legacy fixture, got ${bytes(project)}`)
+    return project
+  }
+
+  // 1) User feedback on 200KB-full legacy project succeeds and auto-slims well below 200KB.
+  const feedbackProject = makeFullLegacy()
+  const beforeBytes = bytes(feedbackProject)
+  const h1 = await harness(feedbackProject)
+  try {
+    const res = await h1.worker.request('project.feedback', feedbackInput(feedbackProject, 'deadlock-fb'))
+    assert.equal(res.project!.revision, 1)
+    const saved = await h1.coordinator.store.get('p1')
+    assert.ok(bytes(saved) < 10_000, `expected slimmed project < 10KB, got ${bytes(saved)}`)
+    assert.deepEqual(saved.tasks.map(t => t.id), ['done-159', 'active-0'])
+    assert.equal(saved.events.length, 0)
+    assert.ok(saved.requests.length <= 32)
+    assert.equal(Object.hasOwn(saved, 'archive'), false)
+    console.log('200KB deadlock feedback slim', JSON.stringify({ beforeBytes, afterBytes: bytes(saved), tasksBefore: 161, tasksAfter: saved.tasks.length }))
+  } finally { await h1.close() }
+
+  // 2) Workspace message on 200KB-full legacy project succeeds and auto-slims without deadlocking.
+  const messageProject = makeFullLegacy()
+  const h2 = await harness(messageProject)
+  try {
+    const receipt = await h2.worker.request('workspace.message.receipt', {
+      projectId: 'p1', requestId: 'deadlock-msg', runId: 'run_workspace', text: '主人新需求：请继续优化'
+    })
+    assert.equal(receipt.revision, 1)
+    assert.equal(receipt.queued, false)
+    const saved = await h2.coordinator.store.get('p1')
+    assert.ok(bytes(saved) < 10_000, `expected slimmed project < 10KB, got ${bytes(saved)}`)
+    assert.deepEqual(saved.tasks.map(t => t.id), ['done-159', 'active-0'])
+    assert.equal(saved.events.length, 1)
+    assert.equal(saved.events[0].text, '主人新需求：请继续优化')
+    assert.ok(saved.requests.length <= 32)
+    console.log('200KB deadlock message slim', JSON.stringify({ beforeBytes: bytes(messageProject), afterBytes: bytes(saved), tasksAfter: saved.tasks.length }))
+  } finally { await h2.close() }
+})
+
+test('oversized active sources evict legacy completed tasks, spill active bodies, and support feedback/submit/reads after restart', async () => {
+  const fixture = capacityFixture(true, true)
   const { project, old, sources } = fixture
-  const h = await harness(project)
+  const h = await harness(project, '')
   const input = feedbackInput(project)
   const item = input.items[0]
   const target = { projectId: 'p1', taskId: item.taskId, itemId: item.itemId, itemRevision: item.itemRevision, fingerprint: item.fingerprint }
@@ -147,23 +214,6 @@ test(baseline ? '0.1.66 rejects real project.feedback after exhausting safe comp
     await h.worker.request('panel.feedbackFile', { ...target, file, offset: 0, data: content.toString('base64') })
     await h.worker.request('panel.feedbackState', { change: { projectId: 'p1', items: [{ key, version: 0,
       value: { ...request.items[0], signature: item.fingerprint, title: 'Synthetic capacity review' } }] } })
-    if (baseline) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let message = ''
-        await assert.rejects(() => h.worker.request('project.feedback', request), error => {
-          message = (error as Error).message
-          return /项目记录 \d+ 字节，超过 200000 字节上限/.test(message) && /原记录已保留/.test(message)
-        })
-        console.log('capacity rejection', message)
-        await assertDraft()
-        assert.deepEqual(await h.coordinator.store.get('p1'), project)
-        assert.equal(h.sent.length, 0)
-      }
-      await h.restart()
-      await assertDraft()
-      assert.deepEqual(await h.coordinator.store.get('p1'), project)
-      return
-    }
 
     h.failNextWrite()
     await assert.rejects(() => h.worker.request('project.feedback', request), /synthetic project storage failure/)
@@ -174,6 +224,8 @@ test(baseline ? '0.1.66 rejects real project.feedback after exhausting safe comp
     await assertDraft()
 
     const saved = (await h.worker.request('project.feedback', request)).project!
+    // Old completed tasks were evicted down to the latest 1 completed task + 14 active tasks.
+    assert.equal(saved.tasks.length, fixture.active.length + 1)
     const first = (await h.worker.request('project.task', { projectId: 'p1', taskId: item.taskId }))!
     assert.equal(first.acceptance[0].status, 'changes_requested')
     assert.deepEqual(first.acceptance[0].history.map(row => [row.revision, row.result, row.note, row.attachments]),
@@ -210,7 +262,9 @@ test(baseline ? '0.1.66 rejects real project.feedback after exhausting safe comp
     assert.equal((await h.worker.request('project.agent.submit', submission)).project!.revision, updated.revision)
     const revision2 = (await h.worker.request('project.task', { projectId: 'p1', taskId: item.taskId }))!
     assert.equal(revision2.acceptance[0].revision, 2)
-    assert.deepEqual(revision2.sourceIds, first.sourceIds)
+    // Revision 2 starts with clean history and its sources are now accounted for and cleaned up.
+    assert.deepEqual(revision2.acceptance[0].history, [])
+    assert.deepEqual(revision2.sourceIds, [])
     await assert.rejects(() => h.worker.request('project.feedback', { ...request, revision: updated.revision, requestId: 'stale-item-version' }), /验收项已更新/)
     await h.worker.request('project.feedback', { projectId: 'p1', revision: updated.revision, requestId: 'synthetic-pass-v2',
       items: [{ taskId: item.taskId, kind: 'acceptance', itemId: item.itemId, itemRevision: 2, result: 'passed' }] })
@@ -218,37 +272,31 @@ test(baseline ? '0.1.66 rejects real project.feedback after exhausting safe comp
     assert.equal(h.sent.length, 2)
     await h.restart()
 
+    // Remaining unaccounted sources on active-1..active-13 are still intact and readable via full & source reads.
+    const remainingSources = sources.filter(s => s.taskId !== item.taskId)
     const readInput = { projectId: 'p1', full: true }
     const full = (await h.worker.request('project.agent.read', readInput) as Snapshot).project!
-    assert.equal(full.events.length, sources.length)
-    for (let i = 0; i < sources.length; i++) assertSource(full.events[i], sources[i])
-    for (const original of sources) {
+    assert.equal(full.events.length, remainingSources.length)
+    for (let i = 0; i < remainingSources.length; i++) assertSource(full.events[i], remainingSources[i])
+    for (const original of remainingSources) {
       const sourceInput = { projectId: 'p1', sourceId: original.id }
       const result = await h.worker.request('project.agent.read', sourceInput) as { source?: SourceEvent }
       assertSource(result.source, original)
     }
-    const wrongSource = { projectId: 'p2', sourceId: sources[0].id }
+    const wrongSource = { projectId: 'p2', sourceId: remainingSources[0].id }
     await assert.rejects(() => h.worker.request('project.agent.read', wrongSource), /来源|不属于|不存在/)
-    for (const original of fixture.active) {
-      const task = (await h.worker.request('project.task', { projectId: 'p1', taskId: original.id }))!
-      assert.deepEqual(task.sourceIds, original.sourceIds)
-      if (task.id !== item.taskId) assert.deepEqual(task, original)
-    }
-    for (const original of old) {
-      const task = await h.worker.request('project.task', { projectId: 'p1', taskId: original.id })
-      assert.deepEqual(task, original)
-    }
+    // Passed acceptance without attachments was removed after delivery was sent; pending decision on active-0 remains.
     const finished = (await h.worker.request('project.task', { projectId: 'p1', taskId: item.taskId }))!
-    assert.deepEqual(finished.acceptance[0].history.map(row => [row.revision, row.result]), [[2, 'passed']])
+    assert.deepEqual(finished.acceptance, [])
     assert.deepEqual(finished.decisions, fixture.active[0].decisions)
     const compact = await h.coordinator.store.get('p1')
-    console.log('capacity committed', JSON.stringify({ bytes: bytes(compact), archive: compact.archive, sends: h.sent.length }))
+    console.log('capacity committed', JSON.stringify({ bytes: bytes(compact), sends: h.sent.length }))
     assert.ok(bytes(compact) <= 200_000)
   } finally { await h.close() }
 })
 
 test('small record from the capacity fixture reports project storage I/O and local Coordinator latency', async () => {
-  const { project } = capacityFixture(false)
+  const { project } = capacityFixture(false, true)
   const h = await harness(project)
   const input = feedbackInput(project, 'synthetic-small-feedback')
   try {
@@ -265,7 +313,7 @@ test('small record from the capacity fixture reports project storage I/O and loc
     assert.equal(requestIO.sets, 1)
     assert.equal(h.sent.length, 1)
     const saved = await h.coordinator.store.get('p1')
-    assert.equal(saved.archive, undefined)
+    assert.equal(Object.hasOwn(saved, 'archive'), false)
     assert.equal(saved.events[0].text, project.events[0].text)
     h.resetIO()
     const replayStart = performance.now()

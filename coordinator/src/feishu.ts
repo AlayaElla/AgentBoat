@@ -67,7 +67,7 @@ function feishuNotices(project: Project) {
   return workspaceNotices(project).map(n => {
     const decision = n.key[1] === 'decision' ? n.task.decisions.find(d => d.id === n.key[2]) : undefined
     const presentation = decision && decisionPresentation(n.task, decision)
-    return { ...n, decision, presentation, key: presentation ? [...n.key, presentation.version] : n.key }
+    return { ...n, decision, presentation }
   })
 }
 
@@ -77,10 +77,11 @@ export function verifyFeishuDecision(project: Project, reminder: Delivery) {
   const decision = task?.decisions.find(d => d.id === target.itemId)
   if (!task || !decision || decision.answer !== undefined) return // Let feedback report closed or missing items.
   if (target.presentation !== decisionPresentation(task, decision).version)
-    fail('这条飞书提醒已过期或版本无法核对，请回复最新提醒，或在 App 的「等你处理」中回答当前决定。')
+    fail('这条飞书提醒关联的成果已调整或版本无法核对，请在 App 的「等你处理」中核对后回答当前决定。')
 }
 
-export function notifyFeishu(before: Project, after: Project, config: import('./model').FeishuConfig): void {
+export function notifyFeishu(before: Project, after: Project, config: import('./model').FeishuConfig,
+  options?: { skipCompleted?: { taskId: string; chatId: string } }): void {
   if (!config.enabled || after.hidden) return
   const prior = new Set(feishuNotices(before).map(n => fingerprint(n.key)))
   for (const n of feishuNotices(after)) {
@@ -91,10 +92,11 @@ export function notifyFeishu(before: Project, after: Project, config: import('./
     const target = d || a ? { projectId: after.ref.id, taskId: n.task.id, kind: d ? 'decision' as const : 'acceptance' as const,
       itemId: String(itemId), itemRevision: a?.revision ?? 1, fingerprint: a?.fingerprint ?? fingerprint([d!.question, d!.options]),
       ...(n.presentation && { presentation: n.presentation.version }) } : undefined
-    const artifacts = n.presentation?.artifacts ?? (a ? n.task.artifacts.filter(x => a.artifactIds.includes(x.id)) : n.task.artifacts)
+    const artifacts = n.presentation?.artifacts ?? (a ? n.task.artifacts.filter(x => !x.expired && a.artifactIds.includes(x.id)) : [])
     const details = d ? `${d.question}\n${d.options.map((o, i) => `${i + 1}. ${o}`).join('\n')}\n回复此提醒：选项编号、完整选项或「决定：你的决定」。`
       : a ? `${a.title}\n${a.details}\n回复此提醒：「通过」或「修改：具体意见」。` : n.action
     for (const chatId of config.chatIds) {
+      if (options?.skipCompleted && kind === 'completed' && n.task.id === options.skipCompleted.taskId && chatId === options.skipCompleted.chatId) continue
       const id = `feishu:${fingerprint([config.appId, chatId, n.key])}`
       if (!after.deliveries.some(x => x.id === id)) after.deliveries.push({ id, subject: `${after.ref.name} · ${n.task.title}`,
         body: `${details}\n[项目 ${after.ref.id} / 任务 ${n.task.id}]`, state: 'pending',

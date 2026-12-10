@@ -112,7 +112,7 @@ test('project lead switches only within its workspace and preserves tasks and qu
     assert.equal(notices.filter(n => n.run === 'run_old' && n.body.includes('停止派活') && n.body.includes(replacement.title)).length, 1)
     const received = notices.filter(n => n.run === 'run_next').map(n => n.body)
     assert.equal(received.length, 2)
-    assert.equal(received[0], `给当前项目主会话\n\n${roleReminder.project}`)
+    assert.equal(received[0], '给当前项目主会话')
     assert.ok(received[1].includes(feedback.text) && received[1].includes(feedback.id))
     assert.equal((await c.store.get('p1')).deliveries.find(d => d.id === feedback.id)?.state, 'uncertain')
     await bind(final.binding.revision, 3, 'run_next')
@@ -125,8 +125,8 @@ test('project lead switches only within its workspace and preserves tasks and qu
     const delivery = notices.at(-1)!
     assert.equal(delivery.run, 'run_next')
     assert.ok(delivery.body.includes(`来源编号：${source.id}`))
-    assert.ok(delivery.body.endsWith(`${message}\n\n${roleReminder.project}`))
-    assert.match(delivery.body, /先读 \$orca-project-coordinator.*原 Run 和 Task.*验收沿用原任务及事项/)
+    assert.ok(delivery.body.endsWith(message))
+    assert.equal(delivery.body.includes(roleReminder.project), false)
     assert.equal((await c.store.get('p1')).events.find(e => e.id === source.id)?.text, message)
     sessions = []
     const offline = (await read()).binding.session
@@ -331,9 +331,11 @@ test('unknown takeover send and old-agent notification are durable and never aut
     assert.ok(t.takeover?.error?.includes('未能确认送达'))
     await c.start(); await c.start(); assert.equal(requests, 1)
     const bound = await worker.request('workspace.agent', { operation: 'bind', revision: t.revision, requestId: 'test', caller: session.handle, runId: 'run_new', token: tokenFrom(prompt) })
-    assert.equal(bound.previousNotice, 'uncertain'); assert.equal(bound.runId, 'run_new')
+    assert.equal(bound.runId, 'run_new')
+    assert.equal((await c.store.workspace()).retired?.find(d => d.id.startsWith('retired:'))?.state, 'uncertain')
     await c.store.mutateWorkspace(w => { w.retired!.push({ id: 'lead-control:fixture', subject: '探测', body: '', state: 'sent' }) })
-    assert.equal((await worker.request('workspace.agent', { operation: 'read' })).previousNotice, 'uncertain')
+    assert.equal((await c.store.workspace()).retired?.some(d => d.id === 'lead-control:fixture'), false)
+    assert.equal((await c.store.workspace()).retired?.find(d => d.id.startsWith('retired:'))?.state, 'uncertain')
     await c.start(); assert.equal(sends, 1)
   } finally { c.stop(); await worker.deactivate() }
 })

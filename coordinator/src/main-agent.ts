@@ -72,7 +72,7 @@ export async function switchLead(runtime: CoordinatorRuntime, input: LeadSwitch,
   else {
     const w = targets.workspaces.find(w => w.workspace === input.workspace)
     if (!w) fail('目标工作区已不可用，请刷新后选择')
-    const list = await runtime.installedAgents(w.workspace, true)
+    const list = await runtime.installedAgents(w.workspace)
     const id = input.agent ?? options.launch?.agent ?? defaultAgent(list)
     const selected = list.find(a => a.id === id)
     if (!selected) fail(`代理 ${id || '未设置'} 在当前工作区不可用，请刷新后选择`)
@@ -159,7 +159,6 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
     const w = await store.workspace()
     const takeover = takeoverView(w.takeover)
     const switching = pendingBotSwitch(w)
-    const previous = w.retired?.filter(d => d.id.startsWith('retired:')).at(-1)
     const s = w.session
     const activity = sample?.ok && sample.main?.handle === s?.handle ? sample.main?.status : undefined
     const online = sample ? activity?.state === 'offline' ? 'offline' : activity && activity.state !== 'unknown' ? 'online' : 'unknown' : s ? await runtime.targets().then(t => t.sessions.find(x => x.handle === s.handle)?.online ?? 'offline' as const).catch(() => 'unknown' as const) : 'unknown'
@@ -169,7 +168,6 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
       ...(workspaceBackupInFlight(w.backup) ? { backup: backupView(w.backup) } : {}), securityBoundary: mainSecurityBoundary,
       ...(s ? { session: { ...s, online: switching ? 'unknown' : online } } : {}), ...(w.boundAt ? { boundAt: w.boundAt } : {}),
       ...(w.runId ? { projectNames: (list ?? await projects()).filter(p => !p.hidden && p.runId === w.runId).map(p => p.ref.name) } : {}),
-      ...(previous ? { previousNotice: previous.state } : {}),
       ...(takeover ? { takeover } : {}) }
   }
   const waitingForBot = (w: import('./model').Workspace) => !!(w.botSwitch || w.botQuota || w.botStopped)
@@ -248,7 +246,7 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
     const t = await runtime.targets('display')
     const agentWorkspace = (t.workspaces.find(w => w.workspace === input?.workspace) ?? t.workspaces[0])?.workspace ?? ''
     const [bots, availableAgents] = await Promise.all([runtime.bots?.list().catch(() => undefined),
-      agentWorkspace ? runtime.installedAgents(agentWorkspace, true).catch(() => null) : []])
+      agentWorkspace ? runtime.installedAgents(agentWorkspace).catch(() => null) : []])
     const projectUsesCodex = setup && (await store.all()).some(p => !p.hidden && p.ref.hostId === 'local' &&
       [p.leadAgents?.primary?.agent, p.leadAgents?.backup?.agent, p.mainSession?.agent, p.backup?.agent].includes('codex'))
     return { workspaces: t.workspaces, agentWorkspace, availableAgents, ...(bots ? { bots } : {}), sessions: t.sessions.filter(s => s.online === 'online'),

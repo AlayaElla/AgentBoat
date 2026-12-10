@@ -19,8 +19,12 @@ export function latestTaskArtifacts(tasks) {
 }
 
 export function currentArtifactIds(task) {
-  const ids = new Set([...task.acceptance, ...task.decisions].flatMap(item => item.artifactIds ?? []));
-  const entries = orderedArtifacts([task]);
+  const expired = new Set(task.artifacts.filter(artifact => artifact.expired === true).map(artifact => artifact.id));
+  const ids = new Set([
+    ...task.acceptance.filter(item => item.status !== 'discarded').flatMap(item => item.artifactIds ?? []),
+    ...task.decisions.filter(item => item.answer !== null).flatMap(item => item.artifactIds ?? [])
+  ].filter(id => !expired.has(id)));
+  const entries = orderedArtifacts([task]).filter(({ artifact }) => artifact.expired !== true);
   const newest = entries[0]?.artifact;
   const seen = new Set();
   for (const { artifact } of entries) {

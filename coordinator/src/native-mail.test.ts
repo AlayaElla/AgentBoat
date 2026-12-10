@@ -37,7 +37,9 @@ test('bound ordinary mail has one source, two writes and one native send across 
     await assert.rejects(() => worker.request('workspace.message.receipt', { ...input, text: '其他正文' }), /不同内容/)
     await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: saved.revision, requestId: 'task',
       task: { id: 'original', title: '原任务', goal: input.text, phase: 'working', sourceIds: [source.id] } })
-    assert.deepEqual((await c.store.get('p1')).tasks[0].sourceIds, [source.id])
+    const afterSubmit = await c.store.get('p1')
+    assert.equal(afterSubmit.events.some(e => e.id === source.id), false)
+    assert.deepEqual(afterSubmit.tasks[0].sourceIds, [])
     await c.start(); await c.flush('p1')
     assert.equal(sends.length, 1)
     console.log('native ordinary cost', JSON.stringify({ sends: sends.length, sourceWrites: 2, outboxRows: saved.deliveries.length,
@@ -71,7 +73,7 @@ test('unknown native mail is only inspected across restart and lead replacement,
       for (let i = 0; i < 30; i++) p.events.push({ ...ordinary, id: 'later-' + i, sourceId: 'later-' + i,
         receivedAt: new Date(Date.now() + i + 1000).toISOString() })
     })
-    assert.equal((await c.store.get('p1')).archive, undefined)
+    assert.equal(Object.hasOwn(await c.store.get('p1'), 'archive'), false)
     assert.ok((await c.store.get('p1')).events.some(e => e.id === source.id && e.nativeMail))
     await c.store.mutate('p1', undefined, p => {
       p.runId = 'run_replacement'; p.mainAgentHandle = 'orca_session_id:new'

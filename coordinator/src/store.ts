@@ -8,6 +8,8 @@ import type { Delivery } from './model'
 import { ProjectArchive, sourceTextRef } from './project-archive'
 import { currentArtifactIds } from './artifact-versions.mjs'
 import { projectRoleEntries, workspaceRoleEntries } from './role-registry'
+import { questionSourceId } from '../scripts/orca-questions.mjs'
+import { projectSubmissions, reportSubmitted, type WorkerReport } from '../scripts/worker-reports.mjs'
 import type { FeedbackAttachment, FeedbackTarget } from './feedback-drafts'
 import { awaitingLeadControl, takeoverActive, blockedRevision, attention, projectSummary, taskState, workspaceBackupInFlight, type Acceptance, type Artifact, type Project, type ProjectRef, type SourceEvent, type Task, type Workspace, type Overview, type Messaging, type AgentSession, type StoredTakeover } from './model'
 
@@ -73,32 +75,36 @@ export const workspaceNotices = (p: Project) => (p.hidden ? [] : p.tasks).flatMa
     ...t.acceptance.filter(a => t.phase === 'ready' && a.status === 'pending').map(a => ({ key: [t.id, 'review', a.id, a.revision], task: t, action: `请用户验收：${a.title}` })),
     ...((blockedRevision(t) !== undefined || taskState(t) === 'completed') ? [{ key: [t.id, t.phase === 'blocked' ? 'blocked' : 'completed'], task: t, action: t.phase === 'blocked' ? `请协调解除受阻：${t.progress || t.goal}` : '任务已完成，请汇总告知用户' }] : [])
   ])
+export function submittedReports(p: Project, reports: WorkerReport[]): Set<string> {
+  const submitted = new Set<string>()
+  if (!reports.length) return submitted
+  const current = projectSubmissions(p)
+  for (const r of reports) if (current.some(proof => reportSubmitted(r, proof))) submitted.add(r.id)
+  return submitted
+}
+
 export function notifyWorkspace(before: Project, after: Project, runId: string): void {
   if (!runId) return
-  const prior = new Set(workspaceNotices(before).map(n => fingerprint(n.key)))
-  const notices = workspaceNotices(after).filter(n => !prior.has(fingerprint(n.key)) && !after.deliveries.some(d => d.noticeKeys?.includes(fingerprint(n.key))))
+  const actionable = (p: Project) => workspaceNotices(p).filter(n => n.key[1] !== 'completed')
+  const prior = new Set(actionable(before).map(n => fingerprint(n.key)))
+  const notices = actionable(after).filter(n => !prior.has(fingerprint(n.key)) && !after.deliveries.some(d => d.noticeKeys?.includes(fingerprint(n.key))))
   if (!notices.length) return
-  after.deliveries.push({ id: randomUUID(), ...(notices.every(n => n.key[1] === 'completed') ? { informational: true } : {}), noticeKeys: notices.map(n => fingerprint(n.key)), targetRunId: runId, subject: `${after.ref.name} · ${notices.map(n => n.task.title).filter((v, i, all) => all.indexOf(v) === i).join('、')}`.slice(0, 200),
+  after.deliveries.push({ id: randomUUID(), noticeKeys: notices.map(n => fingerprint(n.key)), targetRunId: runId, subject: `${after.ref.name} · ${notices.map(n => n.task.title).filter((v, i, all) => all.indexOf(v) === i).join('、')}`.slice(0, 200),
     body: notices.map(n => `[项目 ${after.ref.id} / 任务 ${n.task.id}]\n${n.action.replace(/\s+/g, ' ').slice(0, 500)}`).join('\n\n') + '\n请读取工作间总览和项目记录后处理，决定与验收由用户作出。', state: 'pending' })
 }
 
 function keepCurrentArtifacts(task: Task) {
-  if (task.artifacts.length < 2) return
+  if (!task.artifacts.length) return
   const keep = currentArtifactIds(task)
-  if (task.artifactOrder) {
-    const removed = new Set(task.artifacts.filter(a => !keep.has(a.id)).map(a => a.id))
-    task.artifactOrder = task.artifactOrder.filter(id => !removed.has(id))
-  }
   task.artifacts = task.artifacts.filter(a => keep.has(a.id))
 }
 
 function keepCurrentWorkspace(w: Workspace) {
   if (w.retired) {
-    const previous = w.retired.filter(d => d.id.startsWith('retired:')).at(-1)
-    w.retired = w.retired.filter(d => d.state !== 'sent' || d === previous || d.control && awaitingLeadControl(w.backup, d.control))
-    if (previous?.state === 'sent') { previous.subject = ''; previous.body = '' }
+    w.retired = w.retired.filter(d => d.state !== 'sent' || d.control && awaitingLeadControl(w.backup, d.control))
+    if (!w.retired.length) delete w.retired
   }
-  w.requests = w.requests.slice(-128)
+  w.requests = w.requests.slice(-32)
 }
 
 type SavedAttachment = { target: FeedbackTarget; file: FeedbackAttachment }
@@ -111,47 +117,162 @@ function savedAttachments(p: Project) {
     })))
 }
 
+const executionRetentionMs = 24 * 3600_000
+function taskTimestamp(t: Task) {
+  const u = Date.parse(t.updatedAt || ''), s = Date.parse(t.submittedAt || '')
+  return Math.max(Number.isFinite(u) ? u : 0, Number.isFinite(s) ? s : 0)
+}
+
 function keepCurrentProject(p: Project) {
   const retired: SourceEvent[] = []
-  const tasks = new Map(p.tasks.map(t => [t.id, t])), sources = new Map(p.events.map(e => [e.id, e]))
-  const sent = new Set(p.deliveries.filter(d => d.state === 'sent').map(d => d.id))
-  for (const e of p.events) {
-    const task = e.taskId && tasks.get(e.taskId)
-    if (task && task.sourceIds.includes(e.id) && (e.nativeMail ? e.nativeMail.messageId : sent.has(e.id)) &&
-      Date.parse(task.submittedAt ?? '') >= Date.parse(e.receivedAt)) {
-      if (e.textRef) retired.push({ ...e })
-      e.text = ''; delete e.textRef
-    }
-  }
+  const now = Date.now()
+  Reflect.deleteProperty(p, 'archive')
+
+  const initialTasks = new Map(p.tasks.map(t => [t.id, t])), initialSources = new Map(p.events.map(e => [e.id, e]))
   p.deliveries = p.deliveries.filter(d => {
     if (d.state !== 'sent') return true
     if (d.control) return awaitingLeadControl(p.backup, d.control)
     const target = d.external?.target
     if (target) {
-      const task = tasks.get(target.taskId)
+      const task = initialTasks.get(target.taskId)
       return target.kind === 'decision' ? task?.decisions.some(i => i.id === target.itemId && i.answer === undefined)
         : task?.acceptance.some(i => i.id === target.itemId && i.revision === target.itemRevision && i.status === 'pending')
     }
-    const event = sources.get(d.id)
+    const event = initialSources.get(d.id)
     return !!event && !event.taskId
   })
+
+  const hasUnsentFeedbackDelivery = (taskId: string) => p.deliveries.some(d =>
+    d.state !== 'sent' && !d.external && !d.control && !d.noticeKeys && d.body.includes(`[项目 ${p.ref.id} / 任务 ${taskId}]`))
+
   for (const task of p.tasks) {
-    for (const item of [...task.acceptance, ...task.decisions]) if (item.history.length > 1) item.history = item.history.slice(-1)
+    Reflect.deleteProperty(task, 'artifactOrder')
+    const unsentFeedback = hasUnsentFeedbackDelivery(task.id)
+    const submittedAt = Date.parse(task.submittedAt ?? '')
+    const keepSettled = (hasAttachments: boolean, hasOrcaQuestions: boolean, feedbackAt: number) => {
+      if (unsentFeedback) return true
+      if (!hasAttachments && !hasOrcaQuestions) return false
+      const leadSubmittedAfter = Number.isFinite(submittedAt) && (!Number.isFinite(feedbackAt) || submittedAt > feedbackAt)
+      return !leadSubmittedAfter
+    }
+    task.acceptance = task.acceptance.filter(item => {
+      Reflect.deleteProperty(item, 'archivedHistory')
+      if (item.history.length > 1) item.history = item.history.slice(-1)
+      if (item.status === 'discarded') return false
+      if (item.status === 'passed') {
+        const latest = item.history.at(-1)
+        return keepSettled(!!latest?.attachments?.length, false, Date.parse(latest?.at ?? ''))
+      }
+      return true
+    })
+    task.decisions = task.decisions.filter(item => {
+      Reflect.deleteProperty(item, 'archivedHistory')
+      if (item.history.length > 1) item.history = item.history.slice(-1)
+      const hasQuestions = !!item.orcaQuestions?.length
+      if (item.answer === null) {
+        if (!hasQuestions) return false
+        const latest = item.history.at(-1)
+        return keepSettled(false, true, Date.parse(latest?.at ?? ''))
+      }
+      if (item.answer !== undefined) {
+        const latest = item.history.at(-1)
+        return keepSettled(!!latest?.attachments?.length, hasQuestions, Date.parse(latest?.at ?? ''))
+      }
+      return true
+    })
     keepCurrentArtifacts(task)
   }
-  const finished = p.tasks.filter(t => taskState(t) === 'completed' && !t.acceptance.length && !t.decisions.length && !t.executions.length && !t.sourceIds.length)
-    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
-  p.tasks = retainRecent(p.tasks, finished, 1)
+
+  const completed = p.tasks
+    .filter(t => taskState(t) === 'completed')
+    .sort((a, b) => taskTimestamp(a) - taskTimestamp(b) || (a.updatedAt || '').localeCompare(b.updatedAt || ''))
+  p.tasks = retainRecent(p.tasks, completed, 1)
+
+  const keptTasks = new Map(p.tasks.map(t => [t.id, t]))
+  const activeTaskIds = new Set(p.tasks.filter(t => taskState(t) !== 'completed').map(t => t.id))
+
+  for (const task of p.tasks) {
+    if (task.executions.length > 8) {
+      const cutoff = task.executions.length - 8
+      task.executions = task.executions.filter((e, index) => {
+        if (index >= cutoff) return true
+        const at = Date.parse(e.submittedAt ?? '')
+        return Number.isFinite(at) && now - at <= executionRetentionMs
+      })
+    }
+  }
+
+  const activeQuestionSourceIds = new Set(p.tasks.flatMap(t =>
+    t.decisions.flatMap(d => (d.orcaQuestions ?? []).map(q => questionSourceId(q.runId, q.id)))))
+  const hasUnsentEventDelivery = (e: SourceEvent) => p.deliveries.some(d =>
+    d.state !== 'sent' && (d.id === e.id || d.id.startsWith(e.id + ':') ||
+      (e.source === 'owner-feedback' && !!e.taskId && !d.external && !d.control && !d.noticeKeys && d.body.includes(`[项目 ${p.ref.id} / 任务 ${e.taskId}]`))))
+
+  const retainedEvents: SourceEvent[] = []
+  for (const e of p.events) {
+    const waitingNative = !!(e.nativeMail && !e.nativeMail.messageId)
+    if (waitingNative || !e.taskId) {
+      retainedEvents.push(e)
+      continue
+    }
+    const task = keptTasks.get(e.taskId)
+    const unsent = hasUnsentEventDelivery(e)
+    if (!task) {
+      if (unsent) { retainedEvents.push(e); continue }
+      if (e.textRef) retired.push({ ...e })
+      continue
+    }
+    if (e.source === 'orca-question') {
+      if (e.textRef) retired.push({ ...e })
+      e.text = ''; delete e.textRef
+      if (activeQuestionSourceIds.has(e.id) || unsent) retainedEvents.push(e)
+      continue
+    }
+    const accounted = !unsent && task.sourceIds.includes(e.id) &&
+      Number.isFinite(Date.parse(task.submittedAt ?? '')) && Date.parse(task.submittedAt!) >= Date.parse(e.receivedAt)
+    if (accounted) {
+      if (e.textRef) retired.push({ ...e })
+      e.text = ''; delete e.textRef
+    }
+    const taskCompleted = !activeTaskIds.has(e.taskId)
+    if ((accounted || taskCompleted) && !unsent) {
+      if (e.textRef) retired.push({ ...e })
+      continue
+    }
+    retainedEvents.push(e)
+  }
+  p.events = retainedEvents
+  const keptEventIds = new Set(p.events.map(e => e.id))
+  for (const task of p.tasks) {
+    if (task.sourceIds.length) task.sourceIds = task.sourceIds.filter(id => keptEventIds.has(id))
+  }
+
+  p.deliveries = p.deliveries.filter(d => {
+    if (d.state !== 'sent') return true
+    if (d.control) return awaitingLeadControl(p.backup, d.control)
+    const target = d.external?.target
+    if (target) {
+      const task = keptTasks.get(target.taskId)
+      return target.kind === 'decision' ? task?.decisions.some(i => i.id === target.itemId && i.answer === undefined)
+        : task?.acceptance.some(i => i.id === target.itemId && i.revision === target.itemRevision && i.status === 'pending')
+    }
+    const event = p.events.find(e => e.id === d.id)
+    return !!event && !event.taskId
+  })
+
+  for (const r of p.requests) {
+    if (r.submission && !keptTasks.has(r.submission.id)) delete r.submission
+  }
   // A delivery without a caller revision needs its original fingerprint even after a later task write.
   const proofs = new Set(p.events.filter(e => e.source === 'workspace-agent').map(e => e.sourceId))
   const seen = new Set<string>()
   for (const r of p.requests.slice().reverse()) {
-    if (!r.submission || !tasks.has(r.submission.id)) continue
+    if (!r.submission || !activeTaskIds.has(r.submission.id)) continue
     for (const key of [JSON.stringify([r.submission.id]), ...r.submission.executions.map(e => JSON.stringify([e.runId, e.taskId, e.dispatchId]))]) {
       if (!seen.has(key)) { seen.add(key); proofs.add(r.id) }
     }
   }
-  p.requests = retainRecent(p.requests, p.requests, 128, r => proofs.has(r.id))
+  p.requests = retainRecent(p.requests, p.requests, 32, r => proofs.has(r.id))
   return retired
 }
 
@@ -174,7 +295,6 @@ export class ProjectStore {
       await absent()
       await this.storage.delete(`project:${id}`)
       for (const event of project.events) if (event.textRef) await this.archive.retireSource(project, event).catch(() => {})
-      this.archive.forget(project)
       await this.updateRoles?.()
       return exportPath
     })
@@ -192,20 +312,21 @@ export class ProjectStore {
       await fn(m); m.revision++
       for (const d of m.deliveries) if (d.state === 'pending') d.createdAt ??= Date.now()
       const sent = m.deliveries.filter(d => d.state === 'sent')
+      const sentForwardedIds = new Set(sent.filter(d => !d.external).map(d => d.id))
       const replies = new Map(sent.filter(d => d.external?.replyTo && (d.id.startsWith('agent-reply:') || d.id.startsWith('response:')))
         .map(d => [JSON.stringify([d.external!.appId, d.external!.replyTo]), d]))
       const replyFor = (entry: Messaging['inbox'][number]) => replies.get(JSON.stringify([entry.appId, entry.event.sourceId.slice(entry.appId.length + 1)]))
-      const finished = m.inbox.filter(entry => entry.state === 'done' && replyFor(entry))
+      const finished = m.inbox.filter(entry => entry.state === 'done' && (replyFor(entry) || sentForwardedIds.has(entry.event.id)))
       for (const entry of finished) entry.event.text = ''
       for (const d of sent) {
         if (!d.body) continue
         d.receiptHash = fingerprint([d.body, d.external?.replyTo, d.external?.appId])
         d.body = ''; d.subject = ''; delete d.error
       }
-      m.inbox = retainRecent(m.inbox, finished)
+      m.inbox = retainRecent(m.inbox, finished, 16)
       // Retained inbox rows still need their routing and reply receipts.
       const pinned = new Set(m.inbox.flatMap(entry => [entry.event.id, replyFor(entry)?.id]))
-      m.deliveries = retainRecent(m.deliveries, sent, 100, d => pinned.has(d.id))
+      m.deliveries = retainRecent(m.deliveries, sent, 16, d => pinned.has(d.id))
       if (Buffer.byteLength(JSON.stringify(m)) > 200_000) fail('工作间消息记录已达容量上限；原记录已保留')
       await this.storage.set('workspace.messaging', m as any)
       return m
@@ -218,6 +339,7 @@ export class ProjectStore {
     if (w.version !== 1 || !Number.isSafeInteger(w.revision) || w.revision < 0 || typeof w.runId !== 'string' || !Array.isArray(w.requests)) fail('工作间记录格式不兼容，请保留数据并检查插件版本')
     if (w.backup) Reflect.deleteProperty(w.backup, 'history')
     Reflect.deleteProperty(w, 'archive')
+    Reflect.deleteProperty(w, 'previousNotice')
     return w
   }
   async mutateWorkspace(fn: (w: Workspace) => void | Promise<void>, expected?: number): Promise<Workspace> {
@@ -280,6 +402,11 @@ export class ProjectStore {
     const project = structuredClone(object(value)) as Project
     if (project.version !== 1 || !Array.isArray(project.tasks) || project.ref?.id !== id) fail('项目记录格式不兼容，请保留数据并检查插件版本')
     if (project.backup) Reflect.deleteProperty(project.backup, 'history')
+    Reflect.deleteProperty(project, 'archive')
+    for (const task of project.tasks) {
+      Reflect.deleteProperty(task, 'artifactOrder')
+      for (const item of [...task.acceptance ?? [], ...task.decisions ?? []]) Reflect.deleteProperty(item, 'archivedHistory')
+    }
     return project
   }
   async all(): Promise<Project[]> {
@@ -306,11 +433,9 @@ export class ProjectStore {
       const project = await this.get(id)
       request?.authorize?.(project)
       const hash = request && fingerprint(request.input)
-      const recent = request && project.requests.find(x => x.id === request.id)
-      const prior = recent ?? (request && await this.archive.receipt(project, request.id))
+      const prior = request && project.requests.find(x => x.id === request.id)
       if (prior) {
         if (prior.fingerprint !== hash) fail('同一个请求编号不能用于不同内容')
-        if (!recent) project.requests.push(prior) // Return the proof to this caller only.
         return project
       }
       if (expected !== undefined && expected !== project.revision) fail('项目已更新，请刷新后再提交')
@@ -365,8 +490,8 @@ export class ProjectStore {
         const retained = new Set(savedAttachments(project).map(fingerprint))
         for (const entry of attachments) if (!retained.has(fingerprint(entry))) {
           try {
-            if (!await this.archive.hasFeedbackFile(project, entry.target, entry.file)) await this.retireFeedbackFile?.(entry)
-          } catch { /* Preserve files if a prior reference cannot be checked. */ }
+            await this.retireFeedbackFile?.(entry)
+          } catch { /* Preserve files if retirement fails. */ }
         }
       }
       if (this.updateRoles && !isDeepStrictEqual(roles, projectRoleEntries(project))) await this.updateRoles()
@@ -404,7 +529,8 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   task.goal = text(input.goal === undefined ? old?.goal : input.goal, '任务目标', 16000)
   task.progress = typeof input.progress === 'string' ? input.progress.slice(0, 16000) : task.progress
   task.phase = phase
-  const submittedAt = new Date().toISOString()
+  const prevFeedbackAt = Math.max(0, ...[...task.acceptance, ...task.decisions].map(i => Date.parse(i.history.at(-1)?.at ?? '') || 0))
+  const submittedAt = new Date(Math.max(Date.now(), prevFeedbackAt + 1)).toISOString()
   const artifacts = list(input.artifacts ?? [], '成果')
   const expirations = new Map<string, string | undefined>()
   for (const a of artifacts) {
@@ -422,7 +548,6 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
       previous.label = artifact.label
     } else {
       task.artifacts.push({ ...artifact, registeredAt: submittedAt })
-      task.artifactOrder?.push(artifact.id)
     }
   }
   const withdrawals: FeedbackItem[] = []
@@ -460,7 +585,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     if (previous?.fingerprint === af) continue
     if (artifactIds.some(id => task.artifacts.find(x => x.id === id)?.expired)) fail('验收项不能关联已过期的成果')
     const item: Acceptance = { ...previous, id: aid, ...fields, revision: (previous?.revision ?? 0) + 1, status: 'pending',
-      history: previous?.history.slice(-1) ?? [], fingerprint: af, submittedAt }
+      history: [], fingerprint: af, submittedAt }
     if (previous) task.acceptance[task.acceptance.indexOf(previous)] = item
     else task.acceptance.push(item)
   }
@@ -506,7 +631,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     if (!task.sourceIds.includes(sourceId)) task.sourceIds.push(sourceId)
   }
   // The lead withdrew these itself, so its own notice is not queued back to it.
-  if (withdrawals.length) applyFeedback(project, [task], withdrawals, '项目主会话', true)
+  if (withdrawals.length) applyFeedback(project, [task], withdrawals, '项目主会话', true, undefined, undefined, submittedAt)
   for (const [id, reason] of expirations) expireArtifact(task, id, reason)
   if ((phase === 'paused' || phase === 'blocked') && task.decisions.some(d => d.answer === undefined && d.orcaQuestions?.length))
     fail('有待答复的原 Orca 决定，请保持任务可答复')
@@ -531,7 +656,7 @@ export function feedback(project: Project, raw: unknown, source?: string, event?
     task.sourceIds.push(event.id)
   }
 }
-function applyFeedback(project: Project, tasks: Task[], items: unknown, source?: string, withdrawal = false, event?: SourceEvent, sourceText?: string): void {
+function applyFeedback(project: Project, tasks: Task[], items: unknown, source?: string, withdrawal = false, event?: SourceEvent, sourceText?: string, atOverride?: string): void {
   if (!Array.isArray(items) || items.length > 100) fail('反馈条目格式不正确')
   if (!items.length) fail('请至少提交一条反馈')
   const seen = new Set<string>()
@@ -579,7 +704,8 @@ function applyFeedback(project: Project, tasks: Task[], items: unknown, source?:
         revision: 1, attachments: input.attachments as FeedbackAttachment[] | undefined, presentationRevision: item.presentationRevision }
     } catch (e) { return fail(`第 ${index + 1} 条（${input.taskId || '?'} / ${input.itemId || '?'}）：${e instanceof Error ? e.message : '反馈不正确'}`) }
   })
-  const at = new Date().toISOString()
+  const maxSubmittedAt = Math.max(0, ...validated.map(v => Date.parse(v.task.submittedAt ?? '') || 0))
+  const at = atOverride ?? new Date(Math.max(Date.now(), maxSubmittedAt)).toISOString()
   for (const v of validated) {
     v.task.updatedAt = at
     if (!v.item) {
