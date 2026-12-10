@@ -74,16 +74,21 @@ export class Butler {
       const d = await this.data(), result = await fn(d)
       d.revision++
       const finished = d.entries.filter(e => ['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED'].includes(e.task.status.state) && ['sent', 'none'].includes(e.notification) && !e.error)
-      const latestIncoming = finished.filter(e => e.direction === 'incoming').at(-1)
+      const finishedSet = new Set(finished)
       for (const e of finished) {
         e.task.history = []
-        if (e.direction === 'outgoing' && e.notification === 'sent' || e.direction === 'incoming' && e !== latestIncoming) delete e.task.artifacts
+        if (e.direction === 'outgoing' && e.notification === 'sent') delete e.task.artifacts
       }
       d.entries = retainRecent(d.entries, finished, butlerHistory)
       let bytes = Buffer.byteLength(JSON.stringify(d))
-      if (bytes >= 150000 && latestIncoming?.task.artifacts) {
-        delete latestIncoming.task.artifacts
-        bytes = Buffer.byteLength(JSON.stringify(d))
+      if (bytes >= 150000) {
+        for (const e of d.entries) {
+          if (bytes < 150000) break
+          if (finishedSet.has(e) && e.direction === 'incoming' && e.task.artifacts) {
+            delete e.task.artifacts
+            bytes = Buffer.byteLength(JSON.stringify(d))
+          }
+        }
       }
       if (bytes > 190000) fail('A2A 记录已达容量上限；原记录已保留')
       await this.api.storage.set(this.key, d as any)

@@ -164,6 +164,45 @@ test('agents.list runs with bounded concurrency of 8 and OrcaRuntime caches cliP
   assert.equal(pathLookups, 1)
   assert.equal(await (runtime as any).resolvedExecutable(), 'cached-orca-cli')
   assert.equal(pathLookups, 1)
+
+  // A-H5: installedAgents never caches rejected Promises or invalid responses, and fresh=true bypasses cache.
+  let listCalls = 0, listMode: 'fail' | 'invalid' | 'ok' = 'fail'
+  ;(runtime as any).call = async () => {
+    listCalls++
+    if (listMode === 'fail') throw Error('transient 5s timeout')
+    if (listMode === 'invalid') return { agents: null }
+    return { agents: [{ id: 'codex', name: 'Codex', default: true }] }
+  }
+  await assert.rejects(() => runtime.installedAgents('id:ws-1'), /transient 5s timeout/)
+  listMode = 'invalid'
+  await assert.rejects(() => runtime.installedAgents('id:ws-1'), /agent 列表无效/)
+  listMode = 'ok'
+  const firstList = await runtime.installedAgents('id:ws-1')
+  assert.deepEqual(firstList, [{ id: 'codex', name: 'Codex', default: true }])
+  assert.equal(listCalls, 3)
+  await runtime.installedAgents('id:ws-1')
+  assert.equal(listCalls, 3)
+  await runtime.installedAgents('id:ws-1', true)
+  assert.equal(listCalls, 4)
+
+  // A-M5 (runtime): ENOENT immediately invalidates cachedExecutable so the next call re-reads cliPath.
+  let cliReads = 0
+  const enoentRuntime = new OrcaRuntime(async () => { cliReads++; return cliReads === 1 ? 'definitely-missing-orca-cli-xyz-999' : process.execPath })
+  await assert.rejects(() => (enoentRuntime as any).call(['version'], 1000))
+  assert.equal(cliReads, 1)
+  assert.equal((enoentRuntime as any).cachedExecutable, undefined)
+  assert.equal(await (enoentRuntime as any).resolvedExecutable(), process.execPath)
+  assert.equal(cliReads, 2)
+
+  // A-M5 (agents.ts): failing one workspace immediately aborts remaining 7 concurrent loops instead of draining all 40 workspaces.
+  const manySpaces = Array.from({ length: 40 }, (_, i) => ({ ...workspace, id: 'abort-ws-' + i }))
+  const aborted = await snapshot(manySpaces, async (input: { workspaceId: string }) => {
+    if (input.workspaceId === 'abort-ws-0') throw Error('boom')
+    await delay(20)
+    return { agents: [] }
+  })
+  assert.equal(aborted.result.ok, false)
+  assert.ok(aborted.host.callsOf('agents.list').length <= 8, `expected <=8 agents.list calls on abort, got ${aborted.host.callsOf('agents.list').length}`)
 })
 
 test('workspace write does not grant workspace read', async () => {

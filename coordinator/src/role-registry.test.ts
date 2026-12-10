@@ -5,7 +5,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { refs, sample } from './fixtures'
 import { testCoordinator as createCoordinator } from './test-runtime'
 import type { AgentSession } from './model'
-import { projectDeliveryBody, roleReminder } from './role-registry'
+import { roleReminder } from './role-registry'
 
 test('compact prompts point to role skills and retain handoff, feedback and acceptance rules', () => {
   for (const [role, skill] of [['workspace', 'agentboat-workspace'], ['project', 'orca-project-coordinator']] as const) {
@@ -13,8 +13,6 @@ test('compact prompts point to role skills and retain handoff, feedback and acce
     assert.ok(roleReminder[role].includes('$' + skill))
     assert.match(roleReminder[role], /禁用 Computer Use.*真实桌面、窗口或键鼠/)
   }
-  const original = '用户原话及原任务 task_original'
-  assert.equal(projectDeliveryBody(original), original + '\n\n' + roleReminder.project)
   const workspace = readFileSync(path.resolve(__dirname, '../../workspace/skill/agentboat-workspace/SKILL.md'), 'utf8')
   const project = readFileSync(path.resolve(__dirname, '../skill/orca-project-coordinator/SKILL.md'), 'utf8')
   assert.match(workspace, /工作间 Run 用 `worker-start`/)

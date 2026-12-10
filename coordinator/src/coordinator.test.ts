@@ -587,7 +587,10 @@ test('decision and acceptance attachments survive retry and restart under the or
       runId: 'run_project', caller: mainSession.handle })
     const retiredDecision = await worker.request('project.locateFeedbackFile', { ...target, kind: 'decision', itemRevision: 1, attachmentId: files[0].id,
       runId: 'run_project', caller: mainSession.handle })
-    // Submitting revision + 1 immediately clears acceptance history (retiring v2 attachment) AND clears the answered decision (retiring its attachment).
+    // Reply-decision must be called before next submit can clear a decision with orcaQuestions.
+    await worker.request('project.decisionReply', { projectId: 'p1', taskId: target.taskId, decisionId: target.itemId,
+      runId: 'run_project', caller: mainSession.handle })
+    // Submitting revision + 1 immediately clears acceptance history (retiring v2 attachment) AND clears the replied decision (retiring its attachment).
     await c.store.mutate('p1', undefined, saved => {
       submitTask(saved, { id: target.taskId, phase: 'ready', acceptance: [{ ...deliverable.acceptance[0], details: '当前核对步骤' }] })
     })
@@ -1250,7 +1253,7 @@ test('writes discard settled notification copies and preserves actionable notifi
     assert.deepEqual(saved.tasks, project.tasks)
     assert.deepEqual(saved.deliveries, [...unfinished, quoted])
     assert.equal(Object.hasOwn(saved, 'archive'), false)
-    assert.equal(saved.requests.length, 32)
+    assert.equal(saved.requests.length, 64)
     const replay = await restart().mutate('p1', 0, () => { throw Error('duplicate write') }, { id: '131', input: 131 })
     assert.equal(replay.revision, saved.revision)
     await assert.rejects(() => restart().mutate('p1', 0, () => {}, { id: '131', input: 'different' }), /不同内容/)
@@ -1339,7 +1342,11 @@ test('passed acceptance with attachment and withdrawn decision with orcaQuestion
         items: [{ taskId: deliverable.id, kind: 'acceptance', itemId: a.id, itemRevision: a.revision, fingerprint: a.fingerprint,
           result: 'passed', note: '附带截图通过', attachments: [file] }] })
       await c.flush('p1')
-      // Passed acceptance with attachment remains readable after delivery is sent.
+      // A progressOnly submit before reading the attachment must NOT advance cleanup watermark or retire the attachment.
+      const rev0 = (await c.store.get('p1')).revision
+      await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: rev0, requestId: 'progress-before-locate',
+        task: { id: deliverable.id, phase: 'ready', progress: '进度更新但尚未读取附件' } })
+      // Passed acceptance with attachment remains readable after delivery is sent and after progressOnly submit.
       const located = await worker.request('project.locateFeedbackFile', { projectId: 'p1', taskId: deliverable.id, itemId: a.id,
         itemRevision: a.revision, attachmentId: file.id, runId: p.runId, caller: mainSession.handle })
       assert.deepEqual(await readFile(located.path), bytes)
@@ -1351,15 +1358,146 @@ test('passed acceptance with attachment and withdrawn decision with orcaQuestion
       await c.flush('p1')
       await assert.rejects(() => readFile(located.path), /ENOENT/)
       assert.deepEqual((await c.store.get('p1')).tasks[0].acceptance, [])
+      // A progressOnly submit before reply-decision must NOT destroy the withdrawn decision.
+      const rev1b = (await c.store.get('p1')).revision
+      await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: rev1b, requestId: 'progress-before-reply',
+        task: { id: deliverable.id, phase: 'working', progress: '尚未回送原问题' } })
       const reply = await worker.request('project.decisionReply', { projectId: 'p1', taskId: deliverable.id, decisionId: 'd-orca',
         runId: p.runId, caller: mainSession.handle })
       assert.equal(reply.decision.answer, null)
       assert.equal(reply.decision.orcaQuestions?.[0].id, 'msg_q1')
-      // Next submit on the task clears the withdrawn decision as well.
+      // Formal non-progressOnly submit after reply-decision clears the withdrawn decision as well.
       const rev2 = (await c.store.get('p1')).revision
       await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: rev2, requestId: 'post-reply',
-        task: { id: deliverable.id, phase: 'working', progress: '已回送原问题' } })
+        task: { id: deliverable.id, phase: 'completed', progress: '已回送原问题' } })
       assert.deepEqual((await c.store.get('p1')).tasks[0].decisions, [])
+    } finally { c.stop(); await worker.deactivate() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('completed task pinning protects unsent feedback, attachments and orcaQuestions across batch approval until consumed and advanced', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-h1-pin-'))
+  try {
+    const p = fresh(refs[0])
+    p.runId = 'run_pin'
+    p.mainAgentHandle = mainSession.handle
+    submitTask(p, { id: 'task-a', title: '任务A', goal: '目标A', phase: 'ready',
+      artifacts: [{ id: 'art-a', label: '成果A', version: 'v1', url: 'https://example.com/a' }],
+      acceptance: [{ id: 'acc-a', title: '验收A', details: '核对A', artifactIds: ['art-a'] }],
+      decisions: [{ id: 'dec-a', question: '决定A？', options: ['甲', '乙'] }] })
+    p.tasks[0].decisions[0].orcaQuestions = [{ id: 'msg_qa', runId: p.runId, from: 'dispatch:ctx_a' }]
+    submitTask(p, { id: 'task-b', title: '任务B', goal: '目标B', phase: 'ready',
+      artifacts: [{ id: 'art-b', label: '成果B', version: 'v1', url: 'https://example.com/b' }],
+      acceptance: [{ id: 'acc-b', title: '验收B', details: '核对B', artifactIds: ['art-b'] }] })
+    const host = mockHost({ storage: { 'project:p1': p as any } })
+    let c!: ReturnType<typeof createCoordinator>
+    const worker = await mountWorker({ default: api => {
+      c = createCoordinator(api, { projects: async () => refs, runBinding: async () => ({ owner: mainSession.handle, generation: 1 }),
+        send: async () => ({ requestId: 'sent' }) }, undefined, path.join(dir, 'exports'), new LinkFiles(dir))
+    } }, { host })
+    try {
+      const bytes = Buffer.from('batch-approved-attachment')
+      const file = { id: randomUUID(), name: 'proof.txt', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+      const accA = p.tasks[0].acceptance[0], accB = p.tasks[1].acceptance[0], decA = p.tasks[0].decisions[0]
+      await worker.request('panel.feedbackFile', { projectId: 'p1', taskId: 'task-a', itemId: accA.id, itemRevision: accA.revision,
+        fingerprint: accA.fingerprint, file, offset: 0, data: bytes.toString('base64') })
+      await worker.request('project.feedback', { projectId: 'p1', revision: 0, requestId: 'batch-approve',
+        items: [
+          { taskId: 'task-a', kind: 'acceptance', itemId: accA.id, itemRevision: accA.revision, fingerprint: accA.fingerprint, result: 'passed', note: '附带附件', attachments: [file] },
+          { taskId: 'task-a', kind: 'decision', itemId: decA.id, itemRevision: 1, fingerprint: fingerprint([decA.question, decA.options]), answer: '甲', note: '选甲' },
+          { taskId: 'task-b', kind: 'acceptance', itemId: accB.id, itemRevision: accB.revision, fingerprint: accB.fingerprint, result: 'passed' }
+        ] })
+      // Before flush, both completed tasks are retained (unsent feedback pins them).
+      assert.deepEqual((await c.store.get('p1')).tasks.map(t => t.id), ['task-a', 'task-b'])
+      await c.flush('p1')
+      // After flush, task-a is STILL pinned by its attachment and unreplied orcaQuestions.
+      assert.deepEqual((await c.store.get('p1')).tasks.map(t => t.id), ['task-a', 'task-b'])
+      const located = await worker.request('project.locateFeedbackFile', { projectId: 'p1', taskId: 'task-a', itemId: accA.id,
+        itemRevision: accA.revision, attachmentId: file.id, runId: p.runId, caller: mainSession.handle })
+      assert.deepEqual(await readFile(located.path), bytes)
+      const reply = await worker.request('project.decisionReply', { projectId: 'p1', taskId: 'task-a', decisionId: decA.id,
+        runId: p.runId, caller: mainSession.handle })
+      assert.equal(reply.decision.answer, '甲')
+      // Advancing task-a to phase=completed clears its settled items, retires its attachment, and unpins it for normal eviction.
+      const rev = (await c.store.get('p1')).revision
+      await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: rev, requestId: 'finish-a',
+        task: { id: 'task-a', phase: 'completed', progress: '全部已处理' } })
+      await assert.rejects(() => readFile(located.path), /ENOENT/)
+      // Latest 1 completed task remains (task-a now has the newest timestamp after finish-a).
+      assert.deepEqual((await c.store.get('p1')).tasks.map(t => t.id), ['task-a'])
+    } finally { c.stop(); await worker.deactivate() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('blocked reply owner-feedback survives same-ms or skewed submittedAt after delivery and cleans on subsequent submit', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-h3-blocked-'))
+  try {
+    const p = fresh(refs[0])
+    p.runId = 'run_blocked'
+    p.mainAgentHandle = mainSession.handle
+    submitTask(p, { id: 'b1', title: '受阻任务', goal: '需要主人操作', phase: 'blocked', progress: '请登录后台' })
+    // Simulate clock skew / future submittedAt (Date.now() <= submittedAt).
+    const future = new Date(Date.now() + 60_000).toISOString()
+    p.tasks[0].submittedAt = future
+    p.tasks[0].updatedAt = future
+    const host = mockHost({ storage: { 'project:p1': p as any } })
+    let c!: ReturnType<typeof createCoordinator>
+    const worker = await mountWorker({ default: api => {
+      c = createCoordinator(api, { projects: async () => refs, send: async () => ({ requestId: 'sent' }) }, undefined, path.join(dir, 'exports'))
+    } }, { host })
+    try {
+      await worker.request('project.feedback', { projectId: 'p1', revision: 0, requestId: 'unblock-note',
+        items: [{ taskId: 'b1', kind: 'blocked', itemId: 'b1', itemRevision: p.tasks[0].blockedRevision, note: '已经登录完成了' }] })
+      await c.flush('p1')
+      const afterFlush = await c.store.get('p1')
+      const ownerEvent = afterFlush.events.find(e => e.source === 'owner-feedback' && e.taskId === 'b1')
+      assert.ok(ownerEvent, 'owner-feedback event must survive delivery when Date.now() <= submittedAt')
+      assert.equal(ownerEvent!.text, '已经登录完成了')
+      assert.ok(Date.parse(ownerEvent!.receivedAt) > Date.parse(afterFlush.tasks[0].submittedAt!))
+      // Subsequent non-progressOnly submit accounts for the event and clears it cleanly.
+      await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: afterFlush.revision, requestId: 'resume-b1',
+        task: { id: 'b1', phase: 'working', progress: '已收到解除受阻备注，继续执行' } })
+      const afterResume = await c.store.get('p1')
+      assert.equal(afterResume.events.some(e => e.id === ownerEvent!.id), false)
+    } finally { c.stop(); await worker.deactivate() }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('worker-user event id stays pinned in project.requests beyond 64 lightweight requests and implicit superseded draft cleanup discards staged files', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-m4-bm3-'))
+  try {
+    const p = fresh(refs[0])
+    p.runId = 'run_pin_req'
+    submitTask(p, deliverable)
+    const workerEventId = 'worker-user:pinned-test'
+    p.events.push({ id: workerEventId, source: 'worker-user', sourceId: 'msg_u1', threadId: workerEventId, chatId: '', senderId: 'orca_session_id:w1', text: '用户原话', receivedAt: new Date().toISOString() })
+    p.requests.push({ id: workerEventId, fingerprint: fingerprint('worker-user-payload') })
+    for (let i = 0; i < 80; i++) p.requests.push({ id: 'light-' + i, fingerprint: fingerprint(i) })
+    const files = new LinkFiles(dir)
+    const host = mockHost({ storage: { 'project:p1': p as any } })
+    let c!: ReturnType<typeof createCoordinator>
+    const worker = await mountWorker({ default: api => {
+      c = createCoordinator(api, { projects: async () => refs }, undefined, path.join(dir, 'exports'), files)
+    } }, { host })
+    try {
+      const saved = await c.store.mutate('p1', 0, () => {})
+      assert.ok(saved.requests.some(r => r.id === workerEventId), 'worker-user request receipt must be pinned')
+      assert.equal(saved.requests.filter(r => r.id.startsWith('light-')).length, 64)
+
+      // B-M3: implicitly removed superseded draft entry discards its staged attachment on disk.
+      const a = p.tasks[0].acceptance[0]
+      const bytes = Buffer.from('superseded-staged-attachment')
+      const file = { id: randomUUID(), name: 'stale-draft.txt', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+      const target = { projectId: 'p1', taskId: deliverable.id, itemId: a.id, itemRevision: a.revision, fingerprint: a.fingerprint }
+      await worker.request('panel.feedbackFile', { ...target, file, offset: 0, data: bytes.toString('base64') })
+      const key = JSON.stringify([deliverable.id, 'acceptance', a.id])
+      await worker.request('panel.feedbackState', { change: { projectId: 'p1',
+        items: [{ key, version: 0, value: { taskId: deliverable.id, kind: 'acceptance', itemId: a.id, itemRevision: a.revision, fingerprint: a.fingerprint, signature: a.fingerprint, title: a.title, result: 'changes_requested', note: '旧草稿', attachments: [file], superseded: true } }],
+        attempt: { version: 0, value: { signature: 'sig', reason: 'retry' } } } })
+      assert.deepEqual(await files.stagedFeedback(target, file), bytes)
+      // Clearing attempt triggers implicit deletion of superseded entries in applyDelta with items: [].
+      await worker.request('panel.feedbackState', { change: { projectId: 'p1', items: [], attempt: { version: 1, value: null } } })
+      await assert.rejects(() => files.stagedFeedback(target, file), /找不到|ENOENT/)
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
@@ -1884,6 +2022,7 @@ test('an original business ask has one attention card and card or chat answers r
     await worker.request('project.feedback', { projectId: 'p1', requestId: 'card-answer', items: items('card') })
     await c.flush('p1')
     assert.equal(receipt.filter(body => body.includes(`决定 card 的原 Orca 问题\n- ${runId} / ${first.id} / ${first.from}`) && body.includes('卡上的补充')).length, 1)
+    await worker.request('project.decisionReply', { projectId: 'p1', taskId: 'work', decisionId: 'card', runId, caller })
 
     await submit('next', 'chat', next.id)
     const answer = async (messageId: string) => worker.request('project.feedback', { projectId: 'p1', caller, runId, revision: (await state()).revision,
@@ -1891,11 +2030,12 @@ test('an original business ask has one attention card and card or chat answers r
     await assert.rejects(() => answer('orca:old'), /早于当前决定/)
     await answer('orca:chat')
     await c.flush('p1')
-    // Submitting 'next' cleared the previously answered 'card'; 'chat' stays until the next submit so reply-decision can read it.
+    // Submitting 'next' cleared the previously replied 'card'; 'chat' stays until reply-decision + next submit.
     const saved = await state(), d = saved.tasks[0].decisions.find(x => x.id === 'chat')!
     assert.deepEqual(saved.tasks[0].decisions.map(x => x.id), ['chat'])
     assert.deepEqual([d.answer, d.history[0].note, d.history[0].source], ['方案乙', ownerText, `项目主会话 ${caller} / 用户消息 orca:chat`])
     assert.equal(receipt.filter(body => body.includes(`决定 chat 的原 Orca 问题\n- ${runId} / ${next.id} / ${next.from}`) && body.includes(ownerText)).length, 1)
+    await worker.request('project.decisionReply', { projectId: 'p1', taskId: 'work', decisionId: 'chat', runId, caller })
 
     await submit('relay', 'relay', relayed.id)
     const relay = { projectId: 'p1', runId: workspace.runId, caller: workspace.session.handle, requestId: 'relay-source', text: '未被采用的转述',

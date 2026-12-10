@@ -149,13 +149,15 @@ export class OrcaRuntime implements CoordinatorRuntime {
     const url = /^https?:\/\//i.test(file) ? new URL(file) : pathToFileURL(file)
     if (url.protocol === 'file:' && url.hostname) fail('仅可预览本机磁盘上的成果')
     let result
+    const executable = await this.resolvedExecutable()
     try {
-      const client = this.artifactClient(await this.resolvedExecutable(), readTimeout)
+      const client = this.artifactClient(executable, readTimeout)
       const reply = await client.call('browser.tabCreate', { worktree: workspace, url: url.href, activate: true, navigation: 'all' }, { timeoutMs: readTimeout })
       if (!reply.ok) fail(reply.error?.message ?? 'Orca 未打开成果标签')
       result = reply.result as { browserPageId?: string } | undefined
     } catch (e) {
       const error = e as { code?: string; killed?: boolean } | null
+      if ((error?.code === 'ENOENT' || error?.code === 'EACCES') && this.cachedExecutable?.value === executable) this.cachedExecutable = undefined
       if (error?.killed || error?.code === 'runtime_timeout' || error?.code === 'runtime_unavailable')
         fail('Orca 未确认成果标签，请查看当前工作区的标签')
       throw e
@@ -173,8 +175,9 @@ export class OrcaRuntime implements CoordinatorRuntime {
   }
   private async call(args: string[], timeout = 25000): Promise<any> {
     let stdout: string
+    const executable = await this.resolvedExecutable()
     try {
-      ({ stdout } = await execute(await this.resolvedExecutable(), [...args, '--environment', 'local', '--json', ...(args[0] === 'orchestration' ? ['--full'] : [])], {
+      ({ stdout } = await execute(executable, [...args, '--environment', 'local', '--json', ...(args[0] === 'orchestration' ? ['--full'] : [])], {
         timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
         env: { ...process.env, ...(release ? { ORCA_USER_DATA_PATH: activeUserDataPath() } : {}), ...(process.platform === 'win32' ? {
           APPDATA: process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
@@ -182,6 +185,8 @@ export class OrcaRuntime implements CoordinatorRuntime {
         } : {}) }
       }))
     } catch (e) {
+      const code = (e as NodeJS.ErrnoException | null)?.code
+      if ((code === 'ENOENT' || code === 'EACCES') && this.cachedExecutable?.value === executable) this.cachedExecutable = undefined
       const output = (e as {stdout?: string}).stdout
       if (!output) throw e
       try { const reply = JSON.parse(output); throw Object.assign(new Error(reply.error?.message ?? 'Orca 请求未成功'), {
@@ -206,7 +211,14 @@ export class OrcaRuntime implements CoordinatorRuntime {
     for (const [id, item] of this.lists) if (item.until <= now) this.lists.delete(id)
     const saved = this.lists.get(key)
     if (saved && (!fresh || saved.pending)) return saved.result
-    const item = { until: now + ttl, pending: true, result: this.call(args, readTimeout).finally(() => { item.pending = false }) }
+    const item: { until: number; pending: boolean; result: Promise<any> } = {
+      until: now + ttl,
+      pending: true,
+      result: this.call(args, readTimeout).then(
+        value => { item.pending = false; return value },
+        error => { item.pending = false; if (this.lists.get(key) === item) this.lists.delete(key); throw error }
+      )
+    }
     this.lists.set(key, item)
     return item.result
   }
@@ -233,8 +245,12 @@ export class OrcaRuntime implements CoordinatorRuntime {
   }
   async installedAgents(workspace: string, fresh = false): Promise<InstalledAgent[]> {
     if (!workspace) fail('项目当前没有工作区')
-    const { agents } = await this.list(['agent', 'installed', '--worktree', workspace], 60_000, fresh)
-    if (!Array.isArray(agents) || agents.some(a => !validAgentId(a?.id) || typeof a.name !== 'string' || !a.name || typeof a.default !== 'boolean')) fail('Orca 的可启动 agent 列表无效')
+    const args = ['agent', 'installed', '--worktree', workspace]
+    const { agents } = await this.list(args, 60_000, fresh)
+    if (!Array.isArray(agents) || agents.some(a => !validAgentId(a?.id) || typeof a.name !== 'string' || !a.name || typeof a.default !== 'boolean')) {
+      this.lists.delete(JSON.stringify(args))
+      fail('Orca 的可启动 agent 列表无效')
+    }
     return agents.map(({ id, name, default: preferred }) => ({ id, name, default: preferred }))
   }
   async verifyRun(id: string, caller?: string): Promise<void> {

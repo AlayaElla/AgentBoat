@@ -235,7 +235,7 @@ export class BackupLeads {
       })
       let handle: string | undefined
       try {
-        handle = await this.runtime.launchMain(session.workspace, agent, `你是「${label(r)}」主会话的备用。平时待命；收到接管通知后先读插件记录。`, options)
+        handle = await this.runtime.launchMain(session.workspace, agent, `你是「${label(r)}」主会话的备用。平时待命；收到接管通知后先读 $orca-project-coordinator 和插件记录。`, options)
       } catch { /* The launch may have reached Orca. Preserve the claim. */ }
       await this.mutate(id, row => {
         if (row.backup?.cycle !== cycle) return
@@ -335,17 +335,28 @@ export class BackupLeads {
         (quota || missing || expired && stillWaiting)) {
         const cause = quota || missing ? reason : reason + '，主用探测已超过 10 分钟未确认'
         const sourceBodies = quota?.sourceBodies
-        const sources = sourceBodies?.length && 'ref' in r ? r.events.filter(e => e.source === 'workspace-agent' && !e.taskId &&
-          (e.nativeMail?.runId === r.runId && sourceBodies.includes(sourceDelivery(r, e).body) ||
-          // A queued message can carry the role reminder from the version that sent it.
-          r.deliveries.some(d => d.id === e.id && d.targetRunId === r.runId &&
-            sourceBodies.some(body => body === d.body || body.startsWith(d.body + '\n\n')))))
-          .slice(0, 12).map(e => e.id) : []
+        const sources: string[] = []
+        if (sourceBodies?.length && 'ref' in r) {
+          for (const e of r.events) {
+            if (sources.length >= 12) break
+            if (e.source !== 'workspace-agent' || e.taskId) continue
+            const fullEvent = e.textRef ? await this.store.archive.readSource(r, e) : e
+            const expectedBody = sourceDelivery(r, fullEvent).body
+            const matched = e.nativeMail?.runId === r.runId && sourceBodies.includes(expectedBody) ||
+              // A queued message can carry the role reminder from the version that sent it, and sent deliveries clear duplicate body text.
+              r.deliveries.some(d => {
+                if (d.id !== e.id || d.targetRunId !== r.runId) return false
+                const baseBody = d.body || expectedBody
+                return sourceBodies.some(body => body === baseBody || body.startsWith(baseBody + '\n\n'))
+              })
+            if (matched) sources.push(e.id)
+          }
+        }
         const recovery = sources.length ? `本轮未登记来源：${sources.join('、')}。在完整项目记录中核对原文和已有任务，登记时沿用来源编号。` : ''
         await this.updateBinding(r, row => {
           const b = row.backup!
           b.phase = 'taking'; b.since = now; b.cycle = randomUUID(); delete b.problem
-          control(row, 'take', `${cause}。先用 ${id ? 'read ' + id + (quota ? ' --full' : '') : 'overview --brief'} 读插件记录，接管后核对原 Run 收件箱。${recovery}待处理：${pending ? pending.slice(0, 12).map(p => p.title.slice(0, 120)).join('、') || '暂无' : '收件箱待核对'}。进行中的任务和执行者：${context || '暂无已登记任务'}。`)
+          control(row, 'take', `${cause}。${id ? '先读 $orca-project-coordinator，再' : '先读 $agentboat-workspace，再'}用 ${id ? 'read ' + id + (quota ? ' --full' : '') : 'overview --brief'} 读插件记录，接管后核对原 Run 收件箱。${recovery}待处理：${pending ? pending.slice(0, 12).map(p => p.title.slice(0, 120)).join('、') || '暂无' : '收件箱待核对'}。进行中的任务和执行者：${context || '暂无已登记任务'}。`)
         })
       } else if (expired && live.online === 'online' && pending && !stillWaiting) {
         await this.updateBinding(r, row => { row.backup!.phase = 'standby'; delete row.backup!.credential })

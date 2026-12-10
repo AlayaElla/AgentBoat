@@ -227,9 +227,10 @@ test('project roles and new leads use the current workspace catalog and Orca lau
   } })
   let c!: ReturnType<typeof createCoordinator>, ref = projectRef
   let installed = ['claude', 'codex', 'antigravity', 'qoder']
+  const freshFlags: boolean[] = []
   const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
     projects: async () => [ref], launchMain: fakeCli.launchMain.bind(fakeCli),
-    installedAgents: async workspace => { assert.equal(workspace, projectWorkspaceId); return installed.map(id => ({ id, name: id, default: id === 'qoder' })) },
+    installedAgents: async (workspace, fresh) => { assert.equal(workspace, projectWorkspaceId); freshFlags.push(fresh === true); return installed.map(id => ({ id, name: id, default: id === 'qoder' })) },
     targets: async () => ({ sessions: [], workspaces: [{ workspace: projectWorkspaceId, name: '本项目', path: ref.path }] })
   }) } }, { host })
   const read = () => worker.request('project.lead', { projectId: ref.id })
@@ -282,6 +283,7 @@ test('project roles and new leads use the current workspace catalog and Orca lau
     assert.ok((await read()).workspaceError?.includes('没有工作区'))
     await assert.rejects(() => launch(), /没有工作区/)
     assert.equal(launches.length, 3)
+    assert.ok(freshFlags.length > 0 && freshFlags.some(Boolean), 'lead/settings/switch paths must pass fresh=true')
   } finally { c.stop(); await worker.deactivate() }
 })
 

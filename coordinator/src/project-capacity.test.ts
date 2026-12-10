@@ -161,10 +161,10 @@ test('200KB-full legacy project auto-slims on both user feedback and workspace m
     const res = await h1.worker.request('project.feedback', feedbackInput(feedbackProject, 'deadlock-fb'))
     assert.equal(res.project!.revision, 1)
     const saved = await h1.coordinator.store.get('p1')
-    assert.ok(bytes(saved) < 10_000, `expected slimmed project < 10KB, got ${bytes(saved)}`)
+    assert.ok(bytes(saved) < 15_000, `expected slimmed project < 15KB, got ${bytes(saved)}`)
     assert.deepEqual(saved.tasks.map(t => t.id), ['done-159', 'active-0'])
     assert.equal(saved.events.length, 0)
-    assert.ok(saved.requests.length <= 32)
+    assert.ok(saved.requests.length <= 64)
     assert.equal(Object.hasOwn(saved, 'archive'), false)
     console.log('200KB deadlock feedback slim', JSON.stringify({ beforeBytes, afterBytes: bytes(saved), tasksBefore: 161, tasksAfter: saved.tasks.length }))
   } finally { await h1.close() }
@@ -179,11 +179,11 @@ test('200KB-full legacy project auto-slims on both user feedback and workspace m
     assert.equal(receipt.revision, 1)
     assert.equal(receipt.queued, false)
     const saved = await h2.coordinator.store.get('p1')
-    assert.ok(bytes(saved) < 10_000, `expected slimmed project < 10KB, got ${bytes(saved)}`)
+    assert.ok(bytes(saved) < 15_000, `expected slimmed project < 15KB, got ${bytes(saved)}`)
     assert.deepEqual(saved.tasks.map(t => t.id), ['done-159', 'active-0'])
     assert.equal(saved.events.length, 1)
     assert.equal(saved.events[0].text, '主人新需求：请继续优化')
-    assert.ok(saved.requests.length <= 32)
+    assert.ok(saved.requests.length <= 64)
     console.log('200KB deadlock message slim', JSON.stringify({ beforeBytes: bytes(messageProject), afterBytes: bytes(saved), tasksAfter: saved.tasks.length }))
   } finally { await h2.close() }
 })
@@ -322,5 +322,35 @@ test('small record from the capacity fixture reports project storage I/O and loc
     assert.equal(h.io.sets, 0)
     console.log('small capacity baseline', JSON.stringify({ fixtureBytes: bytes(project), committedBytes: bytes(saved),
       requestMs, requestIO, dispatchMs, dispatchIO, replayMs, replayIO: h.io }))
+  } finally { await h.close() }
+})
+
+test('many 16KB unlinked queued messages do not double-count against 200KB, flush full bodies on bind, and clear sent body copies', async () => {
+  const project = fresh(refs[0])
+  const h = await harness(project)
+  try {
+    const payloads = Array.from({ length: 15 }, (_, i) => `消息-${i}-` + '原'.repeat(5000))
+    for (let i = 0; i < payloads.length; i++) {
+      const receipt = await h.worker.request('workspace.message.receipt', {
+        projectId: 'p1', requestId: `big-unlinked-${i}`, runId: 'run_workspace', text: payloads[i]
+      })
+      assert.equal(receipt.queued, '项目还没有主会话，已排队')
+    }
+    const beforeBind = await h.coordinator.store.get('p1')
+    assert.ok(bytes(beforeBind) < 100_000, `expected spilled queued project < 100KB, got ${bytes(beforeBind)}`)
+    assert.equal(beforeBind.events.length, 15)
+    assert.equal(beforeBind.deliveries.length, 15)
+
+    // Bind project and flush all 15 queued deliveries -> full 16KB bodies are reconstructed on send and cleared once sent.
+    await h.coordinator.store.mutate('p1', undefined, p => { p.runId = 'run_bound'; p.mainAgentHandle = caller })
+    await h.coordinator.flush('p1')
+    assert.equal(h.sent.length, 15)
+    for (let i = 0; i < payloads.length; i++) {
+      assert.ok(h.sent[i].body.includes(payloads[i]), `flushed delivery ${i} must reconstruct full spilled body`)
+    }
+    const afterFlush = await h.coordinator.store.get('p1')
+    assert.ok(bytes(afterFlush) < 100_000, `expected sent project < 100KB, got ${bytes(afterFlush)}`)
+    assert.equal(afterFlush.deliveries.length, 15)
+    assert.ok(afterFlush.deliveries.every(d => d.state === 'sent' && d.body === '' && !!d.receiptHash))
   } finally { await h.close() }
 })

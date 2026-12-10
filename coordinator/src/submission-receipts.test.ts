@@ -80,10 +80,7 @@ test('short submit receipts retain original proof across progress, cleanup and r
     assert.deepEqual((await installedRequest('project.agent.submit', input)).result.result, saved)
     await assert.rejects(() => worker.request('project.agent.submit', { ...input, task: { ...input.task, progress: '换正文' } }), /不同内容/)
     await assert.rejects(() => worker.request('project.agent.submit', { ...input, requestId: 'stale' }), /项目已更新/)
-    // Re-attach an answered decision with pending orcaQuestions (answered after last submit) and verify reply-decision reads it before next submit clears it.
-    await c.store.mutate('p1', undefined, project => {
-      project.tasks.find(t => t.id === 'work')!.decisions.push({ ...decision, history: [{ at: new Date(Date.now() + 10_000).toISOString(), revision: 1, result: '乙', note: '备注9' }] })
-    })
+    // Unreplied decision with orcaQuestions survived both executions-only and progressOnly submits without manual re-push.
     const replyInput = { projectId: 'p1', taskId: 'work', decisionId: 'direction', runId: p.runId, caller }
     const answer = await installedRequest('project.decisionReply', replyInput)
     assert.equal(answer.ok, true)
@@ -123,4 +120,36 @@ test('short submit receipts retain original proof across progress, cleanup and r
     else process.env.ORCA_USER_DATA_PATH = originalProfile
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('retained request submission receipts survive completed task eviction and early-timestamp completion submits', async () => {
+  const p = fresh(refs[0])
+  p.runId = 'run_project'
+  const host = mockHost({ storage: { 'project:p1': p as any } })
+  let c!: ReturnType<typeof testCoordinator>
+  const worker = await mountWorker({ default: api => { c = testCoordinator(api, { projects: async () => refs }) } }, { host })
+  try {
+    const t1Input = { operation: 'submit' as const, projectId: 'p1', revision: 0, requestId: 'complete-t1',
+      task: { id: 't1', title: '任务1', goal: '目标1', phase: 'completed' } }
+    const first = await worker.request('project.agent.submit', t1Input)
+    const rev1 = (await c.store.get('p1')).revision
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: rev1, requestId: 'complete-t2',
+      task: { id: 't2', title: '任务2', goal: '目标2', phase: 'completed' } })
+    // t1 was evicted from p.tasks by t2, yet retrying complete-t1 must still return its original submission receipt.
+    assert.equal((await c.store.get('p1')).tasks.some(t => t.id === 't1'), false)
+    assert.deepEqual(await worker.request('project.agent.submit', t1Input), first)
+
+    // Even when an existing completed task has a far-future timestamp so a newly completed task is evicted immediately on commit,
+    // its submission receipt is preserved and the submit succeeds cleanly.
+    await c.store.mutate('p1', undefined, row => {
+      const t2 = row.tasks.find(t => t.id === 't2')!
+      t2.updatedAt = '2999-01-01T00:00:00.000Z'
+      t2.submittedAt = '2999-01-01T00:00:00.000Z'
+    })
+    const rev3 = (await c.store.get('p1')).revision
+    const early = await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: rev3, requestId: 'complete-t3',
+      task: { id: 't3', title: '早时间戳任务', goal: '目标3', phase: 'completed' } })
+    assert.equal(early.submitted.id, 't3')
+    assert.equal((await c.store.get('p1')).tasks.some(t => t.id === 't3'), false)
+  } finally { c.stop(); await worker.deactivate() }
 })

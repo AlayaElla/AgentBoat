@@ -1311,3 +1311,65 @@ timedTest('zero-peer links stop both fallback and catalog timers and start them 
     assert.equal((b.links as any).catalogTimer, undefined)
   } finally { a.links.stop(); b.links.stop() }
 })
+
+test('scheduleCatalog serializes with peer changes (no TOCTOU hasPeers=false) and stop() guards in-flight sentReportHash writes', async () => {
+  const a = await instance('listener'), b = await instance('dialer', false)
+  let syncCalls = 0, releaseSync!: () => void, syncEntered!: () => void
+  const syncGate = new Promise<void>(r => { releaseSync = r })
+  const syncStarted = new Promise<void>(r => { syncEntered = r })
+  let target = ''
+  const proxy = http.createServer((req, res) => {
+    if (req.url === '/sync') {
+      syncCalls++
+      if (syncCalls >= 2) {
+        syncEntered()
+        void syncGate.then(() => {
+          const hop = http.request(target + req.url, { method: req.method, headers: req.headers }, incoming => {
+            res.writeHead(incoming.statusCode!, incoming.headers); incoming.pipe(res)
+          })
+          hop.on('error', () => res.destroy()); req.pipe(hop)
+        })
+        return
+      }
+    }
+    const hop = http.request(target + req.url, { method: req.method, headers: req.headers }, incoming => {
+      res.writeHead(incoming.statusCode!, incoming.headers); incoming.pipe(res)
+    })
+    hop.on('error', () => res.destroy()); res.on('close', () => hop.destroy()); req.pipe(hop)
+  })
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  try {
+    ;(b.links as any).checkCatalog = async () => {}
+    await a.links.start(); await b.links.start()
+    const invite = await a.links.invite()
+    target = invite.listening
+    const code = JSON.parse(Buffer.from(invite.invitation!.code.slice(4), 'base64url').toString())
+    code.url = 'http://127.0.0.1:' + (proxy.address() as AddressInfo).port
+    const { id } = (await b.links.join('AB1.' + Buffer.from(JSON.stringify(code)).toString('base64url'))).peers[0]
+    await b.links.share({ id, revision: (await b.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+
+    // A-M3: simulate catalogTimer firing right as revoke + re-join happens in serial(); hasPeers must remain true.
+    ;(b.links as any).catalogDelay = 5
+    ;(b.links as any).scheduleCatalog()
+    const invite2 = await a.links.invite()
+    const code2 = JSON.parse(Buffer.from(invite2.invitation!.code.slice(4), 'base64url').toString())
+    code2.url = 'http://127.0.0.1:' + (proxy.address() as AddressInfo).port
+    const revokeAndRejoin = b.links.revoke(id).then(() => b.links.join('AB1.' + Buffer.from(JSON.stringify(code2)).toString('base64url')))
+    await delay(20)
+    const rejoined = await revokeAndRejoin
+    assert.equal(rejoined.peers.length, 1)
+    await delay(30)
+    assert.equal((b.links as any).hasPeers, true)
+    assert.ok((b.links as any).catalogTimer)
+
+    // A-L1: stop() during in-flight /sync must not repopulate sentReportHash after response arrives.
+    const peerId = rejoined.peers[0].id
+    await b.links.share({ id: peerId, revision: (await b.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+    const inFlight = (b.links as any).syncOne(peerId, undefined, false)
+    await syncStarted
+    b.links.stop()
+    releaseSync()
+    await inFlight
+    assert.equal((b.links as any).sentReportHash.size, 0)
+  } finally { releaseSync?.(); a.links.stop(); b.links.stop(); proxy.closeAllConnections(); proxy.close() }
+})

@@ -5,7 +5,6 @@ import { refs } from './fixtures'
 import { OrcaRuntime } from './runtime'
 import type { Delivery, Project, SourceEvent } from './model'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { projectDeliveryBody } from './role-registry'
 
 test('bound ordinary mail has one source, two writes and one native send across concurrent retries', async () => {
   const project = fresh(refs[0]); project.runId = 'run_project'; project.mainAgentHandle = 'orca_session_id:lead'
@@ -43,7 +42,7 @@ test('bound ordinary mail has one source, two writes and one native send across 
     await c.start(); await c.flush('p1')
     assert.equal(sends.length, 1)
     console.log('native ordinary cost', JSON.stringify({ sends: sends.length, sourceWrites: 2, outboxRows: saved.deliveries.length,
-      nativeBodyBytes: Buffer.byteLength(sends[0].body), previousBodyBytes: Buffer.byteLength(projectDeliveryBody(sends[0].body)),
+      nativeBodyBytes: Buffer.byteLength(sends[0].body),
       retainedSourceBytes: Buffer.byteLength(JSON.stringify(source)) }))
   } finally { c.stop(); await worker.deactivate() }
 })
