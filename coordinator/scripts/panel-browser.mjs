@@ -11,11 +11,6 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ? pathToFileURL(
 await fs.mkdir('.orca/local-test', { recursive: true });
 await build({ entryPoints: ['src/panel-page.ts'], outfile: '.orca/local-test/panel.js', bundle: true, platform: 'browser', format: 'esm' });
 const draftModel = (await build({ entryPoints: ['src/feedback-drafts.ts'], bundle: true, format: 'iife', globalName: 'draftModel', write: false })).outputFiles[0].text;
-const mockup = path.resolve('../docs/design/workspace-mockup-v8.html');
-const hasMockup = await fs.access(mockup).then(() => true, error => {
-  if (error.code === 'ENOENT') return false;
-  throw error;
-});
 const tokens = await fs.readFile(new URL('./panel-theme-fixture.css', import.meta.url), 'utf8');
 const server = http.createServer(async (req, res) => {
   try {
@@ -70,7 +65,6 @@ async function setup(options = {}, hub) {
     const project = options.feedbackProject ?? { version: 1, ref: { id: 'p1', name: '示例项目', hostId: 'local', repoId: 'repo', workspace: 'id:repo', path: '/example' }, revision: 2, runId: 'run_project', roles: { design: 'claude', code: 'codex', review: 'codex' }, tasks: [task], events: [], deliveries: [], requests: [] };
     const projects = options.empty ? [] : [project];
     if (options.empty) project.tasks = [];
-    if (options.archive) project.archive = { taskCount: 1, end: 50 };
     if (options.projectUnbound) { project.runId = ''; project.tasks = []; }
     if (options.feedbackDecisions) project.tasks.push({ ...clone(task), id: 'd1', title: '设计决定', phase: 'working', acceptance: [],
       decisions: [{ id: 'direction', question: '采用哪个方案？', options: ['方案甲', '方案乙'], presentationRevision: 2, history: [] }] });
@@ -146,7 +140,7 @@ async function setup(options = {}, hub) {
     if (options.projectBackupRecovery) {
       project.activeSession = { ...projectSessions[0], agent: 'codex' };
       projectSessions[1] = { ...projectSessions[1], agent: 'antigravity', title: '代管会话' };
-      project.backup = { primary: project.activeSession.handle, handle: projectSessions[1].handle, agent: 'antigravity', phase: 'active', history: [] };
+      project.backup = { primary: project.activeSession.handle, handle: projectSessions[1].handle, agent: 'antigravity', phase: 'active' };
     }
     const leadDefaults = { primary: { agent: options.legacyCodexLead ? 'antigravity' : 'codex' }, backup: { agent: 'antigravity' } };
     const registered = () => projects.filter(p => !window.fixture.removedProjects?.includes(p.ref.id));
@@ -395,7 +389,7 @@ async function setup(options = {}, hub) {
       });
       if (name === 'workspace.hermesApprovalMode') return 'smart';
       if (name === 'workspace.connections' && options.hermes && input.operation === 'read') {
-        return { connection: hermes, a2a: { url: 'http://127.0.0.1:1234', port: 5678, revision: 1, entries: [] } };
+        return { connection: hermes, a2a: { url: 'http://127.0.0.1:1234', port: 5678, revision: 1, entries: clone(window.fixture.hermesEntries ?? options.hermesEntries ?? []) } };
       }
       if (name === 'workspace.agent.targets') return { agentWorkspace: 'identity:test', availableAgents,
         ...(options.bot || options.availableBot ? { bots: [{ id: 'new-bot', name: '工作管家', agent: 'antigravity', paused: false,
@@ -475,7 +469,7 @@ const rightClickArtifact = async entry => {
 };
 try {
   await setup({ inboxBatch: true, width: 1040 });
-  await test('stale feedback from another task is retained while one acceptance submits', async () => {
+  await test('stale and superseded feedback drafts auto-clean without an active attempt while other acceptances submit', async () => {
     const body = await openReview();
     await body.getByRole('button', { name: '需要修改', exact: true }).first().click();
     const field = body.getByRole('textbox', { name: '修改意见' });
@@ -485,17 +479,17 @@ try {
       data.items.add(new File(['旧版测试附件'], '旧版.txt', { type: 'text/plain' }));
       textarea.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
     });
-    const readDraft = () => page.evaluate(() => Object.values(fixture.stored['panel.feedbackState'].p1.entries).find(d => d.itemId === 'a1'));
-    await page.waitForFunction(() => Object.values(fixture.stored['panel.feedbackState'].p1.entries).some(d => d.attachments?.length));
-    const old = await readDraft();
-    const files = () => page.evaluate(() => fixture.feedbackFiles);
-    const staged = await files();
+    const readDraft = () => page.evaluate(() => Object.values(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).find(d => d.itemId === 'a1'));
+    await page.waitForFunction(() => Object.values(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).some(d => d.attachments?.length));
     await page.evaluate(() => {
       fixture.project.tasks[0].acceptance[0].status = 'changes_requested';
       fixture.project.revision++;
       fixture.emit();
     });
     await currentLayer().getByRole('heading', { name: '成果 a1', exact: true }).waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
+    assert.equal(await savedFeedback().getByRole('button', { name: /保留草稿/ }).count(), 0);
+    assert.equal(await page.getByText(/已失效|第 1 版/).count(), 0);
     await review('动效交付').check();
     const submit = dock().getByRole('button', { name: /^提交 \d+ 条$/ });
     const label = await submit.innerText();
@@ -504,21 +498,20 @@ try {
     const sent = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').map(c => c.input.items.map(i => i.itemId)));
     assert.deepEqual({ label, sent }, { label: '提交 1 条', sent: [['a3']] });
     await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
-    assert.deepEqual(await readDraft(), old);
-    assert.deepEqual(await files(), staged);
-    await savedFeedback().getByRole('button', { name: '1 条保留草稿' }).click();
-    await savedFeedback().getByText('已失效 · 成果 a1 · 示例项目 · 第 1 版', { exact: true }).click();
-    assert.equal(await savedFeedback().getByText('旧版测试草稿', { exact: true }).isVisible(), true);
-    await savedFeedback().getByRole('button', { name: '旧版.txt', exact: true }).click();
-    const preview = page.getByRole('dialog', { name: '旧版.txt' });
-    await preview.getByText('旧版测试附件', { exact: true }).waitFor();
-    await preview.getByRole('button', { name: '关闭', exact: true }).click();
+    assert.equal(await readDraft(), undefined);
 
-    // A navigation read can observe the new version before a change event reaches the panel.
+    // A persisted legacy superseded draft with no attempt auto-cleans on read, and choosing rev 2 never retains old versions.
     await page.evaluate(() => {
+      const key = JSON.stringify(['t1', 'acceptance', 'a1']);
+      const old = { taskId: 't1', kind: 'acceptance', itemId: 'a1', itemRevision: 1, title: '成果 a1',
+        signature: 'version-1-a1', fingerprint: 'version-1-a1', result: 'changes_requested', note: '旧版意见', superseded: true };
+      fixture.stored['panel.feedbackState'].p1 = { entries: { [key]: old }, versions: { [key]: 1 }, floor: 0 };
       Object.assign(fixture.project.tasks[0].acceptance[0], { status: 'pending', revision: 2, fingerprint: 'version-2-a1' });
       fixture.project.revision++;
     });
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('.top button.spin'));
+    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
     await home();
     const latest = await openReview();
     const card = latest.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
@@ -528,14 +521,11 @@ try {
     assert.equal(await card.getByRole('textbox', { name: '修改意见' }).inputValue(), '');
     assert.equal(await card.getByText('旧版.txt', { exact: true }).count(), 0);
     await dock().getByRole('button', { name: '清空' }).click();
-    assert.deepEqual(await readDraft(), { ...old, superseded: true });
-    assert.deepEqual(await files(), staged);
-    await savedFeedback().getByRole('button', { name: '1 条保留草稿' }).click();
-    await savedFeedback().getByRole('button', { name: '移除 成果 a1 · 示例项目 · 第 1 版' }).click();
-    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p1.entries).length === 0);
+    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
+    assert.equal(await savedFeedback().getByRole('button', { name: /保留草稿/ }).count(), 0);
   });
   await setup({ inboxBatch: true, width: 1040 });
-  await test('local feedback coalesces concurrent project changes after its receipt', async () => {
+  await test('local feedback coalesces concurrent project changes after its receipt and cleans stale peer drafts', async () => {
     const startSubmit = async (title, count) => {
       await review(title).check();
       await page.evaluate(() => { fixture.delayFeedback = 'p1'; fixture.finishFeedback = undefined; fixture.calls.length = 0; });
@@ -550,7 +540,7 @@ try {
 
     const mobile = await openReview('移动端交付');
     await startSubmit('页面交付', 2);
-    const original = await page.evaluate(() => {
+    await page.evaluate(() => {
       const b = fixture.projects[1], task = b.tasks[0], item = task.acceptance[0];
       const key = JSON.stringify([task.id, 'acceptance', item.id]);
       const draft = { taskId: task.id, kind: 'acceptance', itemId: item.id, itemRevision: item.revision,
@@ -561,14 +551,12 @@ try {
       b.revision++; item.revision++; item.fingerprint = 'version-2-b1'; item.title = '新版移动端成果';
       fixture.emit('p2'); fixture.emit('p2');
       fixture.finishFeedback();
-      return fixture.stored['panel.feedbackState'].p2;
     });
     await page.getByRole('status').filter({ hasText: '已提交 2 条' }).waitFor();
     await mobile.getByRole('heading', { name: '新版移动端成果', exact: true }).waitFor({ timeout: 3000 });
-    await savedFeedback().getByRole('button', { name: '1 条保留草稿' }).click();
-    await savedFeedback().getByText('已失效 · 成果 b1 · 移动项目 · 第 1 版', { exact: true }).waitFor();
+    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p2?.entries ?? {}).length === 0);
+    assert.equal(await savedFeedback().getByRole('button', { name: /保留草稿/ }).count(), 0);
     assert.equal(await reads(), 1);
-    assert.deepEqual(await page.evaluate(() => fixture.stored['panel.feedbackState'].p2), original);
     assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').map(c => c.input.projectId)), ['p1']);
   });
   const oldKey = JSON.stringify(['retired', 'acceptance', 'old']);
@@ -579,7 +567,7 @@ try {
   const oldFiles = { [oldDraft.attachments[0].id]: { 0: 'b2xk' } };
   const rejected = { signature: 'old', input: { projectId: 'p1', requestId: 'old-rejected', revision: 1, items: [oldDraft] }, rejected: true, reason: '项目已更新' };
   await setup({ inboxBatch: true, width: 1040 });
-  await test('background refresh skips unrelated details and agent activity skips the overview', async () => {
+  await test('background refresh skips unrelated details and agent activity skips the overview and project reads', async () => {
     const detail = await openReview('页面交付');
     await page.evaluate(() => {
       fixture.calls.length = 0;
@@ -594,10 +582,24 @@ try {
     await page.evaluate(() => { fixture.calls.length = 0; fixture.live.ok = false; fixture.emitAgents(); });
     await page.waitForFunction(() => fixture.calls.some(c => c.name === 'workspace.agents'));
     assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c.name)), ['workspace.agents']);
+
+    await home();
+    await project();
+    await page.evaluate(() => { fixture.calls.length = 0; fixture.live.ok = true; fixture.emitAgents(); });
+    await page.waitForFunction(() => fixture.calls.some(c => c.name === 'workspace.agents'));
+    await page.waitForTimeout(50);
+    assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c.name)), ['workspace.agents']);
+
+    await page.getByRole('button', { name: '项目设置', exact: true }).click();
+    await currentLayer().getByRole('heading', { name: '分工', exact: true }).waitFor();
+    await page.evaluate(() => { fixture.calls.length = 0; fixture.emitAgents(); });
+    await page.waitForFunction(() => fixture.calls.some(c => c.name === 'workspace.agents'));
+    await page.waitForTimeout(50);
+    assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c.name)), ['workspace.agents']);
   });
   await setup({ width: 1040, inboxBatch: true, feedbackFiles: oldFiles,
     stored: { 'panel.feedbackState': { p1: { ...oldSheet(), attempt: rejected } } } });
-  await test('a rejected stale batch does not block explicit same-project and cross-project selections', async () => {
+  await test('a rejected stale batch does not block explicit selections and stale drafts clean up once the attempt clears', async () => {
     await review('页面交付').check();
     await review('移动端交付').check();
     await dock().getByRole('button', { name: '提交 3 条' }).click();
@@ -605,12 +607,11 @@ try {
     const sent = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').map(c => c.input));
     assert.deepEqual(sent.map(r => [r.projectId, r.items.map(i => i.itemId)]).sort(), [['p1', ['a1', 'a2']], ['p2', ['b1']]]);
     assert.ok(sent.every(r => r.requestId !== rejected.input.requestId));
-    assert.deepEqual(await page.evaluate(() => fixture.stored['panel.feedbackState'].p1.entries), oldSheet().entries);
-    assert.deepEqual(await page.evaluate(() => fixture.feedbackFiles), oldFiles);
+    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
   });
   const peerId = JSON.stringify(['up', 'p1']);
   await setup({ width: 360, delegatedFeedback: true, feedbackFiles: oldFiles, stored: { 'panel.feedbackState': { [peerId]: oldSheet() } } });
-  await test('a completed peer report preserves an uncertain original batch and its unrelated stale draft until proof', async () => {
+  await test('unavailable peer drafts stay until synced, stale drafts auto-clean without an attempt, and in-flight attempts wait for proof', async () => {
     const sheet = () => page.evaluate(peerId => fixture.stored['panel.feedbackState'][peerId], peerId);
     const writes = () => page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.linkFeedback').map(c => c.input));
     const state = await page.evaluate(() => {
@@ -620,15 +621,22 @@ try {
       fixture.emit();
       return peer.report.projects[0].name;
     });
+    // Re-seed oldSheet while report is truncated to verify unavailable drafts are retained as 待同步.
+    await page.evaluate(([peerId, s]) => {
+      fixture.stored['panel.feedbackState'][peerId] = s;
+    }, [peerId, oldSheet()]);
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('.top button.spin'));
     await savedFeedback().getByRole('button', { name: '1 条保留草稿' }).click();
     await savedFeedback().getByText(new RegExp('待同步 · 旧验收 · ' + state)).waitFor();
+    assert.equal(await savedFeedback().getByText(/第 1 版/).count(), 0);
     assert.equal(await dock().count(), 0);
     await page.evaluate(() => {
       fixture.links.peers[0].report = fixture.originalReport;
       fixture.linkTimeout = true;
       fixture.emit();
     });
-    await savedFeedback().getByText(/已失效 · 旧验收/).waitFor();
+    await page.waitForFunction(peerId => Object.keys(fixture.stored['panel.feedbackState'][peerId]?.entries ?? {}).length === 0, peerId);
     await review('对方页面交付').check();
     await dock().getByRole('button', { name: '提交 1 条' }).click();
     await page.waitForFunction(peerId => fixture.stored['panel.feedbackState'][peerId]?.attempt?.autoChecked, peerId);
@@ -648,14 +656,79 @@ try {
     assert.deepEqual(await writes(), Array(3).fill(originalRequest));
     assert.deepEqual((await sheet()).entries, original.entries);
     assert.equal((await sheet()).attempt.signature, original.attempt.signature);
-    assert.deepEqual(await page.evaluate(() => fixture.feedbackFiles), oldFiles);
     await page.evaluate(id => { fixture.linkTimeout = false; fixture.lostLinkFeedback = id; }, original.attempt.input.requestId);
     await retrySubmission().click();
     await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
     assert.deepEqual(await writes(), Array(4).fill(originalRequest));
     assert.equal((await sheet()).attempt, undefined);
-    assert.deepEqual((await sheet()).entries, oldSheet().entries);
-    assert.deepEqual(await page.evaluate(() => fixture.feedbackFiles), oldFiles);
+    assert.deepEqual((await sheet()).entries, {});
+  });
+  await setup({ inboxBatch: true, width: 1040 });
+  await test('feedback text input debounces IPC while typing, flushes on blur and immediately before submit', async () => {
+    const body = await openReview();
+    await body.getByRole('button', { name: '需要修改', exact: true }).first().click();
+    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState']?.p1?.entries ?? {}).length === 1);
+    const field = body.getByRole('textbox', { name: '修改意见' });
+    const submit = dock().getByRole('button', { name: '提交 1 条', exact: true });
+    assert.equal(await submit.isDisabled(), true);
+    await page.evaluate(() => { fixture.calls.length = 0; });
+    await field.focus();
+    for (const text of ['修', '修改', '修改标', '修改标题', '修改标题与', '修改标题与间距']) {
+      await field.evaluate((el, v) => { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); }, text);
+    }
+    // Submit button enables immediately without firing an IPC per keystroke.
+    assert.equal(await submit.isEnabled(), true);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'panel.feedbackState').length), 0);
+    // After the debounce window, exactly one IPC persists the latest draft text.
+    await page.waitForFunction(() => fixture.calls.filter(c => c.name === 'panel.feedbackState').length === 1);
+    assert.equal(await page.evaluate(() => Object.values(fixture.stored['panel.feedbackState'].p1.entries)[0].note), '修改标题与间距');
+
+    // Blur flushes immediately without waiting for the debounce timer.
+    await page.evaluate(() => { fixture.calls.length = 0; });
+    await field.evaluate(el => { el.value = '失焦立即落盘'; el.dispatchEvent(new Event('input', { bubbles: true })); el.blur(); });
+    await page.waitForFunction(() => Object.values(fixture.stored['panel.feedbackState'].p1.entries)[0].note === '失焦立即落盘');
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'panel.feedbackState').length), 1);
+
+    // Clicking submit immediately after typing flushes the latest text before project.feedback.
+    await field.focus();
+    await field.evaluate(el => { el.value = '提交前强制落盘'; el.dispatchEvent(new Event('input', { bubbles: true })); });
+    await submit.click();
+    await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
+    const submitted = await page.evaluate(() => fixture.calls.find(c => c.name === 'project.feedback').input.items[0]);
+    assert.equal(submitted.note, '提交前强制落盘');
+  });
+  await setup({ hermes: true, width: 400, hermesEntries: [
+    ...Array.from({ length: 98 }, (_, i) => ({ id: 'done-' + i, direction: 'outgoing', notification: 'sent',
+      task: { id: 'done-' + i, status: { state: 'TASK_STATE_COMPLETED', timestamp: new Date(Date.now() - (100 - i) * 60_000).toISOString() } } })),
+    { id: 'working-1', direction: 'outgoing', notification: 'none',
+      task: { id: 'working-1', status: { state: 'TASK_STATE_WORKING', timestamp: new Date(Date.now() - 30_000).toISOString() } } },
+    { id: 'failed-1', direction: 'incoming', notification: 'uncertain', error: '发送结果待核对',
+      task: { id: 'failed-1', status: { state: 'TASK_STATE_FAILED', timestamp: new Date(Date.now() - 10_000).toISOString() } } }
+  ] });
+  await test('A2A connection page renders only active/error items or one latest summary instead of 100 history cards', async () => {
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await currentLayer().getByRole('button', { name: 'Hermes', exact: true }).click();
+    const activeSection = currentLayer().getByRole('region', { name: '当前往来', exact: true });
+    await activeSection.waitFor();
+    assert.equal(await currentLayer().getByRole('region', { name: '最近往来', exact: true }).count(), 0);
+    assert.equal(await activeSection.locator('.card').count(), 2);
+    await activeSection.getByText(/发出 · TASK_STATE_WORKING/).waitFor();
+    await activeSection.getByText(/收到 · TASK_STATE_FAILED/).waitFor();
+    await activeSection.getByText('发送结果待核对', { exact: true }).waitFor();
+    assert.equal(await activeSection.getByText(/TASK_STATE_COMPLETED/).count(), 0);
+
+    await page.evaluate(() => {
+      fixture.hermesEntries = Array.from({ length: 100 }, (_, i) => ({
+        id: 'done-' + i, direction: i === 99 ? 'incoming' : 'outgoing', notification: 'sent',
+        task: { id: 'done-' + i, status: { state: 'TASK_STATE_COMPLETED', timestamp: new Date(Date.now() - (100 - i) * 1000).toISOString() } }
+      }));
+    });
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    const latestSection = currentLayer().getByRole('region', { name: '最新往来', exact: true });
+    await latestSection.waitFor();
+    assert.equal(await currentLayer().getByRole('region', { name: '当前往来', exact: true }).count(), 0);
+    assert.equal(await latestSection.locator('.card').count(), 0);
+    await latestSection.getByText(/收到 · TASK_STATE_COMPLETED/).waitFor();
   });
   if (!process.env.PANEL_STALE_FEEDBACK_ONLY) {
   await setup({ width: 1040, inboxBatch: true });
@@ -996,6 +1069,7 @@ try {
     await remote.click();
     assert.equal(await remote.getAttribute('aria-expanded'), 'false');
     await page.evaluate(() => document.fonts.ready.then(() => true));
+    await page.waitForFunction(() => !document.querySelector('#inbox-workspace-local [data-leaving]'));
     const rows = rail().locator('#inbox-workspace-local .irow-h');
     const positions = () => rows.evaluateAll(nodes => nodes.map(node => {
       const box = selector => node.querySelector(selector).getBoundingClientRect();
@@ -1644,7 +1718,7 @@ try {
     assert.equal(await editor.inputValue(), '调整布局');
   });
   for (const width of [1040, 400]) {
-    await setup({ width, archive: true });
+    await setup({ width });
     await test(`project tabs show each task's latest artifact at ${width}px`, async () => {
       await page.evaluate(() => {
         const t = fixture.project.tasks[0];
@@ -1753,34 +1827,6 @@ try {
       assert.deepEqual(await calls(), ['web', 'md', 'html', 'html', 'html', 'md'].map(expected));
     });
   }
-  await setup({ archive: true });
-  await test('workroom opens only current task data and can still open a referenced artifact', async () => {
-    await page.evaluate(() => {
-      const t = fixture.project.tasks[0], a = t.acceptance[0];
-      t.artifactOrder = ['archived', 'linked', 'current'];
-      t.artifacts = [
-        { id: 'linked', label: 'Referenced', version: 'v1', url: '/example/linked', registeredAt: '2025-01-01' },
-        { id: 'current', label: 'Current', version: 'v2', url: '/example/current' }
-      ];
-      t.artifacts[1].registeredAt = '2025-02-01';
-      a.revision = 2; a.status = 'passed'; a.archivedHistory = 1; a.artifactIds = ['linked'];
-      a.history = [{ revision: 1, result: 'passed', note: 'OLD NOTE' }, { revision: 2, result: 'passed', note: 'CURRENT NOTE' }];
-    });
-    await project();
-    await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
-    assert.equal(await currentLayer().getByRole('button', { name: /项已归档/ }).count(), 0);
-    await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
-    await currentLayer().getByRole('button', { name: '成果', exact: true }).click();
-    await currentLayer().getByRole('button', { name: 'Current · v2', exact: true }).waitFor();
-    assert.equal(await currentLayer().getByRole('button', { name: /Referenced/ }).count(), 0);
-    await currentLayer().getByRole('button', { name: '反馈', exact: true }).click();
-    await currentLayer().getByText(/CURRENT NOTE/).waitFor();
-    assert.equal(await currentLayer().getByText(/OLD NOTE/).count(), 0);
-    await currentLayer().getByRole('button', { name: /打开成果.*Referenced/ }).click();
-    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').at(-1).input),
-      { projectId: 'p1', taskId: 't1', artifactId: 'linked' });
-    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.archive' || c.input?.history)), false);
-  });
   await setup({ manyProjects: true, idleProjects: true });
   await test('nested navigation restores tab, scroll, focus and open folds and hides covered content', async () => {
     await page.getByRole('button', { name: /^还没有任务的项目/ }).click();
@@ -1950,12 +1996,11 @@ try {
   });
   await setup({ projectLead: true });
   await test('project card and settings show the current backup lead', async () => {
-    await page.evaluate(() => { fixture.project.backup = { primary: fixture.project.activeSession.handle, handle: 'backup-test', agent: 'codex', phase: 'active', history: [{ at: Date.now(), text: '备用已接管原 Run' }] }; fixture.emit(); });
+    await page.evaluate(() => { fixture.project.backup = { primary: fixture.project.activeSession.handle, handle: 'backup-test', agent: 'codex', phase: 'active' }; fixture.emit(); });
     await project();
     await currentLayer().getByText(/备用 Codex · 处理中 · 当前备用负责/).waitFor();
     await page.getByRole('button', { name: '项目设置', exact: true }).click();
     await currentLayer().getByText('备用会话 backup-test', { exact: true }).waitFor();
-    assert.equal(await currentLayer().getByText('备用已接管原 Run', { exact: false }).count(), 0);
   });
   await setup({ projectUnbound: true });
   await test('unbound project keeps create and bind in the header and empty inbox', async () => {
@@ -2096,7 +2141,7 @@ try {
     await card.getByText(/备用正在启动/).waitFor();
     for (const phase of ['unavailable', 'opening']) {
       await home();
-      await page.evaluate(phase => { fixture.project.backup = { agent: 'codex', phase, history: [] }; }, phase);
+      await page.evaluate(phase => { fixture.project.backup = { agent: 'codex', phase }; }, phase);
       await project();
       await card.getByText(/主用 Claude.*备用正在启动/).waitFor();
       assert.equal(await card.getByText(/没有备用/).count(), 0);
@@ -2133,17 +2178,9 @@ try {
       assert.equal(await privateRows.count(), 0);
     }
   });
-  if (hasMockup) await test('v8 mockup pages open in a headless browser', async () => {
-    page = await browser.newPage(); page.on('pageerror', e => errors.push(e.message));
-    for (const kind of ['home', 'project', 'task', 'project-settings', 'settings', 'main', 'connections', 'connection', 'add-connection', 'links', 'machines', 'agents', 'peer', 'peer-project', 'relation']) {
-      const params = new URLSearchParams({ page: kind, id: ['connection'].includes(kind) ? 'hermes' : ['task'].includes(kind) ? 't1' : ['relation'].includes(kind) ? 'out' : 'ops', project: 'web', pid: 'ox0' });
-      await page.goto(pathToFileURL(mockup).href + '#' + params); await page.locator('#panel').waitFor();
-    }
-  });
-  else console.log('SKIP v8 mockup pages: private docs/design/workspace-mockup-v8.html is absent');
   await test('工作间旧接管期间暂停切换，且没有重开备用操作', async () => {
     await setup({ width: 400 });
-    await page.evaluate(() => { fixture.workspace.backup = { phase: 'returning', history: [], cycle: 'c', agent: 'codex' }; fixture.emit(); });
+    await page.evaluate(() => { fixture.workspace.backup = { phase: 'returning', cycle: 'c', agent: 'codex' }; fixture.emit(); });
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '管理主 agent', exact: true }).click();
     await currentLayer().getByText(/原接管正在处理/).waitFor();
