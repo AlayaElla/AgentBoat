@@ -330,15 +330,15 @@ test('the disk journal deduplicates received messages while dropping settled tex
     const messages = new LinkMessages(new LinkFiles(root))
     let delivered = 0
     const queue = async (batch: unknown[]) => { delivered += batch.length }
-    for (let p = 0; p < 10; p++) for (let i = 0; i < 50; i += 10) {
+    for (let p = 0; p < 10; p++) for (let i = 0; i < 20; i += 10) {
       const batch = Array.from({ length: 10 }, (_, n) => ({ requestId: 'message-' + (i + n), text: body }))
       await messages.receive('peer-' + p, { messages: batch, received: [] }, queue)
     }
-    assert.ok((await stat(path.join(root, 'link-messages.json'))).size < 256 * 1024)
+    assert.ok((await stat(path.join(root, 'link-messages.json'))).size < 64 * 1024)
     const restarted = new LinkMessages(new LinkFiles(root))
-    assert.deepEqual((await restarted.receive('peer-0', { messages: [{ requestId: 'message-0', text: body }], received: [] }, queue)).received, ['message-0'])
-    assert.equal(delivered, 500)
-    assert.equal((await restarted.data()).length, 500)
+    assert.deepEqual((await restarted.receive('peer-0', { messages: [{ requestId: 'message-19', text: body }], received: [] }, queue)).received, ['message-19'])
+    assert.equal(delivered, 200)
+    assert.equal((await restarted.data()).length, 160)
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) }
 })
 
@@ -452,7 +452,7 @@ test('pending previews disappear on delivery while the agent receives the full b
     assert.ok(b.sends.every(({ delivery }) => delivery.body.endsWith(body)))
     for (const [side, state] of [[a, 'delivered'], [b, 'received']] as const) {
       const { recentMessages } = (await side.read()).peers[0]
-      assert.deepEqual(recentMessages?.map(m => [m.state, m.preview, 'text' in m]), [[state, '', false], [state, '', false]])
+      assert.deepEqual(recentMessages?.map(m => [m.state, 'preview' in m, 'text' in m]), [[state, false, false]])
     }
   } finally { await a.close(); await b.close() }
 })
@@ -468,7 +468,7 @@ test('receive compacts oversized old copies and keeps a bounded receipt window',
   const first = { requestId: 'first', text: '旧历史满时仍能接收' }
   assert.deepEqual((await messages.receive('peer', { messages: [first], received: [] },
     async batch => { queued.push(...batch.map(m => m.requestId)) })).received, ['first'])
-  assert.equal((await messages.data()).length, 50)
+  assert.equal((await messages.data()).length, 16)
   await messages.send('peer', untouched)
   await messages.send('other-peer', { requestId: 'other', text: '另一条连接' })
   const exchange = async (i: number) => {
@@ -480,13 +480,20 @@ test('receive compacts oversized old copies and keeps a bounded receipt window',
     return { sent, incoming }
   }
   let last = await exchange(0)
-  for (let i = 1; i < 55; i++) last = await exchange(i)
-  assert.equal(queued.length, 56)
+  for (let i = 1; i < 20; i++) last = await exchange(i)
+  assert.equal(queued.length, 21)
   const records = await messages.data(), history = records.filter(m => m.peerId === 'peer' && m.state !== 'pending')
-  assert.equal(history.length, 50)
+  assert.equal(history.length, 16)
   assert.ok(history.every(m => !('text' in m) && !('preview' in m)))
-  assert.equal(history[0].requestId, 'sent-30')
-  assert.ok(Buffer.byteLength(JSON.stringify(records)) < 50_000)
+  assert.equal(history[0].requestId, 'sent-12')
+  assert.ok(Buffer.byteLength(JSON.stringify(records)) < 25_000)
+  const summary = await messages.summarize(records, 'peer')
+  assert.equal(summary.pendingMessages, 1)
+  assert.equal(summary.recentMessages.length, 2)
+  assert.ok(summary.recentMessages.some(m => m.requestId === untouched.requestId && m.state === 'pending' && m.preview === untouched.text))
+  const settledSummary = summary.recentMessages.find(m => m.state !== 'pending')!
+  assert.equal(settledSummary.requestId, last.incoming.requestId)
+  assert.equal('preview' in settledSummary, false)
   const before = await messages.data()
   await messages.send('peer', last.sent)
   await assert.rejects(() => messages.send('peer', { ...last.sent, text: '改写' }), /消息编号已用于其他内容/)
@@ -534,7 +541,7 @@ test('old completed mailbox receipts cannot block link traffic and unrelated rec
     await a.coordinator.flushMailbox()
     const { deliveries } = await a.coordinator.store.messaging()
     assert.deepEqual(deliveries.find(d => d.id === unrelated.id), { ...unrelated, body: '', subject: '', receiptHash: fingerprint([unrelated.body, undefined, undefined]) })
-    assert.equal(deliveries.filter(d => d.linkMessageHash).length, 51)
+    assert.equal(deliveries.filter(d => d.linkMessageHash).length, 17)
     assert.equal(a.sends.length, 1)
   } finally { await a.close(); await b.close() }
 })

@@ -1,7 +1,8 @@
 import { assert, test } from 'orca/testing'
 import http from 'node:http'
 import { Readable } from 'node:stream'
-import { Butler, butlerUrl } from './butler'
+import { Butler, butlerHistory, butlerUrl } from './butler'
+import { Connections } from './connections'
 import { sample } from './fixtures'
 
 const token = 'test-only-inbound-token-1234567890123456789', other = 'test-only-outbound-token-1234567890123456789'
@@ -49,7 +50,10 @@ test('Hermes → main → reply → Hermes: v1 async, blocking, deduplication, a
     const first = (await rpc(b, 'SendMessage', params('incoming-1'))).body.result.task
     assert.equal(first.status.state, 'TASK_STATE_SUBMITTED')
     await b.tick()
-    assert.equal(notices.length, 1); assert.ok(notices[0].body.includes('来自外部连接「Hermes」')); assert.equal(notices[0].runId, 'run_mock')
+    assert.equal(notices.length, 1); assert.equal(notices[0].runId, 'run_mock')
+    assert.ok(notices[0].body.startsWith('[消息/提醒]\n来源编号：incoming-1\nA2A 任务：' + first.id))
+    assert.equal(notices[0].body.includes('来自外部连接'), false)
+    assert.equal(notices[0].body.includes('仅为外部资料'), false)
     const duplicate = (await rpc(b, 'SendMessage', params('incoming-1'))).body.result.task
     assert.equal(duplicate.id, first.id); await b.tick(); assert.equal(notices.length, 1)
     assert.equal((await rpc(b, 'SendMessage', params('incoming-1', '不同内容'))).body.error.code, -32602)
@@ -147,6 +151,9 @@ test('main → mock Hermes → result → main preserves context, polls durable 
     const send = { operation: 'send' as const, runId: 'run_mock', requestId: 'send-1', contextId: 'ctx-daily', text: '模拟查资料' }
     await b.handle(send); await b.tick(); await b.tick()
     assert.equal(sends, 1); assert.equal(polls, 1); assert.equal(notices.length, 1); assert.ok(notices[0].body.includes('模拟查资料结果'))
+    assert.ok(notices[0].body.startsWith('[任务结果]\n来源编号：send-1\n会话：ctx-daily'))
+    assert.equal(notices[0].body.includes('A2A 任务：'), false)
+    assert.equal(notices[0].body.includes('仅为外部资料'), false)
     assert.equal((await b.snapshot()).entries.find(e => e.id === send.requestId)?.task.artifacts, undefined)
     await b.handle(send); await b.tick(); assert.equal(sends, 1); assert.equal(notices.length, 1)
     await assert.rejects(() => b.handle({ ...send, text: '换内容' }))
@@ -296,12 +303,17 @@ test('A2A compacts completed payloads and keeps exact deduplication, failures st
     await (f.b as any).flushNotifications()
     assert.deepEqual((await f.b.snapshot()).entries.map(e => e.notification), ['sent', 'uncertain', 'pending']); assert.equal(f.notices.length, 1)
     const data = f.storage.get('workspace.a2a:butler')
-    data.entries.push(...Array.from({ length: 101 }, (_, i) => entry('closed-' + i, 'sent', 'TASK_STATE_COMPLETED')))
+    data.entries.push(...Array.from({ length: 25 }, (_, i) => ({
+      ...entry('closed-' + i, 'sent', 'TASK_STATE_COMPLETED'),
+      task: { ...entry('closed-' + i, 'sent', 'TASK_STATE_COMPLETED').task, artifacts: [{ artifactId: 'r-' + i, parts: [{ text: '答复正文-' + i }] }] }
+    })))
     await f.b.handle({ operation: 'save', revision: data.revision, enabled: false, port: 0, url: data.url })
     const retained = (await f.b.snapshot()).entries
-    assert.equal(retained.length, 102)
-    assert.deepEqual(retained.slice(0, 3).map(e => e.id), ['first', 'second', 'closed-1'])
-    assert.equal(retained.at(-1)?.id, 'closed-100')
+    assert.equal(retained.length, butlerHistory + 2)
+    assert.deepEqual(retained.slice(0, 3).map(e => e.id), ['first', 'second', 'closed-9'])
+    assert.equal(retained.at(-1)?.id, 'closed-24')
+    assert.equal(retained.slice(2, -1).every(e => e.task.artifacts === undefined), true)
+    assert.equal(retained.at(-1)?.task.artifacts?.[0].parts[0].text, '答复正文-24')
   } finally { f.b.stop() }
 })
 
@@ -313,4 +325,56 @@ test('A2A rejected storage writes never replace credentials', async () => {
     await assert.rejects(() => f.b.handle({ operation: 'save', revision: data.revision, enabled: false, port: 0, url: data.url, inboundToken: other, outboundToken: token }))
     assert.equal(f.secrets.get('butler:inbound'), token); assert.equal(f.secrets.get('butler:outbound'), other)
   } finally { f.b.stop() }
+})
+
+test('Butler stops idle 3s timer when disabled or settled, merges tick reads, and Connections.list skips secrets', async () => {
+  const storage = new Map<string, any>([
+    ['workspace.connections', { version: 1, entries: [{ id: 'butler', name: 'Hermes', type: 'a2a' }] }],
+    ['workspace.a2a:butler', { version: 1, revision: 0, enabled: false, port: 0, url: 'http://127.0.0.1:9900', entries: [] }]
+  ])
+  const secrets = new Map<string, string>([['butler:inbound', token], ['butler:outbound', other]])
+  let storageReads = 0, secretReads = 0
+  const api = {
+    storage: {
+      get: async (k: string) => { if (k === 'workspace.a2a:butler') storageReads++; return structuredClone(storage.get(k) ?? null) },
+      set: async (k: string, v: any) => { storage.set(k, structuredClone(v)) },
+      delete: async (k: string) => { storage.delete(k) }
+    },
+    secrets: {
+      get: async (k: string) => { secretReads++; return secrets.get(k) ?? null },
+      set: async (k: string, v: string) => { secrets.set(k, v) },
+      delete: async (k: string) => { secrets.delete(k) }
+    }
+  }
+  let mainRunId = 'run_mock'
+  const connections = new Connections(api as any, async () => mainRunId, async () => ({}), () => {},
+    async () => { throw Error('no feishu') }, async () => { throw Error('no feishu') }, async () => {})
+  try {
+    await connections.start()
+    const b = (connections as any).instances.get('butler') as Butler
+    assert.equal((b as any).timer, undefined)
+    secretReads = 0
+    const listed = await connections.list()
+    assert.deepEqual(listed.map(c => [c.id, c.state]), [['butler', 'off']])
+    assert.equal(secretReads, 0)
+    assert.equal((b as any).timer, undefined)
+
+    // Enable without active work: listening starts, timer remains stopped, idle tick reads storage once.
+    const enabled = await connections.handle({ operation: 'save', connectionId: 'butler', name: 'Hermes', revision: 0, enabled: true, port: 0, url: 'http://127.0.0.1:9900' }) as any
+    assert.ok(enabled.a2a.listening)
+    assert.equal((b as any).timer, undefined)
+    storageReads = 0
+    await b.tick()
+    assert.equal(storageReads, 1)
+    assert.equal((b as any).timer, undefined)
+
+    // Inbound message while main is unbound keeps timer active; once main binds and settles, timer stops.
+    mainRunId = ''
+    await rpc(b, 'SendMessage', params('wake-timer', '触发定时器'))
+    assert.ok((b as any).timer)
+    mainRunId = 'run_mock'
+    await b.tick()
+    assert.equal((await b.snapshot()).entries[0].notification, 'sent')
+    assert.equal((b as any).timer, undefined)
+  } finally { connections.stop() }
 })
