@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { createHash } from 'node:crypto';
-import { writeMainRoleCards } from './main-role-card.mjs';
 
 const [operation, argument, flag, taskId, extra] = process.argv.slice(2);
 const sourceList = operation === 'owner-messages';
@@ -72,10 +71,7 @@ if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile || operation =
   }
 } else if (!delegatedFeedback && ['bind', 'submit', 'feedback', 'hide', 'restore', 'delete'].includes(operation)) {
   delete input.caller;
-  if (caller) {
-    input.caller = caller;
-    if (!input.runId) try { const current = currentRun(); if (current.ok && current.result?.run?.id) input.runId = current.result.run.id; } catch { /* Optional display identity must not prevent a project write. */ }
-  }
+  if (caller) input.caller = caller;
 }
 if (leadAction && (!caller || !argument || !flag || extra || (operation === 'lead-handoff') !== !!taskId)) throw new Error('请在收到通知的 Orca 会话中执行原命令，交接说明用引号括起');
 const handlers = {
@@ -186,54 +182,54 @@ try {
     const project = view.project;
     if (project && ['submit', 'feedback', 'message', 'bind', 'project-lead-bind', 'hide', 'restore'].includes(operation)) {
       const { ref, revision, runId } = project;
-      const receipt = { project: { ref, revision, runId }, projectId: ref.id, revision };
+      const receipt = { project: { ref, revision, runId }, projectId: ref?.id ?? view.projectId ?? input.projectId, revision: revision ?? view.revision };
       if (operation === 'message') {
         if (view.nativeMail) receipt.nativeMail = view.nativeMail;
-        if (ownerRelay) receipt.sourceId = `workspace-agent:${createHash('sha256').update(JSON.stringify([ref.id, input.requestId.trim()])).digest('hex')}`;
+        if (ownerRelay) receipt.sourceId = `workspace-agent:${createHash('sha256').update(JSON.stringify([receipt.projectId, input.requestId.trim()])).digest('hex')}`;
         receipt.queued = view.queued ?? false;
         if (view.queued) {
           try {
             const { autoProjectLead } = await import('../../workspace/workspace.mjs');
-            receipt.autoLaunch = autoProjectLead(input.projectId, input.runId);
+            receipt.autoLaunch = await autoProjectLead(input.projectId, input.runId);
           } catch (error) {
-            receipt.autoLaunch = { status: 'not-confirmed', projectName: ref.name, reason: error.message };
+            receipt.autoLaunch = { status: 'not-confirmed', projectName: ref?.name, reason: error.message };
           }
-        } else receipt.autoLaunch = { status: 'already-bound', projectName: ref.name, reason: '项目已绑定主 agent' };
+        }
       } else if (operation !== 'submit' && operation !== 'feedback') {
-        receipt.hidden = !!project.hidden;
-        receipt.bound = !!runId;
-        receipt.session = view.lead?.session;
+        receipt.hidden = view.hidden !== undefined ? !!view.hidden : !!project.hidden;
+        receipt.bound = view.bound !== undefined ? !!view.bound : !!runId;
+        receipt.session = view.session ?? view.lead?.session;
       }
       reply.result.result = receipt;
     } else if (operation === 'links-send') {
-      const peer = view.peers.find(p => p.id === input.id.trim());
-      reply.result.result = { id: input.id, requestId: input.requestId, revision: view.revision, pendingMessages: peer?.pendingMessages ?? null };
+      if (Array.isArray(view.peers)) {
+        const peer = view.peers.find(p => p.id === input.id.trim());
+        reply.result.result = { id: input.id, requestId: input.requestId, revision: view.revision, pendingMessages: peer?.pendingMessages ?? null };
+      }
     } else if (operation === 'feishu-reply') {
-      const delivery = view.deliveries.find(d => d.id === `agent-reply:${input.requestId.trim()}`);
-      reply.result.result = { eventId: input.eventId, requestId: input.requestId, revision: view.revision, state: delivery?.state ?? 'uncertain', error: delivery?.error };
+      if (Array.isArray(view.deliveries)) {
+        const delivery = view.deliveries.find(d => d.id === `agent-reply:${input.requestId.trim()}`);
+        reply.result.result = { eventId: input.eventId, requestId: input.requestId, revision: view.revision, state: delivery?.state ?? 'uncertain', error: delivery?.error };
+      }
     } else if (operation === 'connection-send' || operation === 'connection-reply') {
-      const entry = view.a2a.entries.find(e => operation === 'connection-send'
-        ? e.direction === 'outgoing' && e.id === input.requestId.trim()
-        : e.direction === 'incoming' && e.task.id === input.id.trim() && e.replyId === input.requestId.trim());
-      reply.result.result = { requestId: input.requestId, revision: view.a2a.revision, taskId: entry?.task.id, contextId: entry?.task.contextId,
-        state: entry?.task.status.state ?? 'uncertain', error: entry?.error };
-    } else if (!brief && !readOptions.task && (operation !== 'read' || readOptions.full)) {
-      if (project) {
-        delete project.archive;
-        for (const task of project.tasks ?? []) {
-          for (const item of [...task.acceptance ?? [], ...task.decisions ?? []]) delete item.archivedHistory;
-        }
+      if (Array.isArray(view.a2a?.entries)) {
+        const entry = view.a2a.entries.find(e => operation === 'connection-send'
+          ? e.direction === 'outgoing' && e.id === input.requestId.trim()
+          : e.direction === 'incoming' && e.task.id === input.id.trim() && e.replyId === input.requestId.trim());
+        reply.result.result = { requestId: input.requestId, revision: view.a2a.revision, taskId: entry?.task.id, contextId: entry?.task.contextId,
+          state: entry?.task.status.state ?? 'uncertain', error: entry?.error };
       }
-      if (operation === 'main-bind' && !input.checkOnly && view.runId === input.runId && view.session?.handle === caller) {
-        try { writeMainRoleCards(view.session.path); }
-        catch (error) { view.roleCardWarning = `绑定已成功，角色卡未完整写入：${error.message}。修正后用原请求重试。`; }
-      }
+    } else if (operation === 'main-bind' && !input.checkOnly && view.runId === input.runId && view.session?.handle === caller) {
+      try {
+        const { writeMainRoleCards } = await import('./main-role-card.mjs');
+        writeMainRoleCards(view.session.path);
+      } catch (error) { view.roleCardWarning = `绑定已成功，角色卡未完整写入：${error.message}。修正后用原请求重试。`; }
     }
-    if (operation === 'feedback' && (project || view.state === 'submitted')) {
+    if (operation === 'feedback' && (project || view.state === 'submitted' || (view.projectId !== undefined && view.revision !== undefined))) {
       const receipt = reply.result.result;
       receipt.projectId = input.projectId;
       if (ownerFeedback) receipt.requestId = input.requestId;
-      receipt.items = input.items.map(({ taskId, kind, itemId, itemRevision, result }) => ({
+      receipt.items ??= input.items.map(({ taskId, kind, itemId, itemRevision, result }) => ({
         taskId, kind, itemId, ...(ownerFeedback && { itemRevision }), status: result || (kind === 'decision' ? 'answered' : 'replied')
       }));
     }

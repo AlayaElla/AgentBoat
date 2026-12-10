@@ -1,4 +1,5 @@
-import { activeUserDataPath, clientPath as client, executable as orca, release } from '../coordinator/scripts/orca-cli.mjs';
+import { activeUserDataPath, executable as orca, release } from '../coordinator/scripts/orca-cli.mjs';
+import { installedRequest } from '../coordinator/scripts/cli-bridge.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, realpathSync, appendFileSync, unlinkSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -26,15 +27,16 @@ function call(args, cwd) {
   if (!reply.ok) throw new Error(JSON.stringify(reply.error));
   return reply.result;
 }
-function bridge(operation, input) {
-  const reply = JSON.parse(run(process.execPath, [client, operation, ...(input ? [input] : [])]));
-  if (!reply.ok) throw new Error(JSON.stringify(reply.error));
+async function plugin(name, input) {
+  const reply = await installedRequest(name, input);
+  if (!reply.ok) throw Object.assign(new Error(reply.error?.message || JSON.stringify(reply.error)), reply.error);
   return reply.result.result;
 }
-function plugin(name, input) {
-  const reply = JSON.parse(run(process.execPath, [client, '--workspace-request', name], root, process.env, JSON.stringify(input)));
-  if (!reply.ok) throw new Error(JSON.stringify(reply.error));
-  return reply.result.result;
+async function bridge(operation, input) {
+  if (operation === 'read') return plugin('project.agent.read', { projectId: input, full: false });
+  if (operation === 'main-read') return plugin('workspace.agent', { operation: 'read' });
+  if (operation === 'projects') return plugin('projects.list', null);
+  throw new Error(`未知的桥接操作：${operation}`);
 }
 function text(value, label) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`缺少 ${label}`);
@@ -83,8 +85,8 @@ export function testPath(target) {
   const resolvedRelative = path.relative(sandbox, realpathSync(ancestor));
   if (resolvedRelative.startsWith('..') || path.isAbsolute(resolvedRelative)) throw new Error('测试目录不能通过链接离开 sandbox');
 }
-function project(id) {
-  const { project, lead, runtimeError } = bridge('read', id);
+async function project(id) {
+  const { project, lead, runtimeError } = await bridge('read', id);
   if (runtimeError || !project) throw new Error(runtimeError || '项目已从 Orca 移除');
   if (project.ref?.id !== id || project.ref.hostId !== 'local') throw new Error('只支持 Orca 本机登记的项目，请核对完整编号和主机');
   testPath(project.ref.path);
@@ -106,9 +108,9 @@ function journal(requestId, input) {
 function initIfNeeded() {
   if (!existsSync(path.join(home, 'templates/code.json')) || !existsSync(path.join(home, 'memory/.git/index'))) init();
 }
-function currentWorkspaceMain(runId) {
+async function currentWorkspaceMain(runId) {
   const caller = process.env.ORCA_AGENT_SESSION_ID ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID}` : process.env.ORCA_TERMINAL_HANDLE;
-  const main = bridge('main-read');
+  const main = await bridge('main-read');
   if (main.backup && ['active', 'handoff', 'returning'].includes(main.backup.phase)) main.session = { ...main.session, handle: main.backup.handle };
   if (!caller || !main.runId || main.session?.handle !== caller || (runId !== undefined && runId !== main.runId)) throw new Error('请在已绑定的工作间主 agent 会话中执行');
   return main;
@@ -118,14 +120,14 @@ const pendingSwitch = p => p.pendingLead && p.pendingLead.state !== 'expired' &&
   status: p.pendingLead.state === 'uncertain' ? 'needs-inspection' : 'awaiting-project-binding', projectName: p.ref.name,
   handle: p.pendingLead.target.handle || undefined, reused: true, reason: p.pendingLead.error || '项目正在等待主会话接管'
 });
-function startProjectLead(p, templateId, goal) {
+async function startProjectLead(p, templateId, goal) {
   if (p.runId) return alreadyBound(p);
   const pending = pendingSwitch(p);
   if (pending) return pending;
   initIfNeeded();
   const t = template(templateId), { ref, revision } = p;
   try {
-    const { binding, leadAgents } = plugin('project.lead', { projectId: ref.id, revision, workspace: ref.workspace, mode: 'new', startOnly: true, template: templateId,
+    const { binding, leadAgents } = await plugin('project.lead', { projectId: ref.id, revision, workspace: ref.workspace, mode: 'new', startOnly: true, template: templateId,
       introduction: t.firstMessage, goal: goal || '先开启项目协作，等待具体任务。' });
     if (binding.runId) return alreadyBound(p);
     const takeover = binding.takeover;
@@ -133,25 +135,25 @@ function startProjectLead(p, templateId, goal) {
     return { status: 'awaiting-project-binding', projectName: ref.name, handle: takeover.target.handle, ...leadAgents.primary, reused: false };
   } catch (error) {
     let latest;
-    try { latest = project(ref.id); } catch { throw error; }
+    try { latest = await project(ref.id); } catch { throw error; }
     if (latest.runId) return alreadyBound(latest);
     const pending = pendingSwitch(latest);
     if (pending) return pending;
     throw error;
   }
 }
-export function autoProjectLead(id, runId) {
-  const p = project(id);
+export async function autoProjectLead(id, runId) {
+  const p = await project(id);
   if (p.runId) return alreadyBound(p);
   const pending = pendingSwitch(p);
   if (pending) return pending;
-  const main = currentWorkspaceMain(runId);
+  const main = await currentWorkspaceMain(runId);
   if (!main.session.path || !existsSync(main.session.path)) throw new Error('无法核对工作间主 agent 的目录，请核对当前绑定');
   if (canonical(p.ref.path) === canonical(main.session.path)) throw new Error('这是工作间主 agent 自己的目录，不能自动开项目主会话');
   if (!p.ref.workspace) throw new Error('项目当前没有工作区，请先在 Orca 准备项目工作区');
   return startProjectLead(p, 'code');
 }
-export function create(input) {
+export async function create(input) {
   initIfNeeded();
   const templateId = input.template || 'code', t = template(templateId);
   const destination = path.resolve(text(input.path, '项目完整路径'));
@@ -188,12 +190,12 @@ export function create(input) {
     const repo = call(['repo', 'show', '--repo', `path:${destination}`], destination).repo;
     if (!repo?.id || repo.id !== j.record.registered.repo.id || canonical(repo.path) !== canonical(destination))
       throw new Error('登记目录或仓库编号与原回执不一致');
-    const catalog = bridge('projects');
+    const catalog = await bridge('projects');
     if (catalog.error) throw new Error(catalog.error);
     const refs = catalog.projects.filter(p => p.repoId === repo.id && p.hostId === 'local' && path.relative(destination, p.path) === '');
     if (refs.length !== 1) throw new Error('插件未唯一识别登记项目，请核对 Orca 项目与插件列表');
     const ref = refs[0];
-    const current = project(ref.id);
+    const current = await project(ref.id);
     if (current.ref.repoId !== repo.id || current.ref.workspace !== ref.workspace || canonical(current.ref.path) !== canonical(destination)) throw new Error('项目身份已变化');
     if (j.record.projectId && j.record.projectId !== ref.id) throw new Error('项目编号与原立项记录不一致');
     const roles = Object.fromEntries(Object.entries(t.roles).map(([k, v]) => [k, v.agent]));
@@ -215,13 +217,13 @@ export function create(input) {
     j.update('settings', { projectId: ref.id, error: undefined });
     let latest = current;
     if (!isDeepStrictEqual(current.roles, roles) || !current.leadAgents && templateLeadPreferences(t)) {
-      const settings = plugin('project.settings', { projectId: ref.id, revision: current.revision, roles, ...(current.leadAgents ? {} : { template: templateId }) });
+      const settings = await plugin('project.settings', { projectId: ref.id, revision: current.revision, roles, ...(current.leadAgents ? {} : { template: templateId }) });
       latest = settings.project;
       if (!latest || latest.ref?.id !== ref.id || latest.ref.repoId !== repo.id || latest.ref.workspace !== ref.workspace || canonical(latest.ref.path) !== canonical(destination)) throw new Error('项目身份已变化');
       if (settings.lead?.takeover) latest.pendingLead = settings.lead.takeover;
     }
     j.update('starting');
-    const lead = startProjectLead(latest, templateId, input.goal);
+    const lead = await startProjectLead(latest, templateId, input.goal);
     j.update(lead.status, lead);
     return j.record;
   } catch (error) { j?.update('needs-inspection', { error: error.message }); throw error; }
@@ -249,7 +251,7 @@ if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[
     let result;
     if (command === 'init') result = init();
     else if (command === 'templates') result = readdirSync(path.join(home, 'templates')).filter(f => f.endsWith('.json')).map(f => template(f.slice(0, -5)));
-    else if (['create', 'remember'].includes(command)) result = ({ create, remember })[command](json(argument));
+    else if (['create', 'remember'].includes(command)) result = await ({ create, remember })[command](json(argument));
     else throw new Error('用法：node workspace/workspace.mjs init | templates | create|remember <input.json>');
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {
