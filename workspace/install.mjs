@@ -37,17 +37,38 @@ function pathExecutable(name, args, env, verify, extra = []) {
     } catch {}
   }
 }
+const environmentCache = { node: new Map(), git: new Map() };
+
+export function resetSetupEnvironmentCache() {
+  environmentCache.node.clear();
+  environmentCache.git.clear();
+}
+
+function cachedExecutable(cache, key, probe) {
+  const cached = cache.get(key);
+  if (cached && existsSync(cached)) return cached;
+  const found = probe();
+  if (found) {
+    if (cache.size >= 32) cache.clear();
+    cache.set(key, found);
+  }
+  return found;
+}
+
 function standaloneNode(env) {
   const windows = process.platform === 'win32';
   const programFiles = windows && (envValue(env, 'ProgramFiles') || path.join((envValue(env, 'SystemDrive') || 'C:') + '\\', 'Program Files'));
   const local = windows && (envValue(env, 'LOCALAPPDATA') || path.join(envValue(env, 'USERPROFILE') || os.homedir(), 'AppData', 'Local'));
-  return pathExecutable('node', ['-p', "process.release.name === 'node' && !process.versions.electron ? process.versions.node : ''"], env,
-    output => Number(/^(\d+)\./.exec(output)?.[1]) >= 22, windows ? [path.join(programFiles, 'nodejs'), path.join(local, 'Programs', 'nodejs')] : []);
+  const key = JSON.stringify([envValue(env, 'PATH') || '', ...(windows ? [programFiles, local] : [])]);
+  return cachedExecutable(environmentCache.node, key, () =>
+    pathExecutable('node', ['-p', "process.release.name === 'node' && !process.versions.electron ? process.versions.node : ''"], env,
+      output => Number(/^(\d+)\./.exec(output)?.[1]) >= 22, windows ? [path.join(programFiles, 'nodejs'), path.join(local, 'Programs', 'nodejs')] : []));
 }
 function setupEnvironment(env) {
   const node = standaloneNode(env);
   if (!node) throw Error('找不到可运行的独立 Node.js ≥22。请安装 Node.js 22 或更新版本并加入 PATH，再重启 Orca 或重新打开终端。');
-  if (!pathExecutable('git', ['--version'], env, output => output.startsWith('git version ')))
+  const gitKey = envValue(env, 'PATH') || '';
+  if (!cachedExecutable(environmentCache.git, gitKey, () => pathExecutable('git', ['--version'], env, output => output.startsWith('git version '))))
     throw Error('在 PATH 中找不到可运行的 Git。请安装 Git 并加入 PATH，再重启 Orca 或重新打开终端。');
   return node;
 }

@@ -74,17 +74,18 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     assert.doesNotMatch(redirect.permissionDecisionReason, /dispatch|worker-start/);
     const ordinary = '请继续补上这个设置的保存提示';
     const prompt = { hook_event_name: 'UserPromptSubmit', prompt: ordinary };
-    const codexContext = run('codex_project', prompt).decision.hookSpecificOutput.additionalContext;
-    assert.match(codexContext, /用户原话.*原任务.*submit.*返修沿用原验收编号/);
-    assert.match(codexContext, /无需触发词[\s\S]+submit[\s\S]+run-current 核对 Run run_fixture[\s\S]+read p1/);
-    assert.match(codexContext, /禁用 Computer Use.*按实际差异归并.*后续任务沿用原项.*回复原问题[\s\S]+先读 \$orca-project-coordinator/);
+    assert.equal(run('codex_project', prompt).decision, null);
     assert.equal(run('codex_ordinary', prompt).decision, null);
     assert.equal(run('codex_project', { ...prompt, agent_id: 'worker' }).decision, null);
     const resume = run('codex_project', { hook_event_name: 'SessionStart', source: 'resume' }).decision.hookSpecificOutput.additionalContext;
+    assert.match(resume, /用户原话.*原任务.*submit.*返修沿用原验收编号/);
+    assert.match(resume, /无需触发词[\s\S]+submit[\s\S]+run-current 核对 Run run_fixture[\s\S]+read p1/);
+    assert.match(resume, /禁用 Computer Use.*按实际差异归并.*后续任务沿用原项.*回复原问题[\s\S]+先读 \$orca-project-coordinator/);
     assert.match(resume, /沿用已有 Run[\s\S]+待验收 1 项/);
     const agyContext = (id, invocationNum) => run('10000000-0000-4000-9000-00000000000' + id,
       { invocationNum, lastUserInput: ordinary }, ['--antigravity']).decision.injectSteps?.[0].systemMessage.systemMessage;
-    assert.equal(agyContext(3, 0), codexContext);
+    const firstAgy = agyContext(3, 0);
+    assert.equal(resume, firstAgy + '\n\n当前状态（资料）：\n待验收 1 项');
     assert.equal(agyContext(3, 1), undefined);
     assert.match(agyContext(4, 0), /当前待命/);
     assert.equal(agyContext(5, 0), undefined);

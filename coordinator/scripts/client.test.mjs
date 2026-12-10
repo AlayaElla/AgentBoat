@@ -4,8 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pluginDataPath } from './orca-cli.mjs';
+
+const clientScript = fileURLToPath(new URL('./client.mjs', import.meta.url));
 
 // Run the child against a disposable release endpoint, including operations that consume stdin.
 function writeFixture(file, code) {
@@ -43,7 +45,7 @@ cp.execFileSync = (_exe, args) => {
 const reply = (handler, input) => ({ok:true,input,handler});
 syncBuiltinESMExports();`);
   try {
-    const call = (chat, extra = {}) => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'main-bind', '--check'], {
+    const call = (chat, extra = {}) => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'main-bind', '--check'], {
       encoding: 'utf8', windowsHide: true,
       input: JSON.stringify({runId:'run_self',caller:'forged',currentRunId:'run_forged',token:'test-only'}),
       env: {...process.env, ORCA_AGENT_SESSION_ID:chat ? 'test-chat' : '', ORCA_TERMINAL_HANDLE:'test-terminal', ...extra}, stdio:['pipe','pipe','pipe']
@@ -55,7 +57,7 @@ syncBuiltinESMExports();`);
     }
     assert.throws(() => call(true, {TEST_NO_RUN:'1'}), /没有协调 Run/);
     const projectLead = (command, input) => JSON.parse(execFileSync(process.execPath,
-      ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', command],
+      ['--import', pathToFileURL(fixture).href, clientScript, command],
       { encoding:'utf8', windowsHide:true, input:JSON.stringify(input), env:{ ...process.env, ORCA_AGENT_SESSION_ID:'project-chat' } }));
     const switchInput = { projectId:'p1', revision:2, mode:'new', agent:'codex', runId:'run_forged' };
     assert.deepEqual(projectLead('project-lead-switch', switchInput), { ok:true, handler:'workspace.projectLead', input:{ ...switchInput, runId:'run_self' } });
@@ -66,7 +68,7 @@ syncBuiltinESMExports();`);
       ...bindInput, operation:'bind', caller:'orca_session_id:project-chat', currentRunId:'run_self' } });
     const attachmentId = '24778cb9-0028-4bbd-b12a-90dce6316d51';
     const locate = (...args) => JSON.parse(execFileSync(process.execPath,
-      ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'feedback-file', 'p1', 'task-1', 'page-check', '2', attachmentId, ...args],
+      ['--import', pathToFileURL(fixture).href, clientScript, 'feedback-file', 'p1', 'task-1', 'page-check', '2', attachmentId, ...args],
       { encoding:'utf8', windowsHide:true, env:{ ...process.env, ORCA_AGENT_SESSION_ID:'project-chat' } }));
     const lookup = { ok:true, handler:'project.locateFeedbackFile', input:{ projectId:'p1', taskId:'task-1', itemId:'page-check',
       itemRevision:2, attachmentId, caller:'orca_session_id:project-chat', runId:'run_self' } };
@@ -104,7 +106,7 @@ const reply = (handler, input) => {
   }}}};
 };
 syncBuiltinESMExports();`);
-  const call = (mode = '') => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'reply-decision', 'p1', 'work', 'direction'],
+  const call = (mode = '') => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'reply-decision', 'p1', 'work', 'direction'],
     { encoding:'utf8', windowsHide:true, env:{ ...process.env, ORCA_AGENT_SESSION_ID:'new-lead', TEST_REPLY:mode } });
   try {
     const receipt = JSON.parse(call());
@@ -136,7 +138,7 @@ cp.execFileSync = (_exe, args) => {
 const reply = () => process.env.TEST_ROLE_REJECT ? {ok:false,error:{message:'rejected'}} : {ok:true,result:{result:{runId:'run_self',session:{path: process.env.TEST_ROLE_DIRECTORY, handle:process.env.TEST_ROLE_HANDLE}}}};
 syncBuiltinESMExports();`);
   const call = (directory, command = 'main-bind', check = false, env = {}) => JSON.parse(execFileSync(process.execPath,
-    ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', command, ...(check ? ['--check'] : [])], {
+    ['--import', pathToFileURL(fixture).href, clientScript, command, ...(check ? ['--check'] : [])], {
       encoding: 'utf8', windowsHide: true, input: JSON.stringify({runId:'run_self',token:'fixture',path:dir}),
       env: {...process.env, ORCA_AGENT_SESSION_ID:'test-chat', TEST_ROLE_HANDLE:'orca_session_id:test-chat', TEST_ROLE_DIRECTORY: directory, ...env}
     }));
@@ -187,36 +189,36 @@ test('connection and link CLI take message JSON from stdin', () => {
   try {
     for (const operation of ['read', 'check', 'send', 'reply']) {
       const input = {name:'Hermes',runId:'mock-main',requestId:'mock-request',contextId:'mock-context',id:'mock-task',text:'模拟日常消息'};
-      const value = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'connection-'+operation, 'Hermes'], {encoding:'utf8',windowsHide:true,input:JSON.stringify(input)}));
+      const value = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'connection-'+operation, 'Hermes'], {encoding:'utf8',windowsHide:true,input:JSON.stringify(input)}));
       assert.equal(value.handler, 'workspace.connections');
       assert.deepEqual(value.input, ['read','check'].includes(operation) ? {operation,name:'Hermes'} : {...input,operation});
     }
     for (const message of [{ text: '模拟主 agent 消息' }, { files: [path.join(dir, 'fixture.png')] }]) {
       const input = { id: 'local-connection', runId: 'mock-main', requestId: 'mock-message', ...message };
-      const value = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'links-send'], { encoding: 'utf8', windowsHide: true, input: JSON.stringify(input) }));
+      const value = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'links-send'], { encoding: 'utf8', windowsHide: true, input: JSON.stringify(input) }));
       assert.deepEqual(value, { ok:true, handler: 'workspace.links', input: { ...input, operation: 'send' } });
     }
     const input = { id:'peer', projectId:'p1', revision:0, requestId:'discard', items:[{taskId:'t',kind:'decision',itemId:'d',result:'discarded'}] };
     const inputFile = path.join(dir, 'feedback.json');
     writeFileSync(inputFile, JSON.stringify(input));
-    const value = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'feedback', inputFile], {encoding:'utf8',windowsHide:true}));
+    const value = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'feedback', inputFile], {encoding:'utf8',windowsHide:true}));
     assert.deepEqual(value, {ok:true,handler:'workspace.linkFeedback', input});
   } finally { rmSync(dir, {recursive:true,force:true}); }
 });
 
-test('project writes attach the local caller and current Run as optional display metadata', () => {
+test('project writes attach the local caller without spawning orca run-current', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'project-caller-client-')), fixture = path.join(dir, 'orca-fixture.mjs'), inputFile = path.join(dir, 'input.json');
   writeFixture(fixture, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
-cp.execFileSync=(_exe,args)=>{if(args[0]==='orchestration'){if(args.includes('--from'))throw Error('wrong identity');if(process.env.TEST_NO_RUN)throw Error('Run unavailable');return JSON.stringify({ok:true,result:{run:{id:'run_current'}}});}throw Error('Unexpected command');};syncBuiltinESMExports();
+cp.execFileSync=()=>{throw Error('ordinary project writes must not spawn orca');};syncBuiltinESMExports();
 const reply = (name, input) => ({ok:true,result:{ok:false},input});`);
   try {
-    for (const operation of ['bind', 'submit', 'feedback', 'hide', 'restore', 'delete']) for (const mode of ['chat', 'terminal', 'none', 'no-run']) {
+    for (const operation of ['bind', 'submit', 'feedback', 'hide', 'restore', 'delete']) for (const mode of ['chat', 'terminal', 'none']) {
       const input = {projectId:'p1',revision:0,requestId:'r',caller:'forged',...(operation==='bind'?{runId:'run_bound'}:{}),
         ...(operation==='feedback'?{items:[{taskId:'t',kind:'decision',itemId:'d',result:'discarded',note:'用户原话'},{taskId:'t',kind:'blocked',itemId:'t',itemRevision:0,note:'已经做好了'}]}:{})};
       writeFileSync(inputFile, JSON.stringify(input));
-      const reply = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', operation, inputFile], {encoding:'utf8',windowsHide:true,env:{...process.env,ORCA_AGENT_SESSION_ID:mode==='chat'||mode==='no-run'?'claude_self':'',ORCA_TERMINAL_HANDLE:mode==='terminal'?'terminal-self':'',TEST_NO_RUN:mode==='no-run'?'1':''}}));
+      const reply = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, operation, inputFile], {encoding:'utf8',windowsHide:true,env:{...process.env,ORCA_AGENT_SESSION_ID:mode==='chat'?'claude_self':'',ORCA_TERMINAL_HANDLE:mode==='terminal'?'terminal-self':''}}));
       assert.equal(reply.input.caller, mode==='none'?undefined:mode==='terminal'?'terminal-self':'orca_session_id:claude_self');
-      assert.equal(reply.input.runId, operation==='bind'?'run_bound':mode==='none'||mode==='no-run'?undefined:'run_current');
+      assert.equal(reply.input.runId, operation==='bind'?'run_bound':undefined);
       if (operation === 'feedback') assert.deepEqual(reply.input.items, input.items);
     }
   } finally { rmSync(dir, {recursive:true,force:true}); }
@@ -242,7 +244,7 @@ test('submit emits the hook receipt only for the exact saved write and preserves
   const submittedAt = '2026-12-03T02:03:04.000Z', executions = [{ runId: 'run_self', taskId: 'orca-task', dispatchId: 'ctx_task', agent: 'codex' }];
   writeFileSync(input, JSON.stringify({ projectId: 'p1', revision: 1, runId: 'run_self', requestId: 'one', task: { id: 't1', phase: 'ready', submittedAt, executions } }));
   try {
-    const call = (unmatched, archived = false, mode = '') => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'submit', input], {
+    const call = (unmatched, archived = false, mode = '') => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'submit', input], {
       encoding: 'utf8', windowsHide: true, stdio: ['ignore','pipe','pipe'], env: { ...process.env, TEST_UNMATCHED: unmatched ? '1' : '', TEST_ARCHIVED: archived ? '1' : '', TEST_RECEIPT: mode }
     });
     const raw = call(false), reply = JSON.parse(raw);
@@ -263,9 +265,9 @@ test('brief and single-task reads preserve the bridge envelope and omit unrelate
   const dir = mkdtempSync(path.join(os.tmpdir(), 'compact-client-')), fixture = path.join(dir, 'orca-fixture.mjs');
   writeFixture(fixture, `import {projectRead, taskRead, briefOverview} from ${JSON.stringify(new URL('../src/cli-projection.mjs', import.meta.url).href)};
 const ref={id:'p1',name:'示例',path:'/private/path',repoId:'repo',hostId:'local',workspace:'id:workspace'}, counts={working:2};
-const hidden='history-marker', backup={phase:'taking'};
-const project={ref, revision:3, runId:'run_project',roles:{design:'codex',code:'codex',review:'codex'},leadAgents:{primary:{agent:'codex'},backup:null},archive:{id:hidden}, backup, requests:[], deliveries:[{state:'sent',body:'live'}],
-  tasks:[{id:'t1',title:'一',phase:'ready',updatedAt:'today',decisions:[{id:'d',artifactIds:['5'],history:['current'],archivedHistory:12},{id:'closed',answer:null,artifactIds:['2']}],
+const backup={phase:'taking'};
+const project={ref, revision:3, runId:'run_project',roles:{design:'codex',code:'codex',review:'codex'},leadAgents:{primary:{agent:'codex'},backup:null}, backup, requests:[], deliveries:[{state:'sent',body:'live'}],
+  tasks:[{id:'t1',title:'一',phase:'ready',updatedAt:'today',decisions:[{id:'d',artifactIds:['5'],history:['current']},{id:'closed',answer:null,artifactIds:['2']}],
     acceptance:[{id:'a',status:'pending',artifactIds:['1']},{id:'old',status:'discarded',artifactIds:['2']},{id:'done',status:'passed',artifactIds:['8']}],
     artifacts:['页面','旧文档','说明','图标','页面','页面','参考图','参考图'].map((label,i)=>({id:String(i+1),label,...(i===7&&{expired:true})})),executions:[1,2,3,4]},
     {id:'t2',title:'二',phase:'working',acceptance:[],decisions:[],artifacts:[],executions:[]}],
@@ -281,7 +283,7 @@ return task?{ok:true,id:'fixture',result:{result:taskRead(project,task,input.ful
 if(name==='project.agent.read' && !input.full) return {ok:true,id:'fixture',result:{result:projectRead(project,{backup})}};
 return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview:name==='workspace.agent'?overview.workspace:name==='project.lead'?{binding:{backup}}:{project,lead:{backup},...(archived?{task:{...project.tasks[0],id:'old',goal:'archived-body'},archiveStatus:'已归档'}:{})}}};};
 `);
-  const call = (...args) => JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', ...args],
+  const call = (...args) => JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, ...args],
     { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
   try {
     assert.deepEqual(call('overview', '--brief'), { ok: true, id: 'fixture', result: { result: {
@@ -313,10 +315,9 @@ return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview
     }
     for (const args of [['overview'], ['overview','--brief'], ['read','p1'], ['read','p1','--full'], ['main-read'], ['project-lead','p1']]) {
       const output = JSON.stringify(call(...args));
-      assert.doesNotMatch(output, /history-marker|archived-body|archivedHistory/);
+      assert.doesNotMatch(output, /archived-body/);
     }
     const read = call('read','p1','--full').result.result;
-    assert.equal(read.project.archive, undefined);
     for (const binding of [read.project, read.lead, summary.lead, call('overview').result.result.workspace,
       call('main-read').result.result, call('project-lead','p1').result.result.binding]) {
       assert.deepEqual(binding.backup, {phase:'taking'});
@@ -335,7 +336,7 @@ const reply = () => JSON.parse(process.env.TEST_RECEIPT);
 syncBuiltinESMExports();`);
   const call = (command, view, input, stdin = false) => {
     writeFileSync(file, JSON.stringify(input));
-    const raw = execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', command, ...(stdin ? [] : [file])], {
+    const raw = execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, command, ...(stdin ? [] : [file])], {
       encoding: 'utf8', windowsHide: true, input: JSON.stringify(input),
       env: { ...process.env, ORCA_AGENT_SESSION_ID: 'test', TEST_RECEIPT: JSON.stringify({ ok: true, result: { result: view } }) }
     });
@@ -364,7 +365,7 @@ syncBuiltinESMExports();`);
     const message = call('message', view, request);
     assert.equal(message.revision, 3);
     assert.equal(message.queued, false);
-    assert.equal(message.autoLaunch.status, 'already-bound');
+    assert.equal(message.autoLaunch, undefined);
     assert.deepEqual(call('links-send', { revision: 3, peers: [{ id: 'private-marker' }, { id: 'peer', pendingMessages: 0 }] },
       { id: 'peer', requestId: 'req' }, true), { id: 'peer', requestId: 'req', revision: 3, pendingMessages: 0 });
     const mailbox = { revision: 4, inbox: ['private-marker'], deliveries: [{ id: 'other', state: 'sent' }, { id: 'agent-reply:req', state: 'uncertain' }] };
@@ -375,6 +376,21 @@ syncBuiltinESMExports();`);
       assert.deepEqual(call(op, { a2a }, { requestId: 'req', id: 'in' }, true),
         { revision: 6, requestId: 'req', taskId: op === 'connection-send' ? 't' : 'in', contextId: 'c', state: 'TASK_STATE_COMPLETED' });
     }
+    // Compact receipts returned directly by the Worker pass through without requiring full snapshots.
+    assert.deepEqual(call('bind', { projectId: 'p1', revision: 3, bound: true, hidden: false, session }, request),
+      { projectId: 'p1', revision: 3, bound: true, hidden: false, session });
+    assert.deepEqual(call('hide', { projectId: 'p1', revision: 4, bound: true, hidden: true }, request),
+      { projectId: 'p1', revision: 4, bound: true, hidden: true });
+    assert.deepEqual(call('feedback', { projectId: 'p1', revision: 4 }, { ...request, items }),
+      { projectId: 'p1', revision: 4, items: statuses });
+    assert.deepEqual(call('links-send', { id: 'peer', requestId: 'req', revision: 3, pendingMessages: 0 }, { id: 'peer', requestId: 'req' }, true),
+      { id: 'peer', requestId: 'req', revision: 3, pendingMessages: 0 });
+    assert.deepEqual(call('feishu-reply', { eventId: 'event', requestId: 'req', revision: 4, state: 'sent' }, { eventId: 'event', requestId: 'req' }),
+      { eventId: 'event', requestId: 'req', revision: 4, state: 'sent' });
+    for (const op of ['connection-send', 'connection-reply']) {
+      const compact = { requestId: 'req', revision: 6, taskId: 't', contextId: 'c', state: 'TASK_STATE_COMPLETED' };
+      assert.deepEqual(call(op, compact, { requestId: 'req', id: 'in' }, true), compact);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -382,7 +398,7 @@ test('the bridge explains approval and reload errors while keeping unrelated val
   const dir = mkdtempSync(path.join(os.tmpdir(), 'client-reload-'));
   const fixture = path.join(dir, 'orca-fixture.mjs');
   writeFixture(fixture, 'const reply = () => JSON.parse(process.env.FIXTURE_REPLY);');
-  const run = error => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, 'scripts/client.mjs', 'overview'],
+  const run = error => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'overview'],
     { encoding: 'utf8', windowsHide: true, stdio: ['ignore','pipe','pipe'], env: { ...process.env, FIXTURE_REPLY: JSON.stringify({ok:false,error}) } });
   try {
     for (const error of [

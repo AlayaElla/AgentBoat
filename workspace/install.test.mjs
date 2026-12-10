@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import cp, { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, cpSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { applySetup, previewSetup, refreshInstalledSkills, skillTargets, validateCodexHome } from './install.mjs';
+import { applySetup, previewSetup, refreshInstalledSkills, resetSetupEnvironmentCache, skillTargets, validateCodexHome } from './install.mjs';
 import { installationRoot } from '../coordinator/scripts/orca-cli.mjs';
 
 const options = (home, codexHome = path.join(home, '.codex')) => ({ home, env: { ...process.env, CODEX_HOME: codexHome } });
@@ -278,6 +278,33 @@ test('Node diagnosis and a fresh preview stay read-only', t => {
     const definition = JSON.parse(readFileSync(path.join(home, '.claude/settings.json'), 'utf8'));
     assert.equal(definition.hooks.Stop[0].hooks[0].command, node);
   }
+});
+
+test('setupEnvironment caches positive node and git probes per environment and supports reset', t => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'agentboat-env-cache-'));
+  t.after(() => { resetSetupEnvironmentCache(); rmSync(home, { recursive: true, force: true }); });
+  resetSetupEnvironmentCache();
+  const config = options(home, path.join(home, '.codex'));
+  const realExec = cp.execFileSync;
+  const probes = [];
+  const spy = t.mock.method(cp, 'execFileSync', (file, args, opts) => {
+    probes.push(path.basename(file).toLowerCase());
+    return realExec(file, args, opts);
+  });
+  syncBuiltinESMExports();
+  try {
+    const first = previewSetup(config);
+    assert.equal(first.error, undefined);
+    const initialCount = probes.length;
+    assert.ok(initialCount >= 2, 'initial preview should probe node and git');
+    const second = previewSetup(config);
+    assert.equal(second.confirmation, first.confirmation);
+    assert.equal(probes.length, initialCount, 'repeated preview with same env should hit cache');
+    resetSetupEnvironmentCache();
+    const third = previewSetup(config);
+    assert.equal(third.confirmation, first.confirmation);
+    assert.ok(probes.length > initialCount, 'resetSetupEnvironmentCache should force fresh probes');
+  } finally { spy.mock.restore(); syncBuiltinESMExports(); }
 });
 
 test('custom CODEX_HOME accepts only complete Windows or POSIX paths before preview', t => {

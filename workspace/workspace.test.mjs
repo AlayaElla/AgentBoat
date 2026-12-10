@@ -132,10 +132,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 const real = cp.execFileSync;
 cp.execFileSync = (executable, args, options) => {
-  if (executable === process.execPath || executable === 'git') {
-    if (args[1] === 'read' && args.includes('--full')) throw Error('workspace must use the short project read');
-    return real(executable, args, options);
-  }
+  if (executable === process.execPath) throw Error('Unexpected nested node process: ' + args.join(' '));
+  if (executable === 'git') return real(executable, args, options);
   if (executable !== 't39-fake-orca') throw Error('Unexpected command ' + executable);
   appendFileSync(process.env.T39_LOG, JSON.stringify(args) + '\\n');
   const s = JSON.parse(readFileSync(process.env.T39_STATE));
@@ -244,14 +242,15 @@ test('auto launch verifies the main binding, project identity, local directory a
   const withState = async (requestId, change, reason) => {
     const s = structuredClone(f.state); change(s); f.set(s);
     const result = await f.message(requestId);
-    assert.match(result.autoLaunch.reason, reason);
-    if (!s.project.runId) assert.equal(result.queued, '项目还没有主会话，已排队');
+    if (reason) assert.match(result.autoLaunch.reason, reason);
+    else assert.equal(result.autoLaunch, undefined);
+    assert.equal(result.queued, s.project.runId ? false : '项目还没有主会话，已排队');
   };
   await withState('own', s => { s.main.session.path = f.projectDir; }, /自己的目录/);
   await withState('wrong-main', s => { s.main.session.handle = 'orca_session_id:another-main'; }, /已绑定的工作间主 agent/);
   await withState('wrong-id', s => { s.ref.id = 'other'; }, /完整编号/);
   await withState('remote', s => { s.ref.hostId = 'ssh:remote'; }, /本机登记/);
-  await withState('bound', s => { s.project.runId = 'run_project'; }, /已绑定/);
+  await withState('bound', s => { s.project.runId = 'run_project'; }, null);
   await withState('missing-workspace', s => { s.ref.workspace = ''; }, /当前没有工作区/);
   assert.equal(f.calls().some(args => args[0] === 'agent'), false);
 });

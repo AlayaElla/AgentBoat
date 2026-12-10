@@ -370,8 +370,6 @@ async function run() {
   }
   if (input.hook_event_name === 'SessionStart')
     return { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: await context(role) } };
-  if (codex && input.hook_event_name === 'UserPromptSubmit' && role.role === 'project-lead')
-    return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: await context(role, false) } };
   if (input.hook_event_name === 'Stop' && role.role === 'project-lead' && !role.standby) {
     const reason = await stopBlocker(input, role, codex);
     if (reason) return { decision: 'block', reason };
