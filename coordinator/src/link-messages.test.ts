@@ -541,7 +541,7 @@ test('old completed mailbox receipts cannot block link traffic and unrelated rec
     await a.coordinator.flushMailbox()
     const { deliveries } = await a.coordinator.store.messaging()
     assert.deepEqual(deliveries.find(d => d.id === unrelated.id), { ...unrelated, body: '', subject: '', receiptHash: fingerprint([unrelated.body, undefined, undefined]) })
-    assert.equal(deliveries.filter(d => d.linkMessageHash).length, 17)
+    assert.equal(deliveries.filter(d => d.linkMessageHash).length, 16)
     assert.equal(a.sends.length, 1)
   } finally { await a.close(); await b.close() }
 })

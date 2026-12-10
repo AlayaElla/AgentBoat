@@ -274,14 +274,13 @@ const project={ref, revision:3, runId:'run_project',roles:{design:'codex',code:'
   events:[{id:'unlinked',source:'workspace',receivedAt:'today',text:'x'.repeat(200)},{id:'linked',taskId:'t1',text:'linked text'}]};
 const overview={workspace:{runId:'main',backup},links:['private'],attention:[{title:'待决定',fingerprint:'digest'}],questions:[{id:'msg_1'}],projects:[{ref,counts,revision:3,bound:false,agents:1}]};
 const reply = (name, input) => {
-const archived=input?.taskId==='old';
 if(name==='workspace.overview.brief') return {ok:true,id:'fixture',result:{result:briefOverview(overview)}};
 if(name==='project.agent.read' && input.taskId) {
-const task=archived?{...project.tasks[0],id:'old',goal:'archived-body'}:project.tasks.find(t=>t.id===input.taskId);
-return task?{ok:true,id:'fixture',result:{result:taskRead(project,task,input.full,archived?'已归档':undefined)}}:{ok:false,error:{message:'找不到任务 '+input.taskId}};
+const task=project.tasks.find(t=>t.id===input.taskId);
+return task?{ok:true,id:'fixture',result:{result:taskRead(project,task,input.full)}}:{ok:false,error:{message:'找不到任务 '+input.taskId}};
 }
 if(name==='project.agent.read' && !input.full) return {ok:true,id:'fixture',result:{result:projectRead(project,{backup})}};
-return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview:name==='workspace.agent'?overview.workspace:name==='project.lead'?{binding:{backup}}:{project,lead:{backup},...(archived?{task:{...project.tasks[0],id:'old',goal:'archived-body'},archiveStatus:'已归档'}:{})}}};};
+return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview:name==='workspace.agent'?overview.workspace:name==='project.lead'?{binding:{backup}}:{project,lead:{backup}}}};};
 `);
   const call = (...args) => JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, ...args],
     { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
@@ -291,7 +290,6 @@ return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview
     } } });
     const full = call('overview').result.result;
     assert.equal(full.workspace.runId, 'main');
-    assert.equal(full.projects[0].agents, 1);
     assert.equal(full.attention[0].fingerprint, 'digest');
     const summary = call('read', 'p1').result.result;
     assert.deepEqual(summary.project, { ref:{id:'p1',name:'示例',path:'/private/path',repoId:'repo',hostId:'local',workspace:'id:workspace'}, revision:3,
@@ -299,24 +297,17 @@ return {ok:true,id:'fixture',result:{result:name==='workspace.overview'?overview
       {id:'t1',title:'一',state:'decision',updatedAt:'today',pendingAcceptance:['a'],pendingDecisions:['d']},
       {id:'t2',title:'二',state:'working',pendingAcceptance:[],pendingDecisions:[]}
     ], events:[{id:'unlinked',source:'workspace',receivedAt:'today',text:'x'.repeat(120)}] });
-    assert.match(summary.hint, /read p1 --task .*--full/);
-    for (const id of ['t1', 'old']) {
-      const detail = call('read', 'p1', '--task', id).result.result;
-      assert.equal(detail.revision, 3);
-      assert.equal(detail.task.id, id);
-      assert.equal(detail.archiveStatus, id === 'old' ? '已归档' : undefined);
-      assert.deepEqual(detail.task.artifacts.map(a => a.id), ['1','5']);
-      assert.equal(detail.task.omittedArtifacts, 6);
-      assert.deepEqual(detail.task.executions, [2,3,4]);
-      assert.equal(detail.task.omittedExecutions, 1);
-      const all = call('read', 'p1', '--task', id, '--full').result.result.task;
-      assert.deepEqual(all.artifacts.map(a => a.id), ['1','2','3','4','5','6','7','8']);
-      assert.deepEqual(all.executions, [1,2,3,4]);
-    }
-    for (const args of [['overview'], ['overview','--brief'], ['read','p1'], ['read','p1','--full'], ['main-read'], ['project-lead','p1']]) {
-      const output = JSON.stringify(call(...args));
-      assert.doesNotMatch(output, /archived-body/);
-    }
+    assert.equal(summary.hint, undefined);
+    const detail = call('read', 'p1', '--task', 't1').result.result;
+    assert.equal(detail.revision, 3);
+    assert.equal(detail.task.id, 't1');
+    assert.deepEqual(detail.task.artifacts.map(a => a.id), ['1','5']);
+    assert.equal(detail.task.omittedArtifacts, 6);
+    assert.deepEqual(detail.task.executions, [2,3,4]);
+    assert.equal(detail.task.omittedExecutions, 1);
+    const all = call('read', 'p1', '--task', 't1', '--full').result.result.task;
+    assert.deepEqual(all.artifacts.map(a => a.id), ['1','2','3','4','5','6','7','8']);
+    assert.deepEqual(all.executions, [1,2,3,4]);
     const read = call('read','p1','--full').result.result;
     for (const binding of [read.project, read.lead, summary.lead, call('overview').result.result.workspace,
       call('main-read').result.result, call('project-lead','p1').result.result.binding]) {

@@ -324,9 +324,11 @@ export class ProjectStore {
         d.body = ''; d.subject = ''; delete d.error
       }
       m.inbox = retainRecent(m.inbox, finished, 16)
-      // Retained inbox rows still need their routing and reply receipts.
+      // Retained inbox rows still need their routing and reply receipts; keep link-message traffic isolated from unrelated receipts.
       const pinned = new Set(m.inbox.flatMap(entry => [entry.event.id, replyFor(entry)?.id]))
-      m.deliveries = retainRecent(m.deliveries, sent, 16, d => pinned.has(d.id))
+      const sentLink = sent.filter(d => d.linkMessageHash)
+      const sentOther = sent.filter(d => !d.linkMessageHash)
+      m.deliveries = retainRecent(retainRecent(m.deliveries, sentLink, 16, d => pinned.has(d.id)), sentOther, 16, d => pinned.has(d.id))
       if (Buffer.byteLength(JSON.stringify(m)) > 200_000) fail('工作间消息记录已达容量上限；原记录已保留')
       await this.storage.set('workspace.messaging', m as any)
       return m

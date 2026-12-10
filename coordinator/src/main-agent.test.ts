@@ -371,7 +371,7 @@ for (const mode of ['existing', 'new'] as const) test(`main takeover ${mode}: ta
     assert.ok(prompts[0].endsWith(roleReminder.workspace))
     assert.match(prompts[0], /先读 \$agentboat-workspace.*client\.mjs message.*项目主会话组织执行/)
     const skill = readFileSync(path.resolve(path.dirname(script), '../../workspace/skill/agentboat-workspace/SKILL.md'), 'utf8')
-    assert.match(skill, /核对项目 ID、完整路径、repoId 和 hostId.*client\.mjs message.*小拾检索.*项目主会话组织/)
+    assert.match(skill, /核对 ID\/路径\/repoId\/hostId.*client\.mjs message.*小拾检索.*项目主会话组织/)
     assert.equal(JSON.stringify(switching).includes('tokenHash'), false)
     const current = () => worker.request('workspace.agent', { operation: 'read' })
     await assert.rejects(() => worker.request('workspace.agent', { ...bind, revision: switching.revision, token: 'wrong' }))

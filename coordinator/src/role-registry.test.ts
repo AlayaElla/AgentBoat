@@ -17,18 +17,18 @@ test('compact prompts point to role skills and retain handoff, feedback and acce
   assert.equal(projectDeliveryBody(original), original + '\n\n' + roleReminder.project)
   const workspace = readFileSync(path.resolve(__dirname, '../../workspace/skill/agentboat-workspace/SKILL.md'), 'utf8')
   const project = readFileSync(path.resolve(__dirname, '../skill/orca-project-coordinator/SKILL.md'), 'utf8')
-  assert.match(workspace, /原项目 Run.*worker-start.*自己的 Run/)
+  assert.match(workspace, /工作间 Run 用 `worker-start`/)
   assert.match(workspace, /sourceId.*nativeMail\.messageId.*原请求.*原 Run/)
-  assert.match(workspace, /已有目录.*原文件和 skill 保留.*read.*核对 Run/)
+  assert.match(workspace, /已有目录留文件与 skill.*read.*核 Run/)
   assert.match(project, /先读项目 skills.*他人改动/)
-  assert.match(project, /worker-feedback.*转达原话.*原验收版本和范围再返修/)
-  assert.match(project, /executions.*runId.*taskId.*dispatchId.*agent.*本次确认.*更新进度省略/)
-  assert.match(project, /changes_requested.*ownerSource[\s\S]+原验收编号交新版/)
-  assert.match(project, /paused.*原任务、事项编号[\s\S]+reply-decision/)
+  assert.match(project, /worker-feedback.*转原话.*确认原版本与范围再返修/)
+  assert.match(project, /executions.*runId.*taskId.*dispatchId.*agent.*纯进度省略/)
+  assert.match(project, /changes_requested.*ownerSource[\s\S]+再派返修/)
+  assert.match(project, /paused.*原项与继续条件[\s\S]+reply-decision/)
   assert.match(project, /artifactIds[\s\S]+\.agentboat\/skill-reviews.json/)
-  const brief = /这条短提示：「(.+)」/.exec(project)![1]
-  assert.ok(brief.length < 170)
-  assert.match(brief, /\$orca-project-coordinator.*「执行者」.*禁用 Computer Use.*实际差异.*原问题答复/)
+  const brief = /短提示：「(.+)」/.exec(project)![1]
+  assert.ok(brief.length < 100)
+  assert.match(brief, /\$orca-project-coordinator「执行者」节.*禁桌面\/键鼠操控.*业务决定与用户直接反馈交主会话/)
 })
 
 test('role registry mirrors active bindings, replaces old roles and drops deleted projects', async () => {

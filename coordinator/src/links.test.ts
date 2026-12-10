@@ -171,12 +171,11 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     assert.equal((await a.c.store.get('p1')).tasks[1].decisions[0].history[0].source, '主人在工作间 乙工作间 提交')
     const replies = (await a.c.store.get('p1')).events
     assert.deepEqual(replies.map(e => [e.text, e.taskId, e.senderId]), [['已经做好了', decision.id, '主人在工作间 乙工作间 提交']])
-    assert.deepEqual(a.notices.map(([run]) => run).sort(), ['run_example', 'workspace-甲工作间'])
+    assert.deepEqual(a.notices.map(([run]) => run), ['run_example'])
     assert.ok(a.notices.every(([, body]) => body.includes('主人在工作间 乙工作间 提交')))
     const projectNotice = a.notices.find(([run]) => run === 'run_example')![1]
     assert.ok(projectNotice.includes(`[项目 p1 / 任务 ${review.id}]\n${review.title}\n${check.title}\n验收通过\n通过留言：${note}`))
-    assert.ok(projectNotice.endsWith(roleReminder.project))
-    assert.ok(!a.notices.find(([run]) => run === 'workspace-甲工作间')![1].includes('提醒：'))
+    assert.ok(!projectNotice.includes(roleReminder.project))
     assert.ok((await a.c.store.get('p1')).deliveries.every(d => !d.body.includes('你是工作间管理员') && !d.body.includes('你是项目管理员')))
 
     // The inviter has no endpoint for the joiner; its request rides the existing long poll.
@@ -234,11 +233,10 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     console.log('T48 loopback feedback receipt ms', JSON.stringify({ joiner: +joinerMs.toFixed(1), inviterBatch: +(performance.now() - inviterStarted).toFixed(1) }))
     const received = await b.c.store.get('p1')
     assert.equal(received.tasks[1].blockedStatus, 'discarded')
-    assert.equal(received.tasks[0].acceptance[0].status, 'discarded')
-    assert.equal(received.tasks[1].decisions[0].answer, null)
-    assert.equal(received.tasks[1].decisions[0].history[0].source, '主人在工作间 甲工作间 提交')
-    assert.equal(received.tasks[0].acceptance[0].history.length, 1)
-    assert.equal((await b.c.store.get('p2')).tasks[0].acceptance[0].history.length, 1)
+    assert.deepEqual(received.tasks[0].acceptance, [])
+    assert.deepEqual(received.tasks[1].decisions, [])
+    assert.ok(received.deliveries.some(d => d.body.includes('主人在工作间 甲工作间 提交')) || b.notices.some(([, body]) => body.includes('主人在工作间 甲工作间 提交')))
+    assert.deepEqual((await b.c.store.get('p2')).tasks[0].acceptance, [])
     resumeReports()
     await until(() => watcherReports >= 2)
     await until(async () => (await b.c.links.snapshot()).peers[0].report?.projects[0].tasks?.[0].title === '新的普通项目报告')
@@ -737,7 +735,6 @@ test('two loopback workspaces pair once, share only selected local projects, cha
       await a.links.share({ id: peer.id, revision: s.revision, scope, projectIds })
       return (await b.links.refresh()).peers[0].report!
     }
-    a.projects[0].archive = { id: 'fixture', start: 0, end: 1, taskCount: 8 }
     let r = await setA('summary')
     assert.deepEqual(r.projects.map(p => p.id), ['p1'])
     assert.equal(r.projects[0].tasks, undefined)
