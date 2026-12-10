@@ -68,27 +68,34 @@ test('workspace messages reach main once and agent replies return to the origina
   await f.worker.deactivate()
 })
 
-test('reminders go directly to Feishu with options and review steps even without a main agent', async () => {
+test('reminders go directly to Feishu with options and review steps without attaching artifacts to blocked or completed notices', async () => {
   const f = await fixture(false)
-  await f.submit({ id: 'choose', title: '选择方向', goal: '确认方向', phase: 'blocked', decisions: [{ id: 'style', question: '选哪个？', options: ['浅色', '深色'] }] }, 'decision')
+  const img = { id: 'img-1', label: '截图', version: 'v1', url: 'https://example.com/a.png' }
+  const expiredImg = { id: 'img-exp', label: '过期图', version: 'v0', url: 'https://example.com/old.png' }
+  await f.submit({ id: 'choose', title: '选择方向', goal: '确认方向', phase: 'blocked', artifacts: [img, expiredImg], decisions: [{ id: 'style', question: '选哪个？', options: ['浅色', '深色'] }] }, 'decision')
   await f.submit(deliverable, 'review')
-  await f.submit({ id: 'done', title: '已完成', goal: '完成', phase: 'completed' }, 'done')
+  await f.submit({ id: 'done', title: '已完成', goal: '完成', phase: 'completed', artifacts: [img] }, 'done')
   assert.equal(f.mainSends.length, 0)
   assert.equal(f.sends.length, 4)
   assert.ok(f.sends.some(d => d.body.includes('1. 浅色\n2. 深色')))
   assert.ok(f.sends.some(d => d.body.includes(deliverable.acceptance[0].details) && d.external?.target?.itemRevision === 1))
+  // Blocked and completed Feishu notices must not attach task artifacts or upload images.
+  const nonTarget = f.sends.filter(d => !d.external?.target)
+  assert.equal(nonTarget.length, 2)
+  assert.ok(nonTarget.every(d => (d.external?.artifacts ?? []).length === 0))
   const count = f.sends.length
   await f.submit(deliverable, 'same'); await f.coordinator.start(); await f.coordinator.flush('p1')
   assert.equal(f.sends.length, count)
   await f.worker.deactivate()
 })
 
-test('quoted reminders record decisions, changes and acceptance on their exact project and version; duplicate events do nothing', async () => {
+test('quoted reminders record decisions, changes and acceptance on their exact project and version; passing merges completion into one receipt', async () => {
   const f = await fixture(false)
   await f.submit({ id: 'choose', title: '选择方向', goal: '确认方向', phase: 'working', decisions: [{ id: 'style', question: '选哪个？', options: ['浅色', '深色'] }] }, 'decision')
   const e = event('decision', '2', 'sent_1')
   await Promise.all([f.ingest(e), f.ingest(e)])
   let p = await f.coordinator.store.get('p1')
+  // Unbound project has a pending feedback delivery, so the answered decision stays until delivered.
   assert.equal(p.tasks[0].decisions[0].answer, '深色')
   assert.equal(p.tasks[0].decisions[0].history.length, 1)
   assert.ok(p.tasks[0].decisions[0].history[0].note.includes('app_demo/decision'))
@@ -102,12 +109,19 @@ test('quoted reminders record decisions, changes and acceptance on their exact p
   assert.equal(item.history[0].revision, 1)
   assert.ok(item.history[0].note.endsWith('\n修改：主按钮更醒目'))
   await f.submit({ ...deliverable, artifacts: [{ ...deliverable.artifacts[0], id: 'v2', version: 'v2' }], acceptance: [{ ...deliverable.acceptance[0], artifactIds: ['v2'] }] }, 'review-v2')
+  // Revision + 1 starts with clean history (no inherited changes_requested feedback).
+  p = await f.coordinator.store.get('p1')
+  assert.equal(p.tasks.find(t => t.id === 'task-1')!.acceptance[0].history.length, 0)
   await f.ingest(event('stale', '通过', reminder.external!.messageId))
   p = await f.coordinator.store.get('p1')
-  assert.equal(p.tasks.find(t => t.id === 'task-1')!.acceptance[0].history.length, 1)
+  assert.equal(p.tasks.find(t => t.id === 'task-1')!.acceptance[0].history.length, 0)
   const latest = p.deliveries.find(d => d.external?.target?.itemRevision === 2)!
+  const sendsBeforePass = f.sends.length
   const pass = event('pass', '@_user_1 通过', latest.external!.messageId)
   await f.ingest(pass); await f.ingest(pass)
+  // Passing the final review sends ONE merged receipt and does NOT fire a second completion card in the same chat.
+  assert.equal(f.sends.length, sendsBeforePass + 1)
+  assert.match(f.sends.at(-1)!.body, /已记录验收通过，任务已完成/)
   p = await f.coordinator.store.get('p1')
   const history = p.tasks.find(t => t.id === 'task-1')!.acceptance[0].history
   assert.deepEqual(history.map(h => [h.result, h.revision]), [['passed', 2]])
@@ -127,50 +141,37 @@ test('old Feishu reminders cannot pass a discarded review or answer a discarded 
       decisions: [{ id: 'style', discarded: true, reason: '已过期' }] }, 'withdraw')
     const reminders = f.sends.filter(d => d.external?.target)
     assert.equal(reminders.length, 2)
+    // Discarded items without orcaQuestions are immediately removed from storage.
+    const [tBefore] = (await f.coordinator.store.get('p1')).tasks
+    assert.deepEqual([tBefore.acceptance.length, tBefore.decisions.length], [0, 0])
     for (const d of reminders) {
       const decision = d.external!.target!.kind === 'decision'
       await f.ingest(event('late-' + d.id, decision ? '1' : '通过', 'sent_' + (f.sends.indexOf(d) + 1)))
     }
     const [t] = (await f.coordinator.store.get('p1')).tasks
-    assert.deepEqual([t.acceptance[0].status, t.decisions[0].answer], ['discarded', null])
-    assert.deepEqual([t.acceptance[0].history.length, t.decisions[0].history.length], [1, 1])
+    assert.deepEqual([t.acceptance.length, t.decisions.length], [0, 0])
   } finally { await f.worker.deactivate() }
 })
 
-test('Feishu answers only the current decision presentation, including when the original artifacts return', async () => {
+test('updating decision artifacts or labels does not resend Feishu cards while stale presentation replies remain rejected', async () => {
   const f = await fixture(false)
   const first = deliverable.artifacts[0], second = { ...first, id: 'comparison', version: 'v2', url: 'https://example.com/comparison' }
   const task = { id: 'choose', phase: 'working' }
   const choice = { id: 'style', question: '选哪个？', options: ['浅色', '深色'] }
-  const receipt = async () => (await f.coordinator.store.get('p1')).deliveries.filter(d => d.external?.target?.kind === 'decision').at(-1)!
   try {
     await f.submit({ ...task, title: '选择方向', goal: '确认方向', artifacts: [first, second], decisions: [choice] }, 'initial')
-    const bare = await receipt()
+    assert.equal(f.sends.length, 1)
+    const bare = (await f.coordinator.store.get('p1')).deliveries.find(d => d.external?.target?.kind === 'decision')!
     assert.deepEqual(bare.external?.artifacts, [])
+    // Adjusting decision artifactIds must NOT resend another Feishu card to the group.
     await f.submit({ ...task, decisions: [{ id: choice.id, artifactIds: [first.id] }] }, 'attach')
-    await f.ingest(event('before-attachment', '1', bare.external?.messageId))
-    assert.match(f.sends.at(-1)!.body, /回复最新提醒/)
-    const original = await receipt()
     await f.submit({ ...task, decisions: [{ id: choice.id, artifactIds: [second.id] }] }, 'replace')
-    const replaced = await receipt()
-    assert.deepEqual(replaced.external?.artifacts?.map(a => a.id), [second.id])
-    await f.ingest(event('stale', '2', original.external?.messageId))
-    assert.match(f.sends.at(-1)!.body, /回复最新提醒/)
+    await f.submit({ ...task, artifacts: [{ ...second, label: '更新标签' }] }, 'rename')
+    assert.equal(f.sends.length, 1)
+    // Replying to the outdated Feishu card after artifact/label changes is still safely rejected.
+    await f.ingest(event('before-attachment', '1', bare.external?.messageId))
+    assert.match(f.sends.at(-1)!.body, /版本无法核对/)
     assert.equal((await f.coordinator.store.get('p1')).tasks[0].decisions[0].answer, undefined)
-    await f.submit({ ...task, artifacts: [first], decisions: [{ id: choice.id, artifactIds: [first.id] }] }, 'restore')
-    const current = await receipt()
-    assert.equal(current.external?.target?.itemId, choice.id)
-    assert.notEqual(current.external?.target?.presentation, original.external?.target?.presentation)
-    assert.deepEqual(current.external?.artifacts?.map(a => a.id), [first.id])
-    await f.ingest(event('old-again', '1', original.external?.messageId))
-    assert.match(f.sends.at(-1)!.body, /回复最新提醒/)
-    const answer = event('current', '2', current.external?.messageId)
-    await Promise.all([f.ingest(answer), f.ingest(answer)])
-    await f.coordinator.store.mutateMessaging(m => { m.inbox.find(x => x.event.id === answer.id)!.state = 'pending' })
-    await f.coordinator.start()
-    const saved = (await f.coordinator.store.get('p1')).tasks[0].decisions[0]
-    assert.equal(saved.answer, '深色')
-    assert.deepEqual(saved.history.map(h => h.result), ['深色'])
   } finally { f.coordinator.stop(); await f.worker.deactivate() }
 })
 
@@ -313,10 +314,13 @@ test('mailbox compacts finished payloads, keeps dedup hashes and preserves unfin
   assert.equal(saved.deliveries[0].receiptHash, fingerprint([original, 'done', 'app_demo'])); assert.equal(saved.deliveries[0].body, '')
   assert.equal(saved.deliveries[1].body, pending); assert.equal(saved.deliveries[1].state, 'pending')
 
-  const open = event('unanswered', 'needs a reply')
+  const forwardedUnreplied = event('unanswered', 'needs a reply')
+  const stillPendingForward = event('still-pending', 'waiting to forward')
   const recent = await store.mutateMessaging(m => {
-    m.inbox.push({ appId: 'app_demo', event: open, state: 'done' })
-    m.deliveries.push({ id: open.id, state: 'sent', subject: '', body: '' })
+    m.inbox.push({ appId: 'app_demo', event: forwardedUnreplied, state: 'done' })
+    m.deliveries.push({ id: forwardedUnreplied.id, state: 'sent', subject: '', body: '' })
+    m.inbox.push({ appId: 'app_demo', event: stillPendingForward, state: 'done' })
+    m.deliveries.push({ id: stillPendingForward.id, state: 'pending', subject: 'fwd', body: 'fwd' })
     for (let i = 0; i < 550; i++) {
       const id = 'closed-' + i
       m.inbox.push({ appId: 'app_demo', event: event(id, 'closed'), state: 'done' })
@@ -325,12 +329,21 @@ test('mailbox compacts finished payloads, keeps dedup hashes and preserves unfin
     assert.ok(Buffer.byteLength(JSON.stringify(m)) > 200000)
     m.deliveries.push({ id: 'new', state: 'pending', subject: '', body: pending })
   })
-  assert.equal(recent.inbox.length, 101)
-  assert.equal(recent.inbox[0].event.text, open.text)
-  assert.equal(recent.inbox[1].event.id, event('closed-450', 'closed').id)
-  assert.equal(recent.deliveries.length, 103)
-  assert.ok(recent.deliveries.some(d => d.id === open.id))
+  // Unreplied forwarded message (done + delivery sent) was cleared and evicted beyond the 16-entry cap, while pending forward stays.
+  assert.equal(recent.inbox.some(entry => entry.event.id === forwardedUnreplied.id), false)
+  assert.equal(recent.inbox.length, 17)
+  assert.equal(recent.inbox[0].event.id, stillPendingForward.id)
+  assert.equal(recent.inbox[0].event.text, stillPendingForward.text)
+  assert.equal(recent.inbox[1].event.id, event('closed-534', 'closed').id)
+  assert.equal(recent.deliveries.length, 19)
   assert.equal((await store.messaging()).deliveries.at(-1)?.id, 'new')
+  // Verify a single done+forwarded+sent message within the 16-entry window has its event.text cleared immediately.
+  const latest = event('recent-unreplied', 'big secret payload')
+  const cleared = await store.mutateMessaging(m => {
+    m.inbox.push({ appId: 'app_demo', event: latest, state: 'done' })
+    m.deliveries.push({ id: latest.id, state: 'sent', subject: 'fwd', body: 'body' })
+  })
+  assert.equal(cleared.inbox.find(entry => entry.event.id === latest.id)?.event.text, '')
 })
 
 test('rejected Feishu saves leave existing credentials unchanged', async () => {

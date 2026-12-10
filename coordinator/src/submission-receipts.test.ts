@@ -1,6 +1,6 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { testCoordinator } from './test-runtime'
-import { fresh, fingerprint, ProjectStore, submitTask } from './store'
+import { fresh, fingerprint, ProjectStore, submitTask, submittedReports } from './store'
 import { refs } from './fixtures'
 import { projectSubmissions, reportSubmitted, workerReport } from '../scripts/worker-reports.mjs'
 import { cliBridge, installedRequest } from '../scripts/cli-bridge.mjs'
@@ -57,7 +57,7 @@ test('short submit receipts retain original proof across progress, cleanup and r
     c = testCoordinator(bridge.api, { projects: async () => refs, runBinding: async () => ({ owner: caller, generation: 1 }) }, undefined, directory)
   } }, { host })
   const input = { operation: 'submit' as const, projectId: 'p1', revision: 0, requestId: 'confirm-a',
-    task: { id: 'work', phase: 'completed', progress: '已核对 A', executions: [a] } }
+    task: { id: 'work', phase: 'working', progress: '已核对 A', executions: [a] } }
   try {
     await bridge.start()
     const full = await installedRequest('project.agent.read', { projectId: 'p1', full: true })
@@ -72,39 +72,47 @@ test('short submit receipts retain original proof across progress, cleanup and r
     const r = report('2020-01-01T00:01:00Z')
     const bReport = report(new Date(Date.parse(saved.submitted.submittedAt) + 1).toISOString(), b)
     const laterA = report(new Date(Date.parse(saved.submitted.submittedAt) + 1).toISOString())
-    await worker.request('project.agent.submit', { ...input, revision: 1, requestId: 'progress-b', task: { id: 'work', phase: 'completed', progress: 'B 仍在执行' } })
+    await worker.request('project.agent.submit', { ...input, revision: 1, requestId: 'progress-b', task: { id: 'work', phase: 'working', progress: 'B 仍在执行' } })
     const after = await c.store.get('p1')
-    assert.ok((await c.store.archive.submittedReports(after, [r])).has(r.id))
-    assert.ok(!(await c.store.archive.submittedReports(after, [bReport])).has(bReport.id))
-    assert.ok(!(await c.store.archive.submittedReports(after, [laterA])).has(laterA.id))
+    assert.ok(submittedReports(after, [r]).has(r.id))
+    assert.ok(!submittedReports(after, [bReport]).has(bReport.id))
+    assert.ok(!submittedReports(after, [laterA]).has(laterA.id))
     assert.deepEqual((await installedRequest('project.agent.submit', input)).result.result, saved)
     await assert.rejects(() => worker.request('project.agent.submit', { ...input, task: { ...input.task, progress: '换正文' } }), /不同内容/)
     await assert.rejects(() => worker.request('project.agent.submit', { ...input, requestId: 'stale' }), /项目已更新/)
+    // Re-attach an answered decision with pending orcaQuestions (answered after last submit) and verify reply-decision reads it before next submit clears it.
+    await c.store.mutate('p1', undefined, project => {
+      project.tasks.find(t => t.id === 'work')!.decisions.push({ ...decision, history: [{ at: new Date(Date.now() + 10_000).toISOString(), revision: 1, result: '乙', note: '备注9' }] })
+    })
     const replyInput = { projectId: 'p1', taskId: 'work', decisionId: 'direction', runId: p.runId, caller }
     const answer = await installedRequest('project.decisionReply', replyInput)
     assert.equal(answer.ok, true)
-    assert.deepEqual(answer.result.result.decision, { id: decision.id, answer: decision.answer, history: decision.history.slice(-1), orcaQuestions: decision.orcaQuestions })
+    assert.deepEqual(answer.result.result.decision.id, decision.id)
+    assert.equal(answer.result.result.decision.answer, decision.answer)
+    assert.deepEqual(answer.result.result.decision.orcaQuestions, decision.orcaQuestions)
     assert.equal(answer.result.result.project, undefined)
     assert.ok(bytes(answer) < 1000)
     console.log('decision reply bridge bytes', JSON.stringify({ before: bytes(full), after: bytes(answer) }))
     await assert.rejects(() => worker.request('project.decisionReply', { ...replyInput, caller: 'orca_session_id:other' }), /当前绑定/)
     await assert.rejects(() => worker.request('project.decisionReply', { ...replyInput, runId: 'other' }), /当前绑定/)
     await c.store.mutate('p1', undefined, project => {
-      for (let i = 0; i < 135; i++) project.requests.push({ id: 'filler' + i, fingerprint: fingerprint(i) })
+      for (let i = 0; i < 40; i++) project.requests.push({ id: 'filler' + i, fingerprint: fingerprint(i) })
       for (let i = 0; i < 21; i++) {
         submitTask(project, { id: 'done' + i, title: '结束', goal: '夹具', phase: 'completed' })
         project.tasks.at(-1)!.updatedAt = '2999-01-01'
       }
     })
     const restarted = new ProjectStore(storage, directory), archived = await restarted.get('p1')
-    assert.equal(archived.archive, undefined)
+    assert.equal(Object.hasOwn(archived, 'archive'), false)
     assert.ok(archived.tasks.some(t => t.id === 'work'))
+    // Only the latest 1 completed task is retained alongside active tasks.
+    assert.equal(archived.tasks.filter(t => t.id.startsWith('done')).length, 1)
     assert.deepEqual(archived.requests.find(r => r.id === input.requestId), { ...proof, submission: saved.submitted })
-    assert.ok((await restarted.archive.submittedReports(archived, [r])).has(r.id))
-    assert.ok(!(await restarted.archive.submittedReports(archived, [bReport])).has(bReport.id))
+    assert.ok(submittedReports(archived, [r]).has(r.id))
+    assert.ok(!submittedReports(archived, [bReport]).has(bReport.id))
     await restarted.mutate('p1', 0, () => { throw Error('must not run twice') }, { id: input.requestId, input })
     assert.deepEqual((await installedRequest('project.agent.submit', input)).result.result, saved)
-    assert.deepEqual((await worker.request('project.decisionReply', replyInput)).decision.history, decision.history.slice(-1))
+    assert.equal((await worker.request('project.decisionReply', replyInput)).decision.answer, decision.answer)
     const legacy = { ...input, requestId: 'legacy', revision: 0 }
     await c.store.mutate('p1', undefined, project => { project.requests.push({ id: 'legacy', fingerprint: fingerprint(legacy) }) })
     await assert.rejects(() => worker.request('project.agent.submit', legacy), /旧提交缺少本次回执/)

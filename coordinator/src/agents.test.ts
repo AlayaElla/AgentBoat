@@ -144,6 +144,28 @@ test('workspace and agent caps and host truncation are explicitly reported', asy
   assert.equal(many.result.agents.length, maxAgents, JSON.stringify(many.host.refusals)); assert.equal(many.result.truncated, true)
 })
 
+test('agents.list runs with bounded concurrency of 8 and OrcaRuntime caches cliPath', async () => {
+  let inFlight = 0, maxInFlight = 0
+  const workspaces = Array.from({ length: 20 }, (_, i) => ({ ...workspace, id: 'conc-' + i }))
+  const { result } = await snapshot(workspaces, async () => {
+    inFlight++
+    if (inFlight > maxInFlight) maxInFlight = inFlight
+    await delay(15)
+    inFlight--
+    return { agents: [] }
+  })
+  assert.equal(result.ok, true)
+  assert.ok(maxInFlight > 1 && maxInFlight <= 8, `expected bounded concurrency 2..8, got ${maxInFlight}`)
+
+  let pathLookups = 0
+  const runtime = new OrcaRuntime(async () => { pathLookups++; return 'cached-orca-cli' })
+  const seen = await Promise.all([(runtime as any).resolvedExecutable(), (runtime as any).resolvedExecutable(), (runtime as any).resolvedExecutable()])
+  assert.deepEqual(seen, ['cached-orca-cli', 'cached-orca-cli', 'cached-orca-cli'])
+  assert.equal(pathLookups, 1)
+  assert.equal(await (runtime as any).resolvedExecutable(), 'cached-orca-cli')
+  assert.equal(pathLookups, 1)
+})
+
 test('workspace write does not grant workspace read', async () => {
   const host = mockHost({ capabilities: ['workspace:write'] })
   let api!: OrcaWorkerApi

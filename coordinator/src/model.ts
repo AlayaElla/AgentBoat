@@ -14,11 +14,11 @@ interface UserFeedback { at: string; revision: number; result: string; note: str
 export interface Acceptance {
   id: string; title: string; details: string; artifactIds: string[]; revision: number
   status: 'pending' | 'passed' | 'changes_requested' | 'discarded'; history: UserFeedback[]
-  fingerprint: string; archivedHistory?: number; submittedAt?: string
+  fingerprint: string; submittedAt?: string
 }
 interface Decision {
   // An omitted answer is pending. Null records a discard without inventing an answer.
-  id: string; question: string; options: string[]; artifactIds?: string[]; answer?: string | null; history: UserFeedback[]; archivedHistory?: number
+  id: string; question: string; options: string[]; artifactIds?: string[]; answer?: string | null; history: UserFeedback[]
   orcaQuestions?: { id: string; runId: string; from: string }[]; presentedAt?: string; presentationRevision?: number
 }
 export interface Task {
@@ -26,7 +26,6 @@ export interface Task {
   phase: 'working' | 'ready' | 'completed' | 'blocked' | 'paused'
   executions: { runId: string; taskId: string; dispatchId: string; agent: string; submittedAt?: string }[]
   artifacts: Artifact[]; acceptance: Acceptance[]; decisions: Decision[]; sourceIds: string[]
-  artifactOrder?: string[]
   updatedAt: string
   blockedRevision?: number
   blockedStatus?: 'replied' | 'discarded'
@@ -78,7 +77,6 @@ export interface Project {
   takeover?: StoredTakeover
   hidden?: boolean
   updatedAt?: string
-  archive?: { id: string; start: number; end: number; taskCount?: number }
   roles: Record<'design' | 'code' | 'review', string>
   tasks: Task[]; events: SourceEvent[]; deliveries: Delivery[]; requests: { id: string; fingerprint: string; submission?: TaskSubmission }[]
 }
@@ -150,7 +148,6 @@ export interface WorkspaceBinding {
   botStopped?: boolean
   switchingBotAgent?: string
   projectNames?: string[]; takeover?: MainTakeover
-  previousNotice?: Delivery['state']
   securityBoundary?: string
   check?: { canTakeOver: true; message: string; runId: string; session: AgentSession }
 }
@@ -186,7 +183,6 @@ export interface Overview {
   reports?: OwnerQuestion[]
   projects: {
     ref: ProjectRef; revision: number; counts: Record<TaskState, number>; updatedAt: string; bound: boolean
-    agents: number
   }[]
   error?: string
 }
@@ -216,8 +212,7 @@ export function projectCounts(p: Project) {
 }
 
 export function projectSummary(p: Project): Overview['projects'][number] {
-  return { ref: p.ref, revision: p.revision, counts: projectCounts(p), bound: !!p.runId, updatedAt: p.updatedAt || '',
-    agents: p.tasks.reduce((count, task) => count + task.executions.length, 0) }
+  return { ref: p.ref, revision: p.revision, counts: projectCounts(p), bound: !!p.runId, updatedAt: p.updatedAt || '' }
 }
 
 export function groupedAttention(items: Attention[]) {

@@ -133,13 +133,24 @@ export function projectLeadQuotaReceipt(result: any, sessionId: string, runId: s
 }
 
 export class OrcaRuntime implements CoordinatorRuntime {
+  private cachedExecutable?: { value: string; until: number }
+  private pendingExecutable?: Promise<string>
   constructor(private executable: () => Promise<string>, private artifactClient = localOrcaClient) {}
+  private async resolvedExecutable(): Promise<string> {
+    const now = Date.now()
+    if (this.cachedExecutable && this.cachedExecutable.until > now) return this.cachedExecutable.value
+    this.pendingExecutable ??= this.executable().then(value => {
+      this.cachedExecutable = { value, until: Date.now() + 60_000 }
+      return value
+    }).finally(() => { this.pendingExecutable = undefined })
+    return this.pendingExecutable
+  }
   async openArtifactPage(workspace: string, file: string) {
     const url = /^https?:\/\//i.test(file) ? new URL(file) : pathToFileURL(file)
     if (url.protocol === 'file:' && url.hostname) fail('仅可预览本机磁盘上的成果')
     let result
     try {
-      const client = this.artifactClient(await this.executable(), readTimeout)
+      const client = this.artifactClient(await this.resolvedExecutable(), readTimeout)
       const reply = await client.call('browser.tabCreate', { worktree: workspace, url: url.href, activate: true, navigation: 'all' }, { timeoutMs: readTimeout })
       if (!reply.ok) fail(reply.error?.message ?? 'Orca 未打开成果标签')
       result = reply.result as { browserPageId?: string } | undefined
@@ -163,7 +174,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
   private async call(args: string[], timeout = 25000): Promise<any> {
     let stdout: string
     try {
-      ({ stdout } = await execute(await this.executable(), [...args, '--environment', 'local', '--json', ...(args[0] === 'orchestration' ? ['--full'] : [])], {
+      ({ stdout } = await execute(await this.resolvedExecutable(), [...args, '--environment', 'local', '--json', ...(args[0] === 'orchestration' ? ['--full'] : [])], {
         timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
         env: { ...process.env, ...(release ? { ORCA_USER_DATA_PATH: activeUserDataPath() } : {}), ...(process.platform === 'win32' ? {
           APPDATA: process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
@@ -185,7 +196,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
     const sessionId = /^orca_session_id:([\w-]+)$/.exec(handle)?.[1]
     if (!sessionId) return
     // agent read discards turn identity and structured failures. Read the matching local build's journal.
-    const reply = await localOrcaRequest(await this.executable(), 'agentSession.history', { sessionId, direction: 'tail' }, readTimeout)
+    const reply = await localOrcaRequest(await this.resolvedExecutable(), 'agentSession.history', { sessionId, direction: 'tail' }, readTimeout)
     if (reply.ok) return projectLeadQuotaReceipt(reply.result, sessionId, runId)
   }
   // Display and polling reads may share a recent list. Identity checks and mutations always call Orca directly.
@@ -218,7 +229,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
   }
   private contacts = new LeadContacts()
   async syncContacts(wanted: LeadContact[], workspaces?: string[]): Promise<ContactRoutes> {
-    return this.contacts.sync(wanted, await this.executable(), (args: string[]) => this.call(args), workspaces)
+    return this.contacts.sync(wanted, await this.resolvedExecutable(), (args: string[]) => this.call(args), workspaces)
   }
   async installedAgents(workspace: string, fresh = false): Promise<InstalledAgent[]> {
     if (!workspace) fail('项目当前没有工作区')
@@ -308,7 +319,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
     return { runId: dispatch.runId, ...origin }
   }
   async ownerMessage(caller: string, sourceId: string) {
-    const [message] = await ownerMessages(caller, await this.executable(), sourceId)
+    const [message] = await ownerMessages(caller, await this.resolvedExecutable(), sourceId)
       .catch(() => fail('Orca 无法核对用户原消息来源'))
     if (!message) fail('未在 Orca 聊天中核对到完整的用户原话')
     return { text: message.text, receivedAt: message.receivedAt }

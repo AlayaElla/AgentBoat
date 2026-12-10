@@ -18,6 +18,7 @@ const tests = ['butler', 'coordinator', 'feishu', 'links', 'link-messages', 'mai
 await build({
   entryPoints: tests.map(name => `src/${name}.test.ts`), outdir: '.orca',
   bundle: true, platform: 'node', format: 'esm', target: 'node22',
+  external: ['@larksuiteoapi/node-sdk', 'marked'],
   alias: { 'orca/testing': path.join(resources,'orca-testing.mjs'), 'orca': runtime },
   banner: {js:"import { createRequire as __testRequire } from 'node:module'; import { fileURLToPath as __testFile } from 'node:url'; import __testPath from 'node:path'; const require = __testRequire(import.meta.url); const __filename = __testFile(import.meta.url); const __dirname = __testPath.dirname(__filename);"},
   outExtension:{'.js':'.mjs'}

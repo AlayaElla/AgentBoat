@@ -486,7 +486,7 @@ for (const kind of ['原生', '旧队列', '旧提示词队列'] as const) test(
     if (native) assert.equal(delivery, undefined)
     else {
       assert.equal(delivery!.state, 'sent')
-      assert.ok(sent.body.startsWith(delivery!.body + '\n\n') && sent.body.length > delivery!.body.length + 2)
+      assert.equal(sent.body, delivery!.body)
     }
     const body = kind === '旧提示词队列' ? delivery!.body + '\n\n升级前的项目角色说明' : sent.body
     const sessionId = 'antigravity_lead'

@@ -43,13 +43,25 @@ export async function readAgents(host: HostApi<'worker'>, read: Read, projects: 
     if (mainWorkspace) { const index = local.indexOf(mainWorkspace); if (index >= 0) local.splice(index, 1); local.unshift(mainWorkspace) }
     let truncated = list.truncated || local.length > maxAgentWorkspaces
     const workers = new Map<string, any[]>(), agents: LiveAgent[] = []
-    workspaces: for (const w of local.slice(0, maxAgentWorkspaces)) {
+    const targetsList = local.slice(0, maxAgentWorkspaces)
+    const listed = new Array<HostResult<'agents.list'>>(targetsList.length)
+    let nextIndex = 0
+    const fetchWorkspace = async () => {
+      while (nextIndex < targetsList.length) {
+        const index = nextIndex++
+        const w = targetsList[index]
+        const project = visible.get(projectKey('local', w.projectId!))
+        signal.throwIfAborted()
+        listed[index] = await host.call('agents.list', { workspaceId: w.id }, { signal }).catch(error => {
+          if (w === mainWorkspace && !project) return { agents: [] }
+          throw error
+        })
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(8, targetsList.length) }, fetchWorkspace))
+    workspaces: for (let i = 0; i < targetsList.length; i++) {
+      const w = targetsList[i], result = listed[i]
       const projectId = projectKey('local', w.projectId!), project = visible.get(projectId)
-      signal.throwIfAborted()
-      const result = await host.call('agents.list', { workspaceId: w.id }, { signal }).catch(error => {
-        if (w === mainWorkspace && !project) return { agents: [] }
-        throw error
-      })
       if (main && w === mainWorkspace && !main.handle.startsWith('orca_session_id:')) {
         const matches = result.agents.filter(a => a.terminalId === main.handle)
         if (matches.length === 1 && result.agents.length < 50) status = sample(matches[0].state, matches[0].stateStartedAt)
