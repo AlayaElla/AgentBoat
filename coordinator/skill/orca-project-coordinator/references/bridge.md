@@ -18,8 +18,8 @@
 - `projects`：项目列表，不含工作间主 agent 自己所在的目录。
 - `overview`：读取绑定、待处理、项目和连接全量。attention 是待决定、待验收、受阻、返修；questions 是仍在执行的 Orca 执行者在最近 24 小时发出、超过 10 分钟未回复的问题。执行记录不代表 agent 在线。
 - `overview --brief`：日常核对待办，返回 `{attention,questions,reports,projects:[{id,name,counts,revision,bound}]}`。questions 和 reports 是供管理员核对的项目 Run 邮件，插件先提醒项目主会话，再按超时情况提醒工作间主 agent。全量总览另有项目目录、执行记录数（agents）和连接设置。
-- `read <projectId>` 返回项目摘要。project 含 Orca 当前 ref、revision、runId、roles、任务状态、待验收／待决定编号，以及未关联消息的前 120 个字符。lead 给出当前主备绑定。加 `--full` 读取完整项目，省略归档游标。
-- `read <projectId> --task <taskId>` 返回 `{projectId,revision,task}`，含最新反馈、验收和决定引用的成果，以及最近的成果与执行记录。加 `--full` 读取该任务的完整可用记录。已有归档仍可按原任务编号读取，返回 `archiveStatus: "已归档"`。任务不存在时返回错误。
+- `read <projectId>` 返回项目摘要。project 含 Orca 当前 ref、revision、runId、roles、任务状态、待验收／待决定编号，以及未关联消息的前 120 个字符。lead 给出当前主备绑定。加 `--full` 读取完整项目。
+- `read <projectId> --task <taskId>` 返回 `{projectId,revision,task}`，含最新反馈、验收和决定引用的成果，以及最近的成果与执行记录。加 `--full` 读取该任务的完整可用记录。任务不存在时返回错误。
 - `read <projectId> --source <sourceId>` 按来源编号返回 `{source}`，含仍需保留的原文、线程和发件身份。已结清并由 Orca 保留原文的转话，凭回执中的消息编号回 Orca 核对。
 - `project-lead <projectId>`：项目的主会话（`binding`）、主备启动偏好（`leadAgents`）、待接管状态和在线目标会话。
 - `main-read`：工作间主 agent 的绑定；`main-targets`：可接管的在线会话。
@@ -29,7 +29,7 @@
 
 - `bind`：`{projectId,revision,requestId,runId}`，用于首次绑定或确认同一个 Run。更换已绑定 Run 使用 `project-lead-bind`。
 - `project-lead-bind`（stdin）：`{projectId,revision,requestId,runId,token}`，接到接管请求的会话用。先创建自己的协调 Run，用 `read <projectId>` 取当前 revision，再绑定。凭据 10 分钟后失效。绑定后读取项目任务、执行记录和待处理项。
-- `bind`、`submit`、`feedback`、`hide`、`restore`、`delete` 会自动带上当前 Orca 会话；没给 runId 时取当前会话的 Run。Run 与项目绑定一致时，插件记下这个会话，用来显示 agent 类型和打开主会话所在的工作区，没有记录时显示「未知」。它只用于显示和导航，不是授权依据。
+- `bind`、`submit`、`feedback`、`hide`、`restore`、`delete` 会自动带上当前 Orca 会话；仅 `bind` 省略 `runId` 时会自动取当前会话的 Run，其余普通写入只在显式传入 `runId`（或触发主会话 Run 校验的请求）时附带。Run 与项目绑定一致时，插件记下这个会话，用来显示 agent 类型和打开主会话所在的工作区，没有记录时显示「未知」。它只用于显示和导航，不是授权依据。
 
 `submit`：
 

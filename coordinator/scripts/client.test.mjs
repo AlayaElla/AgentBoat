@@ -206,10 +206,16 @@ test('connection and link CLI take message JSON from stdin', () => {
   } finally { rmSync(dir, {recursive:true,force:true}); }
 });
 
-test('project writes attach the local caller without spawning orca run-current', () => {
+test('project writes attach the local caller without spawning orca run-current, except bind without runId', () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'project-caller-client-')), fixture = path.join(dir, 'orca-fixture.mjs'), inputFile = path.join(dir, 'input.json');
   writeFixture(fixture, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
-cp.execFileSync=()=>{throw Error('ordinary project writes must not spawn orca');};syncBuiltinESMExports();
+cp.execFileSync=(_exe, args)=>{
+  if (process.env.TEST_ALLOW_RUN_CURRENT && args[0] === 'orchestration' && args[1] === 'run-current') {
+    if (process.env.TEST_ALLOW_RUN_CURRENT === 'fail') throw Error('run-current unavailable');
+    return JSON.stringify({ok:true,result:{run:{id:'run_current_bind'}}});
+  }
+  throw Error('ordinary project writes must not spawn orca');
+};syncBuiltinESMExports();
 const reply = (name, input) => ({ok:true,result:{ok:false},input});`);
   try {
     for (const operation of ['bind', 'submit', 'feedback', 'hide', 'restore', 'delete']) for (const mode of ['chat', 'terminal', 'none']) {
@@ -221,6 +227,20 @@ const reply = (name, input) => ({ok:true,result:{ok:false},input});`);
       assert.equal(reply.input.runId, operation==='bind'?'run_bound':undefined);
       if (operation === 'feedback') assert.deepEqual(reply.input.items, input.items);
     }
+    writeFileSync(inputFile, JSON.stringify({projectId:'p1',revision:0,requestId:'bind-no-run'}));
+    const autoBind = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'bind', inputFile], {
+      encoding:'utf8',windowsHide:true,env:{...process.env,ORCA_AGENT_SESSION_ID:'claude_self',TEST_ALLOW_RUN_CURRENT:'ok'}
+    }));
+    assert.equal(autoBind.input.caller, 'orca_session_id:claude_self');
+    assert.equal(autoBind.input.runId, 'run_current_bind');
+    const failedRunBind = JSON.parse(execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, 'bind', inputFile], {
+      encoding:'utf8',windowsHide:true,env:{...process.env,ORCA_AGENT_SESSION_ID:'claude_self',TEST_ALLOW_RUN_CURRENT:'fail'}
+    }));
+    assert.equal(failedRunBind.input.caller, 'orca_session_id:claude_self');
+    assert.equal(failedRunBind.input.runId, undefined);
+    assert.throws(() => execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href, clientScript, '--workspace-request', 'project.settings'], {
+      encoding:'utf8',windowsHide:true,input:'{}',stdio:['pipe','pipe','pipe']
+    }), /用法/);
   } finally { rmSync(dir, {recursive:true,force:true}); }
 });
 

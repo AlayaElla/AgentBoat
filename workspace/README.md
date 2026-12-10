@@ -13,7 +13,7 @@ node workspace/workspace.mjs templates
 
 设置把 AgentBoat hooks 合并到 `~/.claude/settings.json`、`${CODEX_HOME}/hooks.json`（默认 `~/.codex/hooks.json`）和 Antigravity 的 `~/.gemini/config/hooks.json`。用自定义 Codex 用户目录时，在「工作间 → 设置 → 主 agent → 高级选项」填入完整绝对路径，保存后核对预览。命令行入口读取终端的 `CODEX_HOME`。写入前核对同名 skill、链接和 AgentBoat hooks 的归属，保留其他设置及 hook。已有内容备份到 `~/.agentboat/backups/setup-*`，同目录记录已完成项和被替换的 hook 文件位置。
 
-确认代理所在环境的 PATH 可运行 Node.js 22 或更新版本。使用 Codex 时，在 CLI 输入 `/hooks`，信任 AgentBoat 的 `SessionStart`、`UserPromptSubmit`、`PreToolUse` 和 `Stop`。Antigravity 使用 `agentboat-project-lead` 的 `PreInvocation`。角色文字更新通过稳定入口读取；只有 hook 登记缺失或变更时，才需在设置页确认补装或修复，并核对受影响的 Codex hook 信任。 [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks) [Antigravity hooks 文档](https://antigravity.google/docs/hooks)
+确认代理所在环境的 PATH 可运行 Node.js 22 或更新版本。使用 Codex 时，在 CLI 输入 `/hooks`，信任 AgentBoat 的 `SessionStart`、`PreToolUse` 和 `Stop`。Antigravity 使用 `agentboat-project-lead` 的 `PreInvocation`。角色文字更新通过稳定入口读取；只有 hook 登记缺失或变更时，才需在设置页确认补装或修复，并核对受影响的 Codex hook 信任。 [Codex hooks 文档](https://learn.chatgpt.com/docs/hooks) [Antigravity hooks 文档](https://antigravity.google/docs/hooks)
 
 新建主会话和面板接管由插件发开场提示和一次性凭据。绑定后，工作间转话自带项目协作提示。直接发给项目主会话的普通请求由 Codex 和 Antigravity 的 hooks 按已绑定的会话补充角色说明，Codex 在恢复时也通过 `SessionStart` 读取项目摘要。两种路径都用原项目编号和已有 Run 继续。
 

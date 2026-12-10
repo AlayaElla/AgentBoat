@@ -30,7 +30,7 @@ let opened: Record<string, boolean> = { self: true }, wideInbox = false
 const tabsOf: Record<string, string> = {}
 let drafts: Record<string, Record<string, Draft>> = {}
 let feedbackRequests: Record<string, Attempt> = {}
-let sheets: Sheets = {}, sheetRead = 0, draftGeneration = 0, pendingEdits = 0, draftFailure = ''
+let sheets: Sheets = {}, sheetRead = 0, draftGeneration = 0, pendingEdits = 0, draftFailure = '', draftsDirty = false, draftsNeedRead = false
 let edits: Promise<void> = Promise.resolve()
 const draftDebounceMs = 250, searchDebounceMs = 180
 const bufferedDrafts = new Map<string, Map<string, Draft>>()
@@ -57,6 +57,19 @@ function changeFor(id: string, values: [string, Draft | null | undefined][], att
   return { projectId: id, items: values.map(([key, value]) => ({ key, version: versionOf(sheet, key), value })),
     ...(attempt !== undefined ? { attempt: { version: versionOf(sheet, 'attempt'), value: attempt } } : {}) }
 }
+function finishPendingEdit() {
+  pendingEdits--
+  if (pendingEdits || bufferedDrafts.size || !draftsDirty) return
+  const needRead = draftsNeedRead
+  draftsDirty = false
+  draftsNeedRead = false
+  if (needRead && !busy) {
+    void readSheets().then(() => { render(); void cleanupStaleDrafts() }).catch(e => { error = e.message; render() })
+  } else {
+    render()
+    void cleanupStaleDrafts()
+  }
+}
 function editChoices(id: string, values: [string, Draft | null][]) {
   const buffered = bufferedDrafts.get(id)
   if (buffered) {
@@ -77,7 +90,7 @@ function editChoices(id: string, values: [string, Draft | null][]) {
   edits = edits.then(async () => {
     const next = await req('panel.feedbackState', { change })
     if (generation === draftGeneration) useSheets(next)
-  }).catch(e => { draftFailure = error = '草稿保存失败：' + e.message; render() }).finally(() => { pendingEdits-- })
+  }).catch(e => { draftFailure = error = '草稿保存失败：' + e.message; render() }).finally(finishPendingEdit)
 }
 function flushDrafts(projectId?: string) {
   const ids = projectId ? (bufferedDrafts.has(projectId) ? [projectId] : []) : [...bufferedDrafts.keys()]
@@ -106,7 +119,7 @@ async function cleanupStaleDrafts() {
       const task = edits.then(async () => {
         const next = await req('panel.feedbackState', { change })
         if (generation === draftGeneration) useSheets(next)
-      }).catch(() => { failed = true }).finally(() => { pendingEdits-- })
+      }).catch(() => { failed = true }).finally(finishPendingEdit)
       edits = task
       await task
       if (failed) try { await readSheets() } catch {}
@@ -574,10 +587,50 @@ async function refreshOverview() {
 }
 let readingAgents: Promise<void> | undefined
 let agentsChangedWhileReading = false
+const agentsReloadThrottleMs = 250
+let agentsPageReloadTimer = 0
+let agentsPageReloading = false
+let agentsPageReloadPending = false
+let agentsPageReloadFrame: Frame | undefined
+function shouldReloadOnAgentsChanged(f = active) {
+  if (f.page.kind === 'project-settings') return true
+  if (f.page.kind === 'project') return !!f.data?.lead?.session
+  return false
+}
+function scheduleAgentsPageReload() {
+  const target = active
+  if (!all || !shouldReloadOnAgentsChanged(target)) return
+  if (agentsPageReloading) { agentsPageReloadPending = true; return }
+  if (agentsPageReloadTimer && agentsPageReloadFrame === target) return
+  clearTimeout(agentsPageReloadTimer)
+  agentsPageReloadFrame = target
+  agentsPageReloadTimer = window.setTimeout(() => {
+    agentsPageReloadTimer = 0
+    agentsPageReloadFrame = undefined
+    if (!all || active !== target || !shouldReloadOnAgentsChanged(target)) return
+    agentsPageReloading = true
+    agentsPageReloadPending = false
+    void loadPage(target).then(() => {
+      if (active === target) render()
+    }).finally(() => {
+      agentsPageReloading = false
+      if (agentsPageReloadPending) {
+        agentsPageReloadPending = false
+        scheduleAgentsPageReload()
+      }
+    })
+  }, agentsReloadThrottleMs)
+}
 function loadAgents(force: boolean) {
   if (readingAgents) return
+  const prevOk = live.ok
   readingAgents = req('workspace.agents', { refresh: force }, 15_000)
-    .then(agents => { live = agents }, () => { live = { ok: false, at: Date.now(), agents: [] } })
+    .then(agents => {
+      live = agents
+      if (!prevOk && live.ok && active.page.kind === 'project' && active.data?.lead?.session?.online === 'unknown') {
+        scheduleAgentsPageReload()
+      }
+    }, () => { live = { ok: false, at: Date.now(), agents: [] } })
     .finally(() => {
       readingAgents = undefined
       if (all) render()
@@ -1198,10 +1251,11 @@ async function addFeedbackFiles(projectId: string, k: string, draft: Draft, file
 }
 function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你处理', only?: Attention['kind']) {
   const entries = Object.entries(choices(projectId)), remote = isRemote(projectId)
-  function resultButton(base: Draft, draft: Draft | undefined, result: string) {
+  function resultButton(k: string, base: Draft, draft: Draft | undefined, result: string) {
     const b = button(feedbackActions[result], () => {
-      choose(projectId, { ...base, result, note: draft?.result === result ? draft.note : '', attachments: draft?.attachments,
-        fingerprint: base.fingerprint ?? draft?.fingerprint }); render()
+      const latest = choices(projectId)[k] ?? draft
+      choose(projectId, { ...base, result, note: latest?.result === result ? latest.note : '', attachments: latest?.attachments,
+        fingerprint: base.fingerprint ?? latest?.fingerprint }); render()
     }, 'sm')
     b.setAttribute('aria-pressed', String(draft?.result === result))
     return b
@@ -1231,8 +1285,9 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       ondrop: (e: DragEvent) => { if (e.dataTransfer?.files.length) { e.preventDefault(); add(e.dataTransfer.files) } }
     }, fields, files.map(file => {
       const remove = button('移除', () => {
-        const next = files.filter(f => f.id !== file.id)
-        choose(projectId, { ...draft, attachments: next.length ? next : undefined }); render()
+        const latest = choices(projectId)[k] ?? draft
+        const next = (latest.attachments ?? []).filter(f => f.id !== file.id)
+        choose(projectId, { ...latest, attachments: next.length ? next : undefined }); render()
       }, 'text sm')
       remove.setAttribute('aria-label', `移除 ${file.name}`)
       return el('div', { class: 'row g2 feedback-file', 'data-key': file.id }, el('span', { class: 'grow any' }, file.name), remove)
@@ -1269,19 +1324,19 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
           () => answer(option === '其他' ? '' : option), { type: 'radio', name: group, value: option })),
         fileFields(k, draft, draft?.answer !== undefined && !d.options.includes(draft.answer)
           ? input(`${decisionAnswerLabel} ${k}`, draft.answer, 'textarea', value => answer(value, true), undefined, {}, true, () => flushDrafts(projectId)) : null, noteField(k, draft)),
-        row(resultButton(base, draft, 'discarded'), draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null)), k)
+        row(resultButton(k, base, draft, 'discarded'), draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null)), k)
     }), acceptance.map(a => {
       const base = acceptanceDraft(t.id, a)
       const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
       return keyed(card(el('h3', { class: 'h2 any' }, a.title), el('p', { class: 'any' }, a.details),
         artifactButtons(projectId, t, a.artifactIds),
-        row(...Object.keys(feedbackActions).map(result => resultButton(base, draft, result)),
+        row(...Object.keys(feedbackActions).map(result => resultButton(k, base, draft, result)),
           draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null), fileFields(k, draft, noteField(k, draft))), k)
     }), blocked ? keyed(card(callout(t.progress || t.goal || '任务受阻', 'danger'),
       draft?.result === 'discarded' ? noteField(k, draft) : input(`${blockedNoteLabel} ${k}`, draft?.note ?? '', 'textarea', note => {
         const latest = choices(projectId)[k]
         chooseBuffered(projectId, { ...(latest?.result === 'discarded' ? base : latest ?? base), note })
-      }, undefined, {}, true, () => flushDrafts(projectId)), row(resultButton(base, draft, 'discarded'), draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null)), k) : null)
+      }, undefined, {}, true, () => flushDrafts(projectId)), row(resultButton(k, base, draft, 'discarded'), draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null)), k) : null)
     cards.dataset.feedbackProject = projectId
     return cards
   })
@@ -1350,10 +1405,22 @@ function dock() {
   const savedError = failures.map(([id, record]) => '「' + inboxProjectName(id) + '」未确认提交：' + record.reason).join('。')
   const message = [error, !busy && savedError, !error && notice].filter(Boolean).join('。')
   async function closeToast() {
+    let clearedRejected = false
     try {
-      if (!busy) for (const [id, record] of failures) await saveSubmission({ projectId: id, items: [], dismiss: feedbackFailure(record) })
+      if (!busy) for (const [id, record] of failures) {
+        if (record.rejected) {
+          const sheet = sheets[id]
+          if (sheet?.attempt) {
+            await saveSubmission({ projectId: id, items: [], attempt: { version: versionOf(sheet, 'attempt'), value: null } })
+            clearedRejected = true
+          }
+        } else {
+          await saveSubmission({ projectId: id, items: [], dismiss: feedbackFailure(record) })
+        }
+      }
       dismiss()
     } catch (e) { error = (e as Error).message; render() }
+    finally { if (clearedRejected) void cleanupStaleDrafts() }
   }
   if (message !== toastText) {
     clearTimeout(toastTimer); toastText = message
@@ -2015,7 +2082,7 @@ function mainPage() {
         targets.bots === undefined ? small('无法读取 Orca bot 的可用代理') : null]) : null,
     switching ? pendingLead(w.takeover, () => switchMain({ mode: 'cancel' }), true)
       : leadChoices(w, targets?.sessions, switchMain, false, { confirmation: firstConfirmation, blocked: firstBlocked }),
-    usesCodex && setup?.codexHooks ? callout(`${setup.error || setup.paths.includes(setup.codexHooks) ? '写入定义后，' : 'Codex hook 定义已写入。'}在 Codex CLI 输入 /hooks，信任 SessionStart、UserPromptSubmit、PreToolUse 和 Stop 后生效。请确认 Codex 会话所在 PATH 可运行 Node ≥22。 ${setup.codexHooks}`) : null,
+    usesCodex && setup?.codexHooks ? callout(`${setup.error || setup.paths.includes(setup.codexHooks) ? '写入定义后，' : 'Codex hook 定义已写入。'}在 Codex CLI 输入 /hooks，信任 SessionStart、PreToolUse 和 Stop 后生效。请确认 Codex 会话所在 PATH 可运行 Node ≥22。 ${setup.codexHooks}`) : null,
     fold(active.key + '-binding-' + (w.session?.handle ?? ''), '绑定详情', () => el('dl', { class: 'kv' }, Object.entries({ Run: w.runId || '未绑定', 会话: w.session?.handle || '未知', 目录: w.session?.path || '未知', 绑定时间: w.boundAt || '未知', 授权边界: w.securityBoundary || '未知' }).map(([k, v]) => [el('dt', {}, k), el('dd', {}, v)])), undefined,
       !!(w.bot && w.runId && w.session?.handle && !w.takeover))]
 }
@@ -2161,7 +2228,15 @@ async function start() {
         inlineRows.set(lastInline, frameFor(p))
       }
     }
-    orca.plugin.on('panel.draftsChanged', () => { if (!busy && !pendingEdits && !bufferedDrafts.size) void readSheets().then(() => { render(); void cleanupStaleDrafts() }).catch(e => { error = e.message; render() }) })
+    orca.plugin.on('panel.draftsChanged', () => {
+      if (busy) return
+      if (pendingEdits || bufferedDrafts.size) {
+        draftsDirty = true
+        if (pendingEdits) draftsNeedRead = true
+        return
+      }
+      void readSheets().then(() => { render(); void cleanupStaleDrafts() }).catch(e => { error = e.message; render() })
+    })
     orca.plugin.on('project.changed', ({ projectId }) => {
       if (changesDuringFeedback) changesDuringFeedback.set(projectId, (changesDuringFeedback.get(projectId) ?? 0) + 1)
       else refreshChanged([projectId])
@@ -2170,6 +2245,7 @@ async function start() {
     orca.plugin.on('workspace.agentsChanged', () => {
       if (readingAgents) agentsChangedWhileReading = true
       else loadAgents(false)
+      scheduleAgentsPageReload()
     })
     orca.plugin.on('workspace.open', () => {
       if (stack.some(f => f.page.inboxRow)) { void refresh(); return }

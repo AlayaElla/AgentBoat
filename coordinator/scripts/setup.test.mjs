@@ -46,7 +46,9 @@ writeFileSync(owner, '');
 assert.throws(() => run('yes\n'), /另一次 AgentBoat 设置/);
 rmSync(owner);
 rmdirSync(lock);
-run('yes\n');
+const applied = run('yes\n');
+assert.match(applied, /信任 SessionStart、PreToolUse 和 Stop/);
+assert.doesNotMatch(applied, /UserPromptSubmit/);
 const backups = path.join(agentboat, 'backups');
 const [backup] = readdirSync(backups);
 assert.equal(readFileSync(path.join(backups, backup, '.claude/settings.json'), 'utf8'), original);
@@ -59,6 +61,8 @@ for (const file of [claude, hooks]) {
   assert.deepEqual(result.hooks.Stop.slice(0, 1), settings.hooks.Stop);
   assert.match(JSON.stringify(result.hooks.Stop[1]), /agentboat-role-harness/);
 }
+const codexInstalled = JSON.parse(readFileSync(hooks, 'utf8'));
+assert.deepEqual(Object.keys(codexInstalled.hooks).sort(), ['PreToolUse', 'SessionStart', 'Stop']);
 const after = [claude, hooks].map(file => readFileSync(file, 'utf8'));
 const previous = readFileSync(agySkill, 'utf8') + '\nold';
 writeFileSync(agySkill, previous);

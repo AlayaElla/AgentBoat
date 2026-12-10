@@ -47,6 +47,7 @@ export function resetSetupEnvironmentCache() {
 function cachedExecutable(cache, key, probe) {
   const cached = cache.get(key);
   if (cached && existsSync(cached)) return cached;
+  if (cached) cache.delete(key);
   const found = probe();
   if (found) {
     if (cache.size >= 32) cache.clear();
@@ -147,7 +148,7 @@ function hookTargets(home, codexHome, repository, node) {
       handler: { type: 'command', command: 'node ' + quoted + ' ' + marker + ' --antigravity', timeout: 5 } },
     { file: path.join(codexHome, 'hooks.json'), archive: '.codex/hooks.json', codex: true,
       handler: { type: 'command', command: 'node ' + quoted + ' ' + marker + ' --codex', timeout: 5 },
-      matchers: { SessionStart: 'startup|resume|compact|clear|fork', UserPromptSubmit: '', PreToolUse: 'Bash|apply_patch', Stop: '' } },
+      matchers: { SessionStart: 'startup|resume|compact|clear|fork', PreToolUse: 'Bash|apply_patch', Stop: '' } },
   ];
 }
 
