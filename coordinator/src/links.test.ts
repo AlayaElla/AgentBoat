@@ -204,6 +204,7 @@ test('delegated feedback applies once in both directions and rechecks sharing on
         return localReport(...args)
       }
     }
+    await a.c.store.mutate('p1', undefined, p => { p.tasks[0].title = '排队中的普通项目报告' })
     a.c.links.localChanged()
     await until(() => dialerReporting && watcherReports === 1)
     await a.c.store.mutate('p1', undefined, p => { p.tasks[0].title = '新的普通项目报告' })
@@ -1213,4 +1214,103 @@ timedTest('catalog polling backs off on an idle reverse link and resumes faster 
     await tick(2000); assert.equal(reads, 4)
     links.stop(); await tick(8000); assert.equal(reads, 4)
   } finally { links.stop() }
+})
+
+test('report filters old completed tasks to latest 1 while keeping v0.1.56 wire compatibility', async () => {
+  const a = await instance('A'), b = await instance('B')
+  try {
+    const p = structuredClone(sample().project!)
+    p.tasks.push(
+      { id: 'done-1', title: '旧已完成 1', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-10-01T00:00:00.000Z' },
+      { id: 'done-2', title: '最新已完成', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-11-01T00:00:00.000Z' },
+      { id: 'done-3', title: '旧已完成 2', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-10-15T00:00:00.000Z' }
+    )
+    const wire = report([p], { scope: 'details', allProjects: true, projectIds: [] }, 'ws-a', 'A')
+    assert.equal(wire.projects[0].counts.completed, 3)
+    assert.deepEqual(wire.projects[0].tasks?.map(t => t.title), [p.tasks[0].title, p.tasks[1].title, '最新已完成'])
+    const invitation = await a.links.invite()
+    const { id } = (await b.links.join(invitation.invitation!.code)).peers[0]
+    const peer = (await a.links.snapshot()).peers[0]
+    const token = a.secrets.get(`workspace-link:${id}`)!
+    // v0.1.56 peer sending all completed tasks and slimmed peer sending only latest 1 are both accepted.
+    const legacy = { ...wire, workspaceId: peer.workspaceId, projects: [{ ...wire.projects[0], tasks: [
+      ...wire.projects[0].tasks!,
+      { title: 'v0.1.56 旧完成', phase: 'completed', state: 'completed', decisions: [], acceptance: [] }
+    ] }] }
+    assert.equal(await post(invitation.listening, '/sync', { id, report: legacy, exchange: { messages: [], received: [] } }, token), 200)
+    assert.equal((await a.links.snapshot()).peers[0].report?.projects[0].tasks?.length, 4)
+    assert.equal(await post(invitation.listening, '/sync', { id, report: { ...wire, workspaceId: peer.workspaceId }, exchange: { messages: [], received: [] } }, token), 200)
+    assert.equal((await a.links.snapshot()).peers[0].report?.projects[0].tasks?.length, 3)
+  } finally { a.links.stop(); b.links.stop() }
+})
+
+test('localChanged skips unchanged reportHash pushes and wakes, and syncs on real shared changes', async () => {
+  const a = await instance('listener'), b = await instance('dialer', false)
+  let syncRequests = 0, target = ''
+  const proxy = http.createServer((req, res) => {
+    if (req.url === '/sync') syncRequests++
+    const hop = http.request(target + req.url, { method: req.method, headers: req.headers }, incoming => {
+      res.writeHead(incoming.statusCode!, incoming.headers); incoming.pipe(res)
+    })
+    hop.on('error', () => res.destroy()); res.on('close', () => hop.destroy()); req.pipe(hop)
+  })
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  try {
+    await a.links.start(); await b.links.start()
+    const invite = await a.links.invite()
+    target = invite.listening
+    const code = JSON.parse(Buffer.from(invite.invitation!.code.slice(4), 'base64url').toString())
+    code.url = 'http://127.0.0.1:' + (proxy.address() as AddressInfo).port
+    const { id } = (await b.links.join('AB1.' + Buffer.from(JSON.stringify(code)).toString('base64url'))).peers[0]
+    await a.links.share({ id, revision: (await a.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+    await b.links.share({ id, revision: (await b.links.snapshot()).revision, scope: 'summary', projectIds: ['p1'] })
+    await until(() => (a.links as any).waiters.has(id) && !(b.links as any).syncing.size)
+    const beforeSyncs = syncRequests
+    // Mutating an unshared project (p2) or firing localChanged without shared changes skips /sync in both directions.
+    b.projects[1].ref.name = 'unshared dialer change'
+    a.projects[1].ref.name = 'unshared listener change'
+    b.links.localChanged(); a.links.localChanged()
+    await until(() => !(b.links as any).signaling && !(a.links as any).signaling)
+    await delay(50)
+    assert.equal(syncRequests, beforeSyncs)
+    // Mutating the shared project (p1) triggers sync immediately.
+    b.projects[0].ref.name = 'shared dialer change'
+    b.links.localChanged()
+    await until(async () => (await a.links.snapshot()).peers[0].report?.projects[0]?.name === 'shared dialer change')
+    assert.ok(syncRequests > beforeSyncs)
+    const afterDialer = syncRequests
+    a.projects[0].ref.name = 'shared listener change'
+    a.links.localChanged()
+    await until(async () => (await b.links.snapshot()).peers[0].report?.projects[0]?.name === 'shared listener change')
+    assert.ok(syncRequests > afterDialer)
+  } finally { a.links.stop(); b.links.stop(); proxy.closeAllConnections(); proxy.close() }
+})
+
+timedTest('zero-peer links stop both fallback and catalog timers and start them on demand', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  const a = await instance('listener'), b = await instance('dialer', false)
+  let catalogReads = 0
+  ;(a.links as any).checkCatalog = async () => { catalogReads++ }
+  ;(b.links as any).checkCatalog = async () => { catalogReads++ }
+  try {
+    await a.links.start(); await b.links.start()
+    assert.equal((a.links as any).timer, undefined)
+    assert.equal((a.links as any).catalogTimer, undefined)
+    assert.equal((b.links as any).timer, undefined)
+    assert.equal((b.links as any).catalogTimer, undefined)
+    t.mock.timers.tick(30_000)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(catalogReads, 0)
+    const { id } = (await b.links.join((await a.links.invite()).invitation!.code)).peers[0]
+    assert.ok((a.links as any).timer)
+    assert.ok((a.links as any).catalogTimer)
+    assert.ok((b.links as any).timer)
+    assert.ok((b.links as any).catalogTimer)
+    await a.links.revoke(id)
+    assert.equal((a.links as any).timer, undefined)
+    assert.equal((a.links as any).catalogTimer, undefined)
+    await b.links.revoke(id)
+    assert.equal((b.links as any).timer, undefined)
+    assert.equal((b.links as any).catalogTimer, undefined)
+  } finally { a.links.stop(); b.links.stop() }
 })

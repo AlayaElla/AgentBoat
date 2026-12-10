@@ -2,8 +2,7 @@ import { fail, fingerprint, maxMessageLength, object, text } from './store'
 import { LinkFiles, maxLinkFiles, safeFiles, wireChunk, wireFiles, type FileChunk, type LinkFile, type ReceivedFile } from './link-files'
 
 const maxPending = 10
-const maxRecent = 10
-export const linkMessageHistory = 50
+export const linkMessageHistory = 16
 const maxPendingBytes = 150_000
 
 export interface WireMessage { requestId: string; text: string; files?: LinkFile[]; chunk?: FileChunk }
@@ -52,6 +51,7 @@ export class LinkMessages {
       const count = recent.get(m.peerId) ?? 0
       if (count >= linkMessageHistory) return false
       delete m.text
+      delete m.spool
       Reflect.deleteProperty(m, 'preview')
       recent.set(m.peerId, count + 1)
       return true
@@ -63,16 +63,35 @@ export class LinkMessages {
   }
 
   async summarize(records: Message[], peerId: string) {
+    type Summary = {
+      requestId: string; at: string; state: State | 'receiving'; preview?: string
+      files?: { name: string; size: number; type: string; transferred: number }[]
+      fileError?: string
+    }
     const own = records.filter(m => m.peerId === peerId)
-    const recent = own.slice(-maxRecent).reverse().map(m => ({
-      requestId: m.requestId, preview: m.state === 'pending' ? preview(m.text) : '', at: m.at, state: m.state as State | 'receiving',
-      ...(m.files ? { files: m.files.map((f, i) => ({ name: f.name, size: f.size, type: f.type, transferred: m.state === 'pending' ? this.progress.get(peerId)?.get(m.requestId)?.[i] ?? 0 : m.fileError ? 0 : f.size })) } : {}),
+    const pending: Message[] = []
+    let latestSettled: Message | undefined
+    for (const m of own) {
+      if (m.state === 'pending') pending.push(m)
+      else if (!latestSettled || m.at.localeCompare(latestSettled.at) >= 0) latestSettled = m
+    }
+    const recent: Summary[] = pending.map(m => ({
+      requestId: m.requestId, at: m.at, state: m.state,
+      ...(m.text ? { preview: preview(m.text) } : {}),
+      ...(m.files ? { files: m.files.map((f, i) => ({ name: f.name, size: f.size, type: f.type, transferred: this.progress.get(peerId)?.get(m.requestId)?.[i] ?? 0 })) } : {}),
       ...(m.fileError ? { fileError: fileErrorText[m.fileError] } : {})
     }))
-    for (const m of await this.files.incomplete(peerId)) recent.push({ requestId: m.requestId, preview: '', at: m.at, state: 'receiving',
-      files: m.files.map((f, i) => ({ name: f.name, size: f.size, type: f.type, transferred: m.offsets[i] })) })
-    return { pendingMessages: own.filter(m => m.state === 'pending').length,
-      recentMessages: recent.sort((a, b) => b.at.localeCompare(a.at)).slice(0, maxRecent) }
+    if (latestSettled) recent.push({
+      requestId: latestSettled.requestId, at: latestSettled.at, state: latestSettled.state,
+      ...(latestSettled.files ? { files: latestSettled.files.map(f => ({ name: f.name, size: f.size, type: f.type, transferred: latestSettled!.fileError ? 0 : f.size })) } : {}),
+      ...(latestSettled.fileError ? { fileError: fileErrorText[latestSettled.fileError] } : {})
+    })
+    for (const m of await this.files.incomplete(peerId)) recent.push({
+      requestId: m.requestId, at: m.at, state: 'receiving',
+      files: m.files.map((f, i) => ({ name: f.name, size: f.size, type: f.type, transferred: m.offsets[i] }))
+    })
+    return { pendingMessages: pending.length,
+      recentMessages: recent.sort((a, b) => b.at.localeCompare(a.at)) }
   }
 
   async send(peerId: string, input: unknown) {

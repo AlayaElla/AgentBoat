@@ -43,21 +43,38 @@ export class Connections {
     }
     return b
   }
+  private feishuConnection(e: Entry, m: MessagingSnapshot): Connection {
+    return { ...e, enabled: m.feishu.enabled, state: m.feishu.enabled ? m.connection.state : 'off', message: m.connection.message }
+  }
+  private a2aConnection(e: Entry, s: { enabled: boolean; connection: string; error: string }): Connection {
+    return { ...e, enabled: s.enabled, state: !s.enabled ? 'off' : s.error ? 'error' : s.connection === '已连接' ? 'connected' : 'unchecked', message: s.error }
+  }
+  private a2aError(e: Entry, error: unknown): Connection {
+    const reason = (error as { code?: string })?.code === 'invalid_request' ? 'A2A 记录不兼容' : '无法读取 A2A 连接状态'
+    return { ...e, enabled: false, state: 'error', message: `${reason}。请保留原数据，恢复后重新打开连接设置重试。` }
+  }
   async list(): Promise<Connection[]> {
     const entries = await this.directory()
-    return Promise.all(entries.map(async e => (await this.detail(e)).connection))
+    return Promise.all(entries.map(async e => {
+      if (e.type === 'feishu') return this.feishuConnection(e, await this.messaging())
+      try {
+        const s = await (await this.a2a(e)).status()
+        return this.a2aConnection(e, s)
+      } catch (error) {
+        return this.a2aError(e, error)
+      }
+    }))
   }
   private async detail(e: Entry): Promise<ConnectionDetail> {
     if (e.type === 'feishu') {
       const m = await this.messaging()
-      return { feishu: m, connection: { ...e, enabled: m.feishu.enabled, state: m.feishu.enabled ? m.connection.state : 'off', message: m.connection.message } }
+      return { feishu: m, connection: this.feishuConnection(e, m) }
     }
     try {
       const b = await (await this.a2a(e)).snapshot()
-      return { a2a: b, connection: { ...e, enabled: b.enabled, state: !b.enabled ? 'off' : b.error ? 'error' : b.connection === '已连接' ? 'connected' : 'unchecked', message: b.error } }
+      return { a2a: b, connection: this.a2aConnection(e, b) }
     } catch (error) {
-      const reason = (error as { code?: string })?.code === 'invalid_request' ? 'A2A 记录不兼容' : '无法读取 A2A 连接状态'
-      return { connection: { ...e, enabled: false, state: 'error', message: `${reason}。请保留原数据，恢复后重新打开连接设置重试。` } }
+      return { connection: this.a2aError(e, error) }
     }
   }
   handle(input: ConnectionsInput): Promise<Connection[] | ConnectionDetail> {
@@ -87,21 +104,30 @@ export class Connections {
       if (input.operation === 'save') {
         const name = text(input.name, '名字', 100)
         if (entries.some(x => x.id !== e!.id && x.name === name)) fail('连接名字不能重复')
+        let a2a: ButlerSnapshot | undefined
+        let feishu: MessagingSnapshot | undefined
         if (e.type === 'a2a') {
           if (input.port !== 0 && input.enabled) for (const other of entries.filter(x => x.type === 'a2a' && x.id !== e!.id)) {
-            const { a2a: s } = await this.detail(other)
+            const s = await (await this.a2a(other)).status().catch(() => undefined)
             if (s?.enabled && s.port === input.port) fail('监听端口已被另一个外部连接使用')
           }
           const b = creating ? this.instance(e) : await this.a2a(e)
-          await b.handle({ ...input, operation: 'save', revision: creating ? 0 : input.revision })
-        } else await this.saveFeishu({ ...input, operation: 'save', revision: creating ? (await this.messaging()).revision : input.revision })
+          a2a = await b.handle({ ...input, operation: 'save', revision: creating ? 0 : input.revision })
+          if (creating && this.started) {
+            try { await b.start() }
+            finally { if (!this.started) b.stop() }
+          }
+        } else feishu = await this.saveFeishu({ ...input, operation: 'save', revision: creating ? (await this.messaging()).revision : input.revision })
         e.name = name
         if (creating) entries.push(e)
         this.entries = entries; await this.save()
         this.changed()
+        if (a2a) return { a2a, connection: this.a2aConnection(e, a2a) }
+        return { feishu: feishu!, connection: this.feishuConnection(e, feishu!) }
       } else if (input.operation !== 'read') {
         if (e.type !== 'a2a') fail('该操作只支持 A2A 连接')
-        await (await this.a2a(e)).handle(input as ButlerInput)
+        const a2a = await (await this.a2a(e)).handle(input as ButlerInput)
+        return { a2a, connection: this.a2aConnection(e, a2a) }
       }
       return this.detail(e)
     })
