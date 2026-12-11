@@ -79,6 +79,7 @@ export interface Project {
   updatedAt?: string
   roles: Record<'design' | 'code' | 'review', string>
   tasks: Task[]; events: SourceEvent[]; deliveries: Delivery[]; requests: { id: string; fingerprint: string; submission?: TaskSubmission }[]
+  settledExecutions?: { runId: string; taskId: string; dispatchId: string; submittedAt: string }[]
 }
 export interface ConnectionState { state: 'off' | 'connecting' | 'connected' | 'error'; message: string }
 export interface Snapshot {

@@ -124,6 +124,8 @@ function savedAttachments(p: Project) {
 }
 
 const executionRetentionMs = 24 * 3600_000
+const settledExecutionRetentionMs = 48 * 3600_000
+const settledExecutionLimit = 128
 type SettledMarks = { repliedAt?: string; locatedAt?: string }
 export function markDecisionReplied(decision: Task['decisions'][number], at: string) {
   ;(decision as Task['decisions'][number] & SettledMarks).repliedAt = at
@@ -200,7 +202,47 @@ function keepCurrentProject(p: Project) {
   const completed = p.tasks
     .filter(t => taskState(t) === 'completed')
     .sort((a, b) => taskTimestamp(a) - taskTimestamp(b) || (a.updatedAt || '').localeCompare(b.updatedAt || ''))
-  p.tasks = retainRecent(p.tasks, completed, 1, t => isCompletedTaskPinned(p, t))
+  const retainedTasks = retainRecent(p.tasks, completed, 1, t => isCompletedTaskPinned(p, t))
+  const retainedTaskSet = new Set(retainedTasks)
+  const evictedTasks = p.tasks.filter(t => !retainedTaskSet.has(t))
+  p.tasks = retainedTasks
+
+  const settled = new Map<string, NonNullable<Project['settledExecutions']>[number]>()
+  const addSettled = (runId: unknown, taskId: unknown, dispatchId: unknown, submittedAt: unknown) => {
+    if (typeof runId !== 'string' || !runId || typeof taskId !== 'string' || !taskId ||
+      typeof dispatchId !== 'string' || !dispatchId || typeof submittedAt !== 'string' || !submittedAt) return
+    const at = Date.parse(submittedAt)
+    if (!Number.isFinite(at) || now - at > settledExecutionRetentionMs) return
+    const key = JSON.stringify([runId, taskId, dispatchId])
+    const prev = settled.get(key)
+    if (!prev || at > Date.parse(prev.submittedAt)) settled.set(key, { runId, taskId, dispatchId, submittedAt })
+  }
+  if (Array.isArray(p.settledExecutions)) {
+    for (const e of p.settledExecutions) addSettled(e?.runId, e?.taskId, e?.dispatchId, e?.submittedAt)
+  }
+  for (const task of evictedTasks) {
+    const taskAt = taskTimestamp(task)
+    const fallbackAt = task.submittedAt || task.updatedAt || ''
+    const fallbackMs = Date.parse(fallbackAt)
+    for (const e of task.executions ?? []) {
+      if (e.submittedAt === '') continue
+      let submittedAt = ''
+      if (e.submittedAt === undefined) {
+        submittedAt = fallbackAt
+      } else {
+        const eAt = Date.parse(e.submittedAt)
+        if (!Number.isFinite(eAt)) continue
+        submittedAt = taskAt > 0 && eAt > taskAt && Number.isFinite(fallbackMs) ? fallbackAt : e.submittedAt
+      }
+      addSettled(e.runId, e.taskId, e.dispatchId, submittedAt)
+    }
+  }
+  const settledList = [...settled.values()]
+    .sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt) ||
+      a.runId.localeCompare(b.runId) || a.taskId.localeCompare(b.taskId) || a.dispatchId.localeCompare(b.dispatchId))
+    .slice(-settledExecutionLimit)
+  if (settledList.length) p.settledExecutions = settledList
+  else delete p.settledExecutions
 
   const keptTasks = new Map(p.tasks.map(t => [t.id, t]))
   const activeTaskIds = new Set(p.tasks.filter(t => taskState(t) !== 'completed').map(t => t.id))
@@ -515,6 +557,14 @@ export class ProjectStore {
           }
         }
         size = Buffer.byteLength(JSON.stringify(project))
+        if (size > limit && project.settledExecutions?.length) {
+          const settled = project.settledExecutions
+          while (settled.length && size > limit) {
+            settled.shift()
+            if (!settled.length) delete project.settledExecutions
+            size = Buffer.byteLength(JSON.stringify(project))
+          }
+        }
         if (size > limit) fail(`当前项目记录 ${size} 字节，超过 ${limit} 字节上限。本次未写入，原记录已保留`)
         try { await this.archive.saveSources(project, sources) }
         catch {

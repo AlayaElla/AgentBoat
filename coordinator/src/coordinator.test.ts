@@ -2705,3 +2705,67 @@ test('project.summaryImagePreview streams contained local comic images without r
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
 })
+
+test('evicted completed task worker_done within 24h does not trigger refreshQuestions alerts or backup pending backlog', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-evicted-report-'))
+  const now = Date.now(), minute = 60_000
+  const lead = { handle: 'orca_session_id:agy_lead', workspace: refs[0].workspace, workspaceName: '项目', path: refs[0].path, title: '主用', online: 'online' as const, agent: 'antigravity', state: 'done' }
+  const project = fresh(refs[0])
+  project.runId = 'run_evicted_report'
+  project.mainAgentHandle = lead.handle
+  project.mainSession = lead
+  project.backup = { primary: lead.handle, handle: 'orca_session_id:codex_dead', agent: 'codex', phase: 'standby', cycle: 'c1', since: now - 60 * minute }
+  const host = mockHost({
+    storage: { 'project:p1': project as any, workspace: { version: 1, revision: 0, runId: 'run_main', requests: [] } as any },
+    results: { 'workspace.list': { workspaces: [{ id: refs[0].workspace.replace(/^id:/, ''), projectId: refs[0].repoId, hostId: 'local', path: refs[0].path, kind: 'worktree', name: '项目', branch: 'main' }], truncated: false } }
+  })
+  const runtime = new OrcaRuntime(async () => 'orca')
+  const taskId = 'orca_task_evicted', dispatchId = 'ctx_evicted'
+  const reportAt = new Date(now - reportWait - 10 * minute).toISOString()
+  const raw = {
+    id: 'msg_evicted_done', run_id: project.runId, type: 'worker_done', from_handle: 'dispatch:' + dispatchId, to_handle: 'run:' + project.runId,
+    subject: '老任务已完成', body: '旧任务执行者回报', created_at: reportAt, read: false,
+    payload: JSON.stringify({ taskId, dispatchId, outcome: 'succeeded' })
+  }
+  ;(runtime as any).call = async (args: string[]) => {
+    if (args[1] === 'inbox') return { messages: [raw] }
+    if (args[1] === 'task-list') return { runId: project.runId, tasks: [{ id: taskId, run_id: project.runId, status: 'completed', completed_at: reportAt,
+      result: JSON.stringify({ provenance: 'worker_report', outcome: 'succeeded', messageId: raw.id, reportedBy: raw.from_handle }) }] }
+    if (args[1] === 'worker-list') return { workers: [{ runId: project.runId, taskId, dispatchId, dispatchStatus: 'completed', workerState: 'succeeded',
+      agentTerminalHandle: null, projection: { liveness: { verdict: 'exited' } } }], page: { hasMore: false } }
+    throw Error('unexpected Orca call: ' + args.join(' '))
+  }
+  const sent: { run: string; subject: string; body: string }[] = []
+  let coordinator!: ReturnType<typeof createCoordinator>
+  const worker = await mountWorker({ default: api => {
+    coordinator = createCoordinator(api, {
+      projects: async () => refs,
+      targets: async () => ({ sessions: [lead], workspaces: [{ workspace: lead.workspace, name: '项目', path: lead.path }] }),
+      mail: (run, submitted) => runtime.mail(run, submitted),
+      send: async (run, d) => { sent.push({ run, subject: d.subject, body: d.body }); return {} }
+    }, undefined, dir)
+  } }, { host })
+  try {
+    // Complete task-old with the worker execution, then complete task-new so task-old is evicted by keepCurrentProject.
+    const r1 = await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: 0, requestId: 'complete-old',
+      task: { id: 'task-old', title: '老完成任务', goal: '目标1', phase: 'completed',
+        executions: [{ runId: project.runId, taskId, dispatchId, agent: 'codex' }] } })
+    await worker.request('project.agent.submit', { operation: 'submit', projectId: 'p1', revision: r1.project.revision, requestId: 'complete-new',
+      task: { id: 'task-new', title: '新完成任务', goal: '目标2', phase: 'completed',
+        executions: [{ runId: project.runId, taskId: 'orca_task_new', dispatchId: 'ctx_new', agent: 'codex' }] } })
+
+    const saved = await coordinator.store.get('p1')
+    assert.deepEqual(saved.tasks.map(t => t.id), ['task-new'])
+    assert.equal(saved.settledExecutions?.some(e => e.dispatchId === dispatchId), true)
+
+    await coordinator.refreshQuestions()
+    await coordinator.flushMailbox()
+    await coordinator.checkBackups()
+    await coordinator.flush('p1')
+
+    assert.deepEqual((await worker.request('workspace.overview.brief')).reports, [])
+    assert.equal(sent.some(d => d.subject.includes('执行者回报待提交')), false)
+    assert.equal(sent.some(d => d.body.includes('均停住')), false)
+    assert.equal((await coordinator.store.get('p1')).backup?.problem, undefined)
+  } finally { coordinator.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
+})

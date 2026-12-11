@@ -29,5 +29,9 @@ export function reportSubmitted(report, submission, observedAfterReport = false)
 }
 
 export function projectSubmissions(project) {
-  return project.tasks.map(task => ({ at: Date.parse(task.submittedAt), executions: task.executions }));
+  const submissions = project.tasks.map(task => ({ at: Date.parse(task.submittedAt), executions: task.executions }));
+  if (Array.isArray(project.settledExecutions) && project.settledExecutions.length) {
+    submissions.push({ at: NaN, executions: project.settledExecutions });
+  }
+  return submissions;
 }

@@ -88,7 +88,7 @@ export interface CoordinatorRuntime {
   revealArtifact(file: string, directory: boolean): Promise<void>
   removeProject(ref: ProjectRef, host: HostApi<'worker'>): Promise<void>
   agents(projects: Project[], host: HostApi<'worker'>, main?: AgentSession, targets?: Promise<TargetInventory | undefined>): Promise<AgentsSnapshot>
-  mail(runId: string, submitted?: (reports: WorkerReport[]) => Promise<Set<string>>): Promise<{ questions: OrcaQuestion[]; reports: WorkerReport[]; waiting?: { at: number; title: string; read?: boolean; report?: WorkerReport }[] }>
+  mail(runId: string, submitted?: (reports: WorkerReport[]) => Promise<Set<string>>): Promise<{ questions: OrcaQuestion[]; reports: WorkerReport[]; waiting?: { at: number; title: string; read?: boolean; report?: WorkerReport; status?: boolean }[] }>
   question(runId: string, id: string): Promise<VerifiedOrcaQuestion | undefined>
   ownerMessage(caller: string, sourceId: string): Promise<{ text: string; receivedAt: string }>
   workerFeedback(caller: string, taskId: string, dispatchId: string, sourceId: string): Promise<{ runId: string; text: string; receivedAt: string }>
@@ -317,8 +317,16 @@ export class OrcaRuntime implements CoordinatorRuntime {
         const report = workerReport(m)
         return report?.taskId && report.dispatchId ? [{ at: report.at!, title: m.subject || '执行者回报', read: !!m.read, report }] : []
       }
-      return !m.read && (m.type === 'status' || m.type === 'handoff' && m.from_handle === `plugin:${pluginKey}` &&
-        m.thread_id?.startsWith('workspace-agent:')) ? [{ at, title: m.subject || '待处理通知' }] : []
+      if (m.read) return []
+      if (m.type === 'handoff' && m.from_handle === `plugin:${pluginKey}` && m.thread_id?.startsWith('workspace-agent:')) {
+        return [{ at, title: m.subject || '待处理通知' }]
+      }
+      if (m.type === 'status') {
+        const subject = typeof m.subject === 'string' ? m.subject : ''
+        if (m.from_handle === `plugin:${pluginKey}` && (subject.includes('执行者回报待提交') || subject.includes('执行者问题待回复'))) return []
+        return [{ at, title: subject || '待处理通知', status: true as const }]
+      }
+      return []
     })
     return { ...actionable, waiting }
   }

@@ -153,3 +153,113 @@ test('retained request submission receipts survive completed task eviction and e
     assert.equal((await c.store.get('p1')).tasks.some(t => t.id === 't3'), false)
   } finally { c.stop(); await worker.deactivate() }
 })
+
+test('settledExecutions preserves evicted completed task proofs within 48h, deduplicates, expires, bounds to 128 and trims oldest under 200KB pressure', async () => {
+  const realNow = Date.now
+  const baseNow = Date.parse('2026-12-10T12:00:00.000Z')
+  let clock = baseNow
+  Date.now = () => clock
+  const p = fresh(refs[0])
+  p.runId = a.runId
+  const host = mockHost({ storage: { 'project:p1': p as any } })
+  let c!: ReturnType<typeof testCoordinator>
+  const worker = await mountWorker({ default: api => { c = testCoordinator(api, { projects: async () => refs }) } }, { host })
+  try {
+    // 1. Evicted completed task moves executions into settledExecutions (including missing execution.submittedAt fallback).
+    const t1At = new Date(baseNow - 2 * 3600_000).toISOString()
+    const t2At = new Date(baseNow - 1 * 3600_000).toISOString()
+    const legacyExec = { runId: a.runId, taskId: 'task_legacy', dispatchId: 'dispatch_legacy', agent: 'codex' }
+    await c.store.mutate('p1', undefined, row => {
+      submitTask(row, { id: 'old-done', title: '老完成任务', goal: '目标1', phase: 'completed', executions: [a, legacyExec] })
+      const oldTask = row.tasks.find(t => t.id === 'old-done')!
+      oldTask.submittedAt = t1At
+      oldTask.updatedAt = t1At
+      oldTask.executions[0].submittedAt = t1At
+      delete oldTask.executions[1].submittedAt
+      submitTask(row, { id: 'new-done', title: '新完成任务', goal: '目标2', phase: 'completed', executions: [b] })
+      const newTask = row.tasks.find(t => t.id === 'new-done')!
+      newTask.submittedAt = t2At
+      newTask.updatedAt = t2At
+      newTask.executions[0].submittedAt = t2At
+    })
+    let saved = await c.store.get('p1')
+    assert.deepEqual(saved.tasks.map(t => t.id), ['new-done'])
+    assert.equal(saved.settledExecutions?.length, 2)
+    assert.deepEqual(saved.settledExecutions?.find(e => e.dispatchId === a.dispatchId),
+      { runId: a.runId, taskId: a.taskId, dispatchId: a.dispatchId, submittedAt: t1At })
+    assert.deepEqual(saved.settledExecutions?.find(e => e.dispatchId === legacyExec.dispatchId),
+      { runId: legacyExec.runId, taskId: legacyExec.taskId, dispatchId: legacyExec.dispatchId, submittedAt: t1At })
+
+    const oldReportA = report(new Date(baseNow - 3 * 3600_000).toISOString(), a)
+    const oldReportLegacy = report(new Date(baseNow - 3 * 3600_000).toISOString(), legacyExec)
+    const newerReportA = report(new Date(baseNow - 1 * 3600_000).toISOString(), a)
+    assert.ok(submittedReports(saved, [oldReportA, oldReportLegacy]).has(oldReportA.id))
+    assert.ok(submittedReports(saved, [oldReportA, oldReportLegacy]).has(oldReportLegacy.id))
+    assert.ok(!submittedReports(saved, [newerReportA]).has(newerReportA.id))
+    assert.ok(projectSubmissions(saved).some(proof => reportSubmitted(oldReportA, proof)))
+
+    // 2. Deduplication by (runId, taskId, dispatchId) keeps newer submittedAt.
+    const refreshedAt = new Date(baseNow - 30 * 60_000).toISOString()
+    await c.store.mutate('p1', undefined, row => {
+      submitTask(row, { id: 'old-done-retry', title: '老任务重试', goal: '目标', phase: 'completed', executions: [a] })
+      const retryTask = row.tasks.find(t => t.id === 'old-done-retry')!
+      retryTask.submittedAt = refreshedAt
+      retryTask.updatedAt = refreshedAt
+      retryTask.executions[0].submittedAt = refreshedAt
+      // Keep new-done as newest so old-done-retry is evicted immediately.
+      const newest = row.tasks.find(t => t.id === 'new-done')!
+      newest.submittedAt = new Date(baseNow - 5 * 60_000).toISOString()
+      newest.updatedAt = newest.submittedAt
+    })
+    saved = await c.store.get('p1')
+    assert.equal(saved.settledExecutions?.filter(e => e.dispatchId === a.dispatchId).length, 1)
+    assert.equal(saved.settledExecutions?.find(e => e.dispatchId === a.dispatchId)?.submittedAt, refreshedAt)
+    assert.ok(submittedReports(saved, [newerReportA]).has(newerReportA.id))
+
+    // 3. Bounded truncation to latest 128 entries.
+    await c.store.mutate('p1', undefined, row => {
+      for (let i = 0; i < 140; i++) {
+        const ts = new Date(baseNow - (150 - i) * 60_000).toISOString()
+        submitTask(row, { id: `bulk-${i}`, title: `批量${i}`, goal: '目标', phase: 'completed',
+          executions: [{ runId: a.runId, taskId: `bulk_t_${i}`, dispatchId: `bulk_d_${i}`, agent: 'codex' }] })
+        const task = row.tasks.at(-1)!
+        task.submittedAt = ts
+        task.updatedAt = ts
+        task.executions[0].submittedAt = ts
+      }
+    })
+    saved = await c.store.get('p1')
+    assert.equal(saved.settledExecutions?.length, 128)
+    assert.equal(saved.settledExecutions?.some(e => e.dispatchId === 'bulk_d_0'), false)
+    assert.equal(saved.settledExecutions?.some(e => e.dispatchId === 'bulk_d_138'), true)
+
+    // 4. Strict 48h expiration removes stale entries and deletes settledExecutions when empty.
+    clock = baseNow + 49 * 3600_000
+    await c.store.mutate('p1', undefined, () => {})
+    saved = await c.store.get('p1')
+    assert.equal(Object.hasOwn(saved, 'settledExecutions'), false)
+
+    // 5. Extreme 200KB pressure trims settledExecutions from oldest to newest only after events cannot free enough space.
+    clock = baseNow + 49 * 3600_000
+    await c.store.mutate('p1', undefined, row => {
+      row.settledExecutions = Array.from({ length: 40 }, (_, i) => ({
+        runId: a.runId, taskId: `cap_t_${i}`, dispatchId: `cap_d_${i}`,
+        submittedAt: new Date(clock - (40 - i) * 1000).toISOString()
+      }))
+      // Pack active tasks close to 200KB so settledExecutions must be partially trimmed from oldest to fit.
+      for (let i = 0; i < 12; i++) {
+        submitTask(row, { id: `heavy-${i}`, title: `大任务${i}`, goal: 'g'.repeat(15_600), phase: 'working' })
+      }
+      // Adjust the last active task so project with 40 settledExecutions > 200_000 but trimming oldest makes it fit.
+      const withoutSettled = bytes({ ...row, settledExecutions: undefined })
+      const pad = Math.max(0, 198_500 - withoutSettled)
+      row.tasks.at(-1)!.progress = 'p'.repeat(Math.min(16_000, pad))
+      assert.ok(bytes(row) > 200_000, `expected >200KB with 40 settledExecutions, got ${bytes(row)}`)
+    })
+    saved = await c.store.get('p1')
+    assert.ok(bytes(saved) <= 200_000)
+    assert.ok((saved.settledExecutions?.length ?? 0) > 0 && (saved.settledExecutions?.length ?? 0) < 40)
+    assert.equal(saved.settledExecutions?.some(e => e.dispatchId === 'cap_d_0'), false)
+    assert.equal(saved.settledExecutions?.at(-1)?.dispatchId, 'cap_d_39')
+  } finally { Date.now = realNow; c.stop(); await worker.deactivate() }
+})
