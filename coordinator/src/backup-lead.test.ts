@@ -1041,6 +1041,40 @@ test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发�
     await poll()
     assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
 
+    // 2e. Read succeeded worker_done from an earlier stage of a task is cleared once THAT task submits a later stage,
+    // while a later submit on an unrelated task still does NOT suppress another task's unsubmitted worker_done.
+    const stage1At = new Date(now - 25 * minute).toISOString()
+    const stage1DoneAt = new Date(now - 20 * minute).toISOString()
+    const stage2At = new Date(now - 10 * minute).toISOString()
+    await c.store.mutate(p.ref.id, undefined, row => {
+      submitTask(row, { id: 'multi-stage', title: '多阶段任务', goal: '目标', phase: 'working',
+        executions: [{ runId: p.runId, taskId: 'orca_stage1', dispatchId: 'ctx_stage1', agent: 'antigravity' }] })
+      const t = row.tasks.find(x => x.id === 'multi-stage')!
+      t.submittedAt = stage1At; t.updatedAt = stage1At
+      t.executions[0].submittedAt = stage1At
+    })
+    inboxMessages = [
+      { id: 'msg_stage1_wd', run_id: p.runId, type: 'worker_done', from_handle: 'dispatch:ctx_stage1', to_handle: 'run:' + p.runId,
+        subject: '阶段1完成', body: 'ok', created_at: stage1DoneAt, read: true,
+        payload: { taskId: 'orca_stage1', dispatchId: 'ctx_stage1', outcome: 'succeeded' } }
+    ]
+    // Unrelated task `prog` submitted at -10m must NOT suppress multi-stage's unsubmitted stage-1 report.
+    await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(deliveries.length, 4)
+
+    // Once multi-stage itself submits stage 2 (registering ctx_stage2 without re-listing ctx_stage1), the read stage-1 report is cleared.
+    await c.store.mutate(p.ref.id, undefined, row => {
+      submitTask(row, { id: 'multi-stage', phase: 'working', progress: '已派阶段2',
+        executions: [{ runId: p.runId, taskId: 'orca_stage2', dispatchId: 'ctx_stage2', agent: 'antigravity' }] })
+      const t = row.tasks.find(x => x.id === 'multi-stage')!
+      t.submittedAt = stage2At; t.updatedAt = stage2At
+      t.executions.find(e => e.dispatchId === 'ctx_stage2')!.submittedAt = stage2At
+    })
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    inboxMessages = []
+
     // 3. Unread workspace-agent handoff still triggers detection even if earlier than lastSubmittedAt.
     inboxMessages = [
       { id: 'msg_handoff', run_id: p.runId, type: 'handoff', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
@@ -1048,7 +1082,7 @@ test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发�
     ]
     await poll()
     assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
-    assert.equal(deliveries.length, 4)
+    assert.equal(deliveries.length, 5)
 
     // Clear handoff -> recovers cleanly.
     inboxMessages = []
@@ -1067,7 +1101,7 @@ test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发�
     ]
     await poll()
     assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
-    assert.equal(deliveries.length, 5)
+    assert.equal(deliveries.length, 6)
   } finally { c.stop(); await worker.deactivate() }
 })
 

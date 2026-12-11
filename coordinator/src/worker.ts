@@ -1664,9 +1664,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
             if (submitted ? submitted.has(m.report.id) : m.read) return false
             if (!project || !m.read) return true
             if (m.report.outcome !== 'succeeded') return true
-            const linkedTask = project.tasks.some(t => t.executions.some(e =>
+            const linkedTask = project.tasks.find(t => t.executions.some(e =>
               e.runId === m.report!.runId && e.taskId === m.report!.taskId && e.dispatchId === m.report!.dispatchId))
-            if (linkedTask) return true
+            if (linkedTask) {
+              const at = taskSubmittedAt(project, linkedTask.id)
+              return !(at > 0 && m.at <= at)
+            }
             return !(lastSubmittedAt > 0 && m.at <= lastSubmittedAt)
           }
           if (project && m.status) {
