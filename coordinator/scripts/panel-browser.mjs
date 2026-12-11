@@ -409,8 +409,8 @@ async function setup(options = {}, hub) {
         if (options.rejectLinkFeedback) return { state: 'rejected', requestId: input.requestId, reason: '项目已更新' };
         if (window.fixture.lostLinkFeedback === input.requestId) { const {id,...wire}=input; return { state: 'submitted', requestId: input.requestId, fingerprint:await digest(wire) }; }
         if (input.revision !== project.feedback.revision) return { state: 'rejected', requestId: input.requestId, reason: '项目已更新' };
-        if (!options.laggingReport) project.feedback.tasks = [];
-        project.feedback.revision++;
+        if (!options.laggingReport && !window.fixture.freezeRemoteReport) project.feedback.tasks = [];
+        if (!window.fixture.freezeRemoteReport) project.feedback.revision++;
         if (options.peerProjectPage) {
           const { id, ...wire } = input;
           return { state: 'submitted', requestId: input.requestId, fingerprint: await digest(wire) };
@@ -3221,6 +3221,51 @@ try {
     assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
     await page.setViewportSize({ width: 400, height: 900 });
     assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+  });
+  await setup({ width: 1040, delegatedFeedback: true, peerProjectPage: true });
+  await test('detail page auto-returns once cleared across remote lagging sync, retry recovery, and inbox task-details while keeping partial/failed pages open', async () => {
+    // 1. Remote review with 2 items and lagging peer report: partial submit stays on detail, last submit auto-returns.
+    await page.evaluate(() => {
+      fixture.freezeRemoteReport = true;
+      const task = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
+      task.acceptance.push({ ...task.acceptance[0], id: 'remote-b', title: '对方成果 b', fingerprint: 'version-1-remote-b' });
+      fixture.emit();
+    });
+    await row('对方页面交付').click();
+    await currentLayer().getByRole('heading', { name: '对方成果 b', exact: true }).waitFor();
+    await currentLayer().getByRole('button', { name: '通过', exact: true }).first().click();
+    await dock().getByRole('button', { name: '提交 1 条', exact: true }).click();
+    await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
+    await page.waitForTimeout(850);
+    // Still 1 item remaining -> detail pane stays open with only the remaining item.
+    assert.equal(await page.locator('.wide-pane').isVisible(), true);
+    assert.equal(await currentLayer().getByRole('heading', { name: '对方成果 a', exact: true }).count(), 0);
+    assert.equal(await currentLayer().getByRole('heading', { name: '对方成果 b', exact: true }).count(), 1);
+    await currentLayer().getByRole('button', { name: '通过', exact: true }).click();
+    await dock().getByRole('button', { name: '提交 1 条', exact: true }).click();
+    await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
+    await page.locator('.wide-pane').waitFor({ state: 'hidden' });
+
+    // 2. Remote decision failure keeps detail open with retry; succeeding via retry auto-returns.
+    await row('对方设计决定').click();
+    await currentLayer().getByRole('radio', { name: '浅色', exact: true }).check();
+    await page.evaluate(() => { fixture.linkTimeout = true; });
+    await dock().getByRole('button', { name: '提交 1 条', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: '连接超时' }).waitFor();
+    assert.equal(await page.locator('.wide-pane').isVisible(), true);
+    await retrySubmission().waitFor();
+    await page.evaluate(() => { fixture.linkTimeout = false; });
+    await retrySubmission().click();
+    await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
+    await page.locator('.wide-pane').waitFor({ state: 'hidden' });
+
+    // 3. Local inbox -> 任务详情 -> clearing all pending items auto-returns to home list.
+    await row('页面交付').click();
+    await currentLayer().getByRole('button', { name: '任务详情', exact: true }).click();
+    await currentLayer().getByRole('button', { name: '这 2 项全部通过', exact: true }).click();
+    await dock().getByRole('button', { name: '提交 2 条', exact: true }).click();
+    await page.getByRole('status').filter({ hasText: '已提交 2 条' }).waitFor();
+    await page.locator('.wide-pane').waitFor({ state: 'hidden' });
   });
   assert.deepEqual(errors, []);
   assert.deepEqual(external, []);

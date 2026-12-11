@@ -609,6 +609,7 @@ async function readOverview(seq: number, manual = false) {
       const next: Overview = await req('workspace.overview')
       if (seq !== refreshSeq) return false
       const prevPeers = new Map((all?.links?.peers ?? []).map(p => [p.id, p.status]))
+      pruneRemoteFeedbackLinks(next.links)
       all = next
       for (const p of next.links?.peers ?? []) {
         if (p.status === 'connected' && prevPeers.get(p.id) !== 'connected') clearInlineImageErrors(p.id)
@@ -1963,6 +1964,74 @@ function updateSubmittedProject(project: Project) {
   if (current?.ref.id === project.ref.id) current = project
   updateFeedbackOverview(project)
 }
+type ConfirmedRemote = { revision: number; keys: Set<string>; repliedBlocked: Set<string>; at: number }
+const confirmedRemote = new Map<string, ConfirmedRemote>()
+function pruneRemoteFeedbackLinks(links?: LinksSnapshot) {
+  if (!links || !confirmedRemote.size) return
+  const now = Date.now()
+  for (const [projectId, record] of confirmedRemote) {
+    if (now - record.at > 60_000) { confirmedRemote.delete(projectId); continue }
+    const [peerId, pid] = JSON.parse(projectId) as [string, string]
+    const peer = links.peers.find(p => p.id === peerId)
+    const lists = [peer?.report?.projects, peer?.offlineFeedback].filter(Boolean) as NonNullable<LinksSnapshot['peers'][number]['offlineFeedback']>[]
+    let matched = false
+    for (const list of lists) {
+      const project = list.find(p => p.id === pid)
+      if (!project?.feedback || project.feedback.revision !== record.revision) continue
+      matched = true
+      project.feedback.tasks = project.feedback.tasks.flatMap(t => {
+        const acceptance = t.acceptance.filter(a => !record.keys.has(`acceptance:${t.id}:${a.id}`))
+        const decisions = t.decisions.filter(d => !record.keys.has(`decision:${t.id}:${d.id}`))
+        const discardedBlocked = record.keys.has(`blocked:${t.id}`)
+        const blockedRevision = discardedBlocked ? undefined : t.blockedRevision
+        const blockedStatus = discardedBlocked ? undefined : record.repliedBlocked.has(t.id) ? 'replied' : t.blockedStatus
+        if (!acceptance.length && !decisions.length && blockedRevision === undefined) return []
+        return [{ ...t, acceptance, decisions, blockedRevision, ...(blockedStatus ? { blockedStatus } : { blockedStatus: undefined }) }]
+      })
+    }
+    if (!matched) confirmedRemote.delete(projectId)
+  }
+}
+function recordConfirmedRemote(projectId: string, revision: number | undefined, entries: Draft[]) {
+  if (revision === undefined || !entries.length) return
+  let record = confirmedRemote.get(projectId)
+  if (!record || record.revision !== revision) {
+    record = { revision, keys: new Set(), repliedBlocked: new Set(), at: Date.now() }
+    confirmedRemote.set(projectId, record)
+  } else record.at = Date.now()
+  for (const d of entries) {
+    if (d.kind === 'acceptance') record.keys.add(`acceptance:${d.taskId}:${d.itemId}`)
+    else if (d.kind === 'decision') record.keys.add(`decision:${d.taskId}:${d.itemId}`)
+    else if (d.kind === 'blocked') {
+      if (d.result === 'discarded') record.keys.add(`blocked:${d.taskId}`)
+      else record.repliedBlocked.add(d.taskId)
+    }
+  }
+  pruneRemoteFeedbackLinks(all?.links)
+}
+function closeClearedDetail(origin: Frame, finishedRows: ReadonlySet<string>, submittedTasks: ReadonlySet<string>) {
+  const stillPending = new Set(inboxRows().map(r => r.id))
+  for (const k of expandedRows) if ([...finishedRows].some(id => !stillPending.has(id) && k.endsWith(id))) expandedRows.delete(k)
+  if (origin === active && active !== homeFrame && page.projectId && !openAttempt(page.projectId)) {
+    if (page.inboxRow) {
+      if (finishedRows.has(page.inboxRow) && !stillPending.has(page.inboxRow)) { back(false, true); return true }
+    } else if (page.kind === 'task' && page.id && submittedTasks.has(JSON.stringify([page.projectId, page.id])) &&
+      (stack.at(-2) === homeFrame || !!stack.at(-2)?.page.inboxRow) &&
+      !inboxRows(page.projectId).some(r => r.taskId === page.id)) {
+      back(true, true)
+      return true
+    }
+  }
+  return false
+}
+function submittedMeta(projectId: string, entries: Draft[]) {
+  const rows = new Set<string>(), tasks = new Set<string>()
+  for (const d of entries) {
+    rows.add(inboxKey(projectId, d.taskId, d.kind === 'acceptance' ? 'review' : d.kind))
+    tasks.add(JSON.stringify([projectId, d.taskId]))
+  }
+  return { rows, tasks }
+}
 const feedbackByPeer = new Map<string, Promise<unknown>>()
 function submitGroup(projectId: string, choices: [string, Draft][], rows: InboxRow[], previous?: Attempt, automatic = false) {
   const submit = () => writeFeedbackGroup(projectId, choices, rows, previous, automatic)
@@ -1983,6 +2052,7 @@ async function writeFeedbackGroup(projectId: string, selected: [string, Draft][]
   let revision: number | undefined
   if (!previous) {
     const overview = all, links: LinksSnapshot | undefined = remote ? await req('workspace.links', { operation: 'read' }) : undefined
+    if (links) pruneRemoteFeedbackLinks(links)
     if (links && overview === all) all = { ...all, links }
     const project = links ? remoteSource(projectId, links.peers).project?.feedback : all.projects.find(p => p.ref.id === projectId)
     if (!project) throw Error('项目已隐藏或读不到')
@@ -2044,6 +2114,7 @@ async function writeFeedbackGroup(projectId: string, selected: [string, Draft][]
     else changes.delete(projectId)
   }
   if (updated) updateSubmittedProject(updated)
+  else if (remote) recordConfirmedRemote(projectId, input.revision, entries)
   return entries
 }
 let reconciling = false, reclaimTimer = 0
@@ -2061,8 +2132,11 @@ async function reconcileFeedback() {
       }
       if (a.autoChecked || attemptUnavailable(id)) continue
       try {
+        const origin = active
         const sent = await submitGroup(id, attemptChoices(id, a), a.rows ?? [], a, true)
         notice = `已提交 ${sent.length} 条`
+        const meta = submittedMeta(id, sent)
+        closeClearedDetail(origin, meta.rows, meta.tasks)
       } catch { await readSheets() } // Another panel may already own or have resolved the attempt.
     }
   } catch (e) { error = (e as Error).message }
@@ -2084,12 +2158,15 @@ async function actOnFeedback(work: () => Promise<void>, needsOverview: () => boo
 }
 async function retryFeedback(id: string, attempt: Attempt) {
   flushDrafts()
+  const origin = active
   await actOnFeedback(async () => {
     await edits
     if (draftFailure) throw Error(draftFailure)
     try {
       const sent = await submitGroup(id, attemptChoices(id, attempt), attempt.rows ?? [], attempt)
       notice = `已提交 ${sent.length} 条`
+      const meta = submittedMeta(id, sent)
+      closeClearedDetail(origin, meta.rows, meta.tasks)
     } catch (e) { if (feedbackRequests[id]?.reason !== (e as Error).message) throw e }
   }, () => isRemote(id) || !!feedbackRequests[id]?.rejected)
 }
@@ -2102,11 +2179,19 @@ async function submitFeedback() {
     await edits
     if (draftFailure) throw Error(draftFailure)
     const before = inboxRows()
+    const batchFinished = new Set<string>(), submittedTasks = new Set<string>()
     const results = await Promise.all(groups.map(async ({ id: projectId, items }) => {
       try {
         const rows = before.filter(r => r.projectId === projectId)
         const sent = await submitGroup(projectId, items, rows)
-        for (const row of rows) if (sent.some(d => matchesRow(d, row))) finishing.set(row.id, row)
+        for (const d of sent) {
+          batchFinished.add(inboxKey(projectId, d.taskId, d.kind === 'acceptance' ? 'review' : d.kind))
+          submittedTasks.add(JSON.stringify([projectId, d.taskId]))
+        }
+        for (const row of rows) if (sent.some(d => matchesRow(d, row))) {
+          finishing.set(row.id, row)
+          batchFinished.add(row.id)
+        }
         return { sent: sent.length }
       } catch (e) { return { sent: 0, rejected: { projectId, reason: (e as Error).message } } }
     }))
@@ -2118,14 +2203,9 @@ async function submitFeedback() {
       const id = rejected[0].projectId
       if (!isRemote(id)) toastAction = { label: '去看看', run: () => { void go({ kind: 'project', projectId: id }) } }
     } else if (sent) notice = `已提交 ${sent} 条`
-    if (finishing.size) setTimeout(() => {
-      const closed = origin === active && !!page.inboxRow && finishing.has(page.inboxRow)
-      const finished = [...finishing.keys()]
-      finishing.clear()
-      const stillPending = new Set(inboxRows().map(r => r.id))
-      for (const k of expandedRows) if (finished.some(id => !stillPending.has(id) && k.endsWith(id))) expandedRows.delete(k)
-      if (closed && !stillPending.has(page.inboxRow!)) back(false, true)
-      else render()
+    if (batchFinished.size) setTimeout(() => {
+      for (const id of batchFinished) finishing.delete(id)
+      if (!closeClearedDetail(origin, batchFinished, submittedTasks)) render()
     }, 700)
   }, () => groups.some(({ id }) => isRemote(id) || feedbackRequests[id]?.rejected))
 }
