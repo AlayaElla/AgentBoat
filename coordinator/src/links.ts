@@ -719,8 +719,6 @@ export class WorkspaceLinks {
     if (!link || !artifact) fail(reasonText('denied'))
     if (artifact.url) return artifact.url
     const file = await this.openArtifact(connectionId, ref)
-    if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/plain'].includes(file.type))
-      fail('请右键选择「预览或保存共享文件」查看此成果')
     if (!(await this.data()).peers.some(p => p.id === connectionId && p.state === 'active')) fail(reasonText('offline'))
     return this.artifacts.files.artifactPath(link.id, link.workspaceId, file.key)
   }

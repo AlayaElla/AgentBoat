@@ -2400,7 +2400,7 @@ try {
     await doc.getByRole('button', { name: '关闭' }).click();
     const html = '<h1>文档</h1>', source = Buffer.from(html).toString('base64');
     const download = await openFile('design.html', 'application/octet-stream', source);
-    await download.getByRole('status').filter({ hasText: '当前无法直接打开' }).waitFor();
+    await download.getByRole('status').filter({ hasText: '可直接点击成果打开' }).waitFor();
     await download.getByRole('button', { name: '保存到本机' }).click();
     assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'files.saveAs').at(-1).input), { suggestedName: 'design.html', data: html });
     assert.equal(await download.locator('iframe, object, embed, pre, img, canvas, h1').count(), 0);

@@ -1504,11 +1504,20 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     for (const ref of refs) if (ref.hostId === 'local' && await tryTarget(ref.workspace)) return
     fail('Orca 当前没有可打开成果的工作区')
   }
+  const canBrowseArtifact = (name: string) => /^\.(?:html?|jpe?g|png|gif|webp|svg|avif|bmp|ico|pdf|txt|json|csv|log|xml|ya?ml|mp4|webm)$/i.test(path.extname(name))
   orca.panels.handle('project.openArtifact', async input => {
     const { workspaceId: active } = await orca.host.call('workspace.readContext', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined) ?? {}
     if (input.connectionId !== undefined) {
       const source = await links.browserArtifact(text(input.connectionId, '连接编号', 64), input)
-      await browseArtifactPage(source, active)
+      if (/^https?:\/\//i.test(source)) {
+        await browseArtifactPage(source, active)
+      } else if (isMarkdownArtifact(source)) {
+        await browseArtifactPage(await artifactMarkdownPage(path.dirname(source), source, exportDirectory), active)
+      } else if (canBrowseArtifact(source)) {
+        await browseArtifactPage(source, active)
+      } else {
+        await runtime.revealArtifact(source, false)
+      }
       return { opened: true }
     }
     const { root: directory, workspace, url } = await registeredArtifact(input)
@@ -1518,12 +1527,11 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     }
     const { root, file, info } = await localArtifact(directory, url)
     if (!info.isFile()) fail('成果文件不存在或无法访问')
-    const canBrowse = (name: string) => /^\.(?:html?|jpe?g|png|gif|webp|svg|avif|bmp|ico|pdf|txt|mp4|webm)$/i.test(path.extname(name))
     if (isMarkdownArtifact(url)) {
       if (!isMarkdownArtifact(file)) fail('成果实际文件类型与登记不符')
       await browseArtifactPage(await artifactMarkdownPage(root, file, exportDirectory), active, workspace)
-    } else if (canBrowse(url)) {
-      if (!canBrowse(file) || kindFromFilename(url) !== kindFromFilename(file)) fail('成果实际文件类型与登记不符')
+    } else if (canBrowseArtifact(url)) {
+      if (!canBrowseArtifact(file) || kindFromFilename(url) !== kindFromFilename(file)) fail('成果实际文件类型与登记不符')
       await browseArtifactPage(file, active, workspace)
     } else {
       if (!active || !workspace || workspaceId(workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')

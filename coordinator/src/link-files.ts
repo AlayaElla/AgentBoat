@@ -20,7 +20,11 @@ export type FileChunk = { index: number; offset: number; data: string }
 type Manifest = { key: string; requestId: string; hash: string; at: string; files: LinkFile[] }
 export type ReceivedFile = LinkFile & { path: string }
 const mime = new Map(Object.entries({ '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.txt': 'text/plain', '.svg': 'image/svg+xml', '.md': 'text/markdown', '.markdown': 'text/markdown', '.zip': 'application/zip' }))
+  '.webp': 'image/webp', '.gif': 'image/gif', '.avif': 'image/avif', '.bmp': 'image/bmp', '.ico': 'image/x-icon',
+  '.pdf': 'application/pdf', '.txt': 'text/plain', '.log': 'text/plain', '.yaml': 'text/plain', '.yml': 'text/plain',
+  '.json': 'application/json', '.csv': 'text/csv', '.xml': 'application/xml', '.html': 'text/html', '.htm': 'text/html',
+  '.svg': 'image/svg+xml', '.md': 'text/markdown', '.markdown': 'text/markdown',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.zip': 'application/zip' }))
 export const fileType = (name: string) => mime.get(path.extname(name).toLowerCase()) ?? 'application/octet-stream'
 const hashPattern = /^[a-f0-9]{64}$/
 const segment = (value: string) => /^[\w-]{1,64}$/.test(value) ? value : fail('工作间文件目录编号不正确')

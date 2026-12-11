@@ -150,7 +150,7 @@ export async function previewArtifact(
       blob = new Blob([bytes], { type: file.type })
     }
     status.textContent = !ref ? '' : kindFromFilename(fileName) === 'web'
-      ? '对方共享的是单个网页文件，当前无法直接打开。可保存到本机，或请对方分享网页链接。' : fileMethod ? methodLabel(fileMethod) : ''
+      ? '对方共享的是单个网页文件，可直接点击成果打开，或保存到本机。' : fileMethod ? methodLabel(fileMethod) : ''
     const save = document.createElement('button')
     save.textContent = '保存到本机'
     save.onclick = async () => {

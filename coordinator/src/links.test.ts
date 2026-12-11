@@ -489,12 +489,104 @@ test('peer artifacts use authenticated loopback in both directions, retain owned
     const pdf = Buffer.from('%PDF-1.7\nfixture')
     local.url = path.join(dir, 'review.pdf'); await writeFile(local.url, pdf)
     await b.links.refresh()
-    await assert.rejects(() => b.links.browserArtifact(id, ref), /预览或保存共享文件/)
+    const cachedPdf = await b.links.browserArtifact(id, ref)
+    assert.notEqual(cachedPdf, local.url)
+    assert.deepEqual(await readFile(cachedPdf), pdf)
     const preview = await get()
     assert.equal(preview.type, 'application/pdf')
     assert.deepEqual(Buffer.from(await b.links.readArtifact(id, preview.key, 0), 'base64'), pdf)
     a.links.stop(); await b.links.refresh(); await assert.rejects(get, /离线/)
   } finally { a.links.stop(); b.links.stop(); await rm(root, { recursive: true, force: true }) }
+})
+
+test('cross-workspace project.openArtifact opens markdown, html, svg, json, pdf directly and reveals other files', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agentboat-remote-open-'))
+  const dir = path.join(root, 'peer-project'), exportsDir = path.join(root, 'exports')
+  await mkdir(dir, { recursive: true })
+  const mdFile = path.join(dir, '诊断报告.md')
+  const htmlFile = path.join(dir, '评审页.html')
+  const svgFile = path.join(dir, '图表.svg')
+  const jsonFile = path.join(dir, 'data.json')
+  const zipFile = path.join(dir, 'bundle.zip')
+  await writeFile(mdFile, '# 根因排查报告\n\n| 项 | 结果 |\n| --- | --- |\n| 状态 | 正常 |\n')
+  await writeFile(htmlFile, '<!doctype html><h1>离线评审页</h1>')
+  await writeFile(svgFile, '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4"/></svg>')
+  await writeFile(jsonFile, '{"ok":true}')
+  await writeFile(zipFile, Buffer.from('PK\x05\x06' + '\x00'.repeat(18)))
+
+  const peerProject = sample().project!
+  peerProject.ref = { ...peerProject.ref, path: dir }
+  const task = peerProject.tasks[0]
+  task.artifacts = [
+    { id: 'doc', label: '诊断报告', version: 'v1', url: mdFile },
+    { id: 'page', label: '评审页', version: 'v1', url: htmlFile },
+    { id: 'svg', label: '图表', version: 'v1', url: svgFile },
+    { id: 'json', label: '数据', version: 'v1', url: jsonFile },
+    { id: 'zip', label: '压缩包', version: 'v1', url: zipFile }
+  ]
+  task.acceptance[0].artifactIds = ['doc', 'page', 'svg', 'json', 'zip']
+
+  const browsed: [string, string][] = [], revealed: [string, boolean][] = []
+  let peerC!: ReturnType<typeof createCoordinator>, localC!: ReturnType<typeof createCoordinator>
+  const peerHost = mockHost({ storage: { 'project:p1': peerProject as any } })
+  const localHost = mockHost({ results: {
+    'workspace.readContext': { workspaceId: 'bot-chat', displayName: 'Bot', branch: '', terminals: [] },
+    'workspace.list': { workspaces: [{ id: 'local-wt', kind: 'worktree', name: 'Local', path: refs[0].path, branch: 'main', hostId: 'local' }], truncated: false }
+  } })
+  const peerWorker = await mountWorker({ default: api => { peerC = createCoordinator(api, { projects: async () => [peerProject.ref] }, undefined, path.join(root, 'peer-exports'), testFiles()) } }, { host: peerHost })
+  const localWorker = await mountWorker({ default: api => { localC = createCoordinator(api, {
+    projects: async () => [refs[0]],
+    openArtifactPage: async (workspace, file) => {
+      browsed.push([workspace, file])
+      if (workspace === 'id:bot-chat') throw Object.assign(Error('selector_not_found'), { code: 'selector_not_found' })
+    },
+    revealArtifact: async (file, directory) => { revealed.push([file, directory]) }
+  }, undefined, exportsDir, testFiles()) } }, { host: localHost })
+  try {
+    await peerC.links.rename({ revision: (await peerC.links.snapshot()).revision, name: 'AlayadeMac' })
+    await localC.links.rename({ revision: (await localC.links.snapshot()).revision, name: '本机' })
+    await peerC.links.start(); await localC.links.start()
+    const inv = await peerC.links.invite()
+    const { id } = (await localC.links.join(inv.invitation!.code)).peers[0]
+    await peerC.links.share({ id, revision: (await peerC.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
+    await localC.links.refresh()
+
+    const open = (artifactId: string) => localWorker.request('project.openArtifact', { connectionId: id, projectId: 'p1', taskId: task.id, artifactId })
+
+    // 1. Markdown renders safely to markdown-previews/*.html and opens in Orca browser tab (with Bot-chat fallback).
+    assert.deepEqual(await open('doc'), { opened: true })
+    const mdCalls = browsed.splice(0)
+    assert.deepEqual(mdCalls.map(([w]) => w), ['id:bot-chat', 'id:local-wt'])
+    const mdPreview = mdCalls[1][1]
+    assert.equal(path.dirname(mdPreview), path.join(exportsDir, 'markdown-previews'))
+    const renderedMd = await readFile(mdPreview, 'utf8')
+    assert.match(renderedMd, /<h1>根因排查报告<\/h1>/)
+    assert.match(renderedMd, /<td>正常<\/td>/)
+
+    // 2. HTML, SVG, JSON open directly in Orca browser tab without MIME rejection.
+    for (const [artifactId, expectedExt, expectedContent] of [
+      ['page', '.html', '<h1>离线评审页</h1>'],
+      ['svg', '.svg', '<rect width="4" height="4"/>'],
+      ['json', '.json', '{"ok":true}']
+    ] as const) {
+      assert.deepEqual(await open(artifactId), { opened: true })
+      const opened = browsed.splice(0).at(-1)!
+      assert.equal(opened[0], 'id:local-wt')
+      assert.equal(path.extname(opened[1]).toLowerCase(), expectedExt)
+      assert.ok((await readFile(opened[1], 'utf8')).includes(expectedContent))
+    }
+
+    // 3. Non-browser binary archive caches locally and reveals in file manager without blocking.
+    assert.deepEqual(await open('zip'), { opened: true })
+    assert.equal(browsed.length, 0)
+    assert.equal(revealed.length, 1)
+    assert.equal(revealed[0][1], false)
+    assert.equal(path.extname(revealed[0][0]).toLowerCase(), '.zip')
+  } finally {
+    peerC.stop(); localC.stop()
+    await peerWorker.deactivate(); await localWorker.deactivate()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test('3 MiB peer artifact over a single listener with the production watch and refresh timers', async () => {
