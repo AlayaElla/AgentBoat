@@ -922,7 +922,9 @@ test('local artifact actions validate registered paths and archived tasks before
       await assert.rejects(() => open('a5'), /编辑器权限不足/)
       editorDenied = false
       active = undefined
-      await assert.rejects(() => open('a1'), /当前没有可打开成果的工作区/)
+      await assert.rejects(() => open('a5'), /无法跨工作区打开/)
+      assert.deepEqual(await open('a1'), { opened: true })
+      assert.deepEqual(browsed.pop(), [ref.workspace, await realpath(path.join(docs, files[1]))])
       active = presentation
       await assert.rejects(() => open('a2'), /成果文件不存在或无法访问/)
       await assert.rejects(() => open('a0', refs[0].id), /请选择本项目的本机成果/)
@@ -1148,7 +1150,7 @@ test('artifact categories prefer trusted metadata, then recognized filenames', (
 
 test('artifact page asks Orca to display an encoded local file URL in the target worktree', async () => {
   const file = path.resolve('设计资料 space', '页面 #1.htm'), url = pathToFileURL(file).href
-  let loads = 0, requests = 0, missing = false, timeout = false, unavailable = false
+  let loads = 0, requests = 0, missing = false, timeout = false, unavailable = false, selectorMissing = false
   const runtime = new OrcaRuntime(async () => 'unused', cli => {
     assert.equal(cli, 'unused')
     loads++
@@ -1158,19 +1160,92 @@ test('artifact page asks Orca to display an encoded local file URL in the target
       assert.equal(method, 'browser.tabCreate')
       assert.deepEqual(params, { worktree: 'id:target', url, activate: true, navigation: 'all' })
       if (timeout) throw Object.assign(Error('Timed out'), { code: 'runtime_timeout' })
+      if (selectorMissing) return { ok: false, error: { code: 'selector_not_found', message: 'Worktree not found' } }
       return { ok: true, result: missing ? {} : { browserPageId: 'browser-tab' } }
     } }
   })
   assert.ok(url.endsWith('/%E8%AE%BE%E8%AE%A1%E8%B5%84%E6%96%99%20space/%E9%A1%B5%E9%9D%A2%20%231.htm'))
   await runtime.openArtifactPage('id:target', file)
+  selectorMissing = true
+  await assert.rejects(() => runtime.openArtifactPage('id:target', file),
+    (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'selector_not_found' && /Worktree not found/.test(e.message))
+  selectorMissing = false
   missing = true
   await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Orca 未确认成果标签/)
   timeout = true
   await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Orca 未确认成果标签/)
-  assert.deepEqual([loads, requests], [3, 3])
+  assert.deepEqual([loads, requests], [4, 4])
   unavailable = true
   await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Client missing on this host/)
-  assert.deepEqual([loads, requests], [4, 3])
+  assert.deepEqual([loads, requests], [5, 4])
+})
+
+test('openArtifact falls back from Bot chat or missing active workspace on selector_not_found', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'agentboat-open-fallback-'))
+  const dir = path.join(temp, 'project'), html = path.join(dir, 'review.html'), md = path.join(dir, 'notes.md')
+  const ref = { ...refs[1], path: dir, workspace: 'id:proj-wt' }, p = fresh(ref)
+  const attempts: [string, string][] = []
+  let active: string | undefined = 'bot-chat-ctx', projectWorkspace = ref.workspace, otherWorkspace = 'id:other-wt'
+  let listed: { id: string; kind: 'worktree' | 'folder'; name: string; path: string; branch: string | null; hostId: string | null }[] = []
+  let rejectTargets = new Set<string>(['id:bot-chat-ctx'])
+  let hardError = ''
+  let c!: ReturnType<typeof createCoordinator>
+  try {
+    await mkdir(dir, { recursive: true })
+    await writeFile(html, '<h1>ok</h1>')
+    await writeFile(md, '# ok')
+    submitTask(p, { ...deliverable, artifacts: [
+      { id: 'html', label: '评审页', version: 'v1', url: html },
+      { id: 'md', label: '说明', version: 'v1', url: md },
+      { id: 'web', label: '链接', version: 'v1', url: 'https://example.com/review' }
+    ], acceptance: [] })
+    const host = mockHost({ storage: { 'project:p2': p as any }, results: {
+      'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Bot', branch: '', terminals: [] } : null,
+      'workspace.list': async () => ({ workspaces: listed, truncated: false })
+    } })
+    const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
+      projects: async () => [{ ...refs[0], workspace: otherWorkspace }, { ...ref, workspace: projectWorkspace }],
+      openArtifactPage: async (workspace, file) => {
+        attempts.push([workspace, file])
+        if (hardError) throw Error(hardError)
+        if (rejectTargets.has(workspace)) throw Object.assign(Error('selector_not_found'), { code: 'selector_not_found' })
+      }
+    }, undefined, path.join(temp, 'exports')) } }, { host })
+    try {
+      const open = (artifactId: string) => worker.request('project.openArtifact', { projectId: ref.id, taskId: deliverable.id, artifactId })
+      const realHtml = await realpath(html)
+
+      // 1. Active is a Bot chat context returning selector_not_found -> falls back directly to owning project's worktree.
+      assert.deepEqual(await open('html'), { opened: true })
+      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', realHtml], ['id:proj-wt', realHtml]])
+      assert.equal(host.callsOf('workspace.list').length, 0)
+      assert.deepEqual(await open('web'), { opened: true })
+      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', 'https://example.com/review'], ['id:proj-wt', 'https://example.com/review']])
+      assert.deepEqual(await open('md'), { opened: true })
+      assert.equal(attempts.splice(0).at(-1)![0], 'id:proj-wt')
+
+      // 2. Both active and owning project worktree return selector_not_found -> falls back to local worktree in workspace.list (preferring worktree over folder, skipping remote).
+      rejectTargets = new Set(['id:bot-chat-ctx', 'id:proj-wt'])
+      listed = [
+        { id: 'remote-wt', kind: 'worktree', name: 'Remote', path: '/remote', branch: 'main', hostId: 'ssh:box' },
+        { id: 'local-folder', kind: 'folder', name: 'Folder', path: dir, branch: null, hostId: 'local' },
+        { id: 'local-wt', kind: 'worktree', name: 'Local WT', path: dir, branch: 'main', hostId: 'local' }
+      ]
+      assert.deepEqual(await open('html'), { opened: true })
+      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx', 'id:proj-wt', 'id:local-wt'])
+
+      // 3. Non-selector_not_found errors stop immediately without trying other worktrees.
+      hardError = 'Orca 未确认成果标签，请查看当前工作区的标签'
+      await assert.rejects(() => open('html'), /Orca 未确认成果标签/)
+      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx'])
+      hardError = ''
+
+      // 4. Missing active + empty project/list/catalog worktrees -> clear error.
+      active = undefined; projectWorkspace = ''; otherWorkspace = ''; listed = []
+      await assert.rejects(() => open('html'), /当前没有可打开成果的工作区/)
+      assert.equal(attempts.length, 0)
+    } finally { c.stop(); await worker.deactivate() }
+  } finally { await rm(temp, { recursive: true, force: true }) }
 })
 
 test('artifact reveal passes native paths as arguments and accepts Explorer exit code 1', async () => {

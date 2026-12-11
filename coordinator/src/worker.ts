@@ -10,7 +10,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { takeoverActive, taskState, waitingForProjectLead, actingMain, type AgentSession, type Project, type ProjectLead, type ProjectRef, type Snapshot, type SourceEvent, type Delivery, type MessagingSnapshot } from './model'
 import type { ProjectLeadRequest } from './protocol'
 import { FeishuSources, notifyFeishu, verifyFeishuDecision, type MessageTransport } from './feishu'
-import { OrcaRuntime, defaultExecutable, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
+import { OrcaRuntime, defaultExecutable, isSelectorNotFound, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
 import { ProjectStore, compareTaskTime, expireArtifact, fail, feedback, fingerprint, fresh, isCompletedTaskPinned, markDecisionReplied, markItemLocated, maxMessageLength, notifyWorkspace, object, overview, retainRecent, receiveEvent, recordSource, submitTask, submittedReports, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash } from './link-messages'
@@ -1479,18 +1479,41 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const info = await stat(file).catch(() => fail('成果文件不存在或无法访问'))
     return { root, file, info }
   }
+  const workspaceSelector = (value?: string) => !value ? '' : /^(?:id:|identity:|folder:)/.test(value) ? value : `id:${value}`
+  async function browseArtifactPage(source: string, active?: string, preferred?: string) {
+    const tried = new Set<string>()
+    const tryTarget = async (raw?: string) => {
+      const target = workspaceSelector(raw)
+      if (!target || tried.has(target)) return false
+      tried.add(target)
+      try {
+        await runtime.openArtifactPage(target, source)
+        return true
+      } catch (e) {
+        if (isSelectorNotFound(e)) return false
+        throw e
+      }
+    }
+    if (await tryTarget(active)) return
+    if (await tryTarget(preferred)) return
+    const listed = await orca.host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
+    const locals = (listed?.workspaces ?? []).filter(w => (w.hostId ?? 'local') === 'local')
+    locals.sort((a, b) => Number(a.kind !== 'worktree') - Number(b.kind !== 'worktree'))
+    for (const w of locals) if (await tryTarget(w.id)) return
+    const { refs } = await availableProjects().catch(() => ({ refs: [] as ProjectRef[] }))
+    for (const ref of refs) if (ref.hostId === 'local' && await tryTarget(ref.workspace)) return
+    fail('Orca 当前没有可打开成果的工作区')
+  }
   orca.panels.handle('project.openArtifact', async input => {
-    const { workspaceId: active } = await orca.host.call('workspace.readContext', {}, { signal: AbortSignal.timeout(readTimeout) }) ?? {}
-    if (!active) fail('Orca 当前没有可打开成果的工作区')
-    const target = /^(?:id:|identity:|folder:)/.test(active) ? active : `id:${active}`
+    const { workspaceId: active } = await orca.host.call('workspace.readContext', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined) ?? {}
     if (input.connectionId !== undefined) {
       const source = await links.browserArtifact(text(input.connectionId, '连接编号', 64), input)
-      await runtime.openArtifactPage(target, source)
+      await browseArtifactPage(source, active)
       return { opened: true }
     }
     const { root: directory, workspace, url } = await registeredArtifact(input)
     if (/^https?:\/\//i.test(url)) {
-      await runtime.openArtifactPage(target, url)
+      await browseArtifactPage(url, active, workspace)
       return { opened: true }
     }
     const { root, file, info } = await localArtifact(directory, url)
@@ -1498,12 +1521,12 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const canBrowse = (name: string) => /^\.(?:html?|jpe?g|png|gif|webp|svg|avif|bmp|ico|pdf|txt|mp4|webm)$/i.test(path.extname(name))
     if (isMarkdownArtifact(url)) {
       if (!isMarkdownArtifact(file)) fail('成果实际文件类型与登记不符')
-      await runtime.openArtifactPage(target, await artifactMarkdownPage(root, file, exportDirectory))
+      await browseArtifactPage(await artifactMarkdownPage(root, file, exportDirectory), active, workspace)
     } else if (canBrowse(url)) {
       if (!canBrowse(file) || kindFromFilename(url) !== kindFromFilename(file)) fail('成果实际文件类型与登记不符')
-      await runtime.openArtifactPage(target, file)
+      await browseArtifactPage(file, active, workspace)
     } else {
-      if (!workspace || workspaceId(workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')
+      if (!active || !workspace || workspaceId(workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')
       await orca.host.call('editor.open', { workspaceId: workspaceId(active), path: path.relative(root, file).split(path.sep).join('/') }, { signal: AbortSignal.timeout(readTimeout) })
     }
     return { opened: true }

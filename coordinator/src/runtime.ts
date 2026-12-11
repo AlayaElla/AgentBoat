@@ -132,6 +132,11 @@ export function projectLeadQuotaReceipt(result: any, sessionId: string, runId: s
   return { completedAt: turn.completedAt as number, sourceBodies }
 }
 
+export function isSelectorNotFound(error: unknown) {
+  return (error as { code?: unknown } | null)?.code === 'selector_not_found'
+    || /selector_not_found/i.test(error instanceof Error ? error.message : String(error ?? ''))
+}
+
 export class OrcaRuntime implements CoordinatorRuntime {
   private cachedExecutable?: { value: string; until: number }
   private pendingExecutable?: Promise<string>
@@ -153,7 +158,12 @@ export class OrcaRuntime implements CoordinatorRuntime {
     try {
       const client = this.artifactClient(executable, readTimeout)
       const reply = await client.call('browser.tabCreate', { worktree: workspace, url: url.href, activate: true, navigation: 'all' }, { timeoutMs: readTimeout })
-      if (!reply.ok) fail(reply.error?.message ?? 'Orca 未打开成果标签')
+      if (!reply.ok) {
+        const err = reply.error as { code?: string; message?: string } | undefined
+        const error = new Error(err?.message ?? 'Orca 未打开成果标签')
+        if (typeof err?.code === 'string' && err.code) Object.assign(error, { code: err.code })
+        throw error
+      }
       result = reply.result as { browserPageId?: string } | undefined
     } catch (e) {
       const error = e as { code?: string; killed?: boolean } | null

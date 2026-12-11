@@ -53,14 +53,21 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     const second = { ...structuredClone(project), ref: refs[1] }
     const hidden = { ...fresh({ ...refs[1], id: 'hidden' }), hidden: true }
     const host = mockHost({ storage: { 'project:p1': project as any, 'project:p2': second as any, 'project:hidden': hidden as any,
-      workspace: { version: 1, revision: 1, runId: `workspace-${name}`, requests: [] } } })
-    const notices: [string, string][] = []
+      workspace: { version: 1, revision: 1, runId: `workspace-${name}`, requests: [] } }, results: {
+      'workspace.readContext': { workspaceId: 'bot-chat', displayName: 'Bot', branch: '', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'local-wt', kind: 'worktree', name: 'Local', path: refs[0].path, branch: 'main', hostId: 'local' }], truncated: false }
+    } })
+    const notices: [string, string][] = [], browsed: [string, string][] = []
     let c!: ReturnType<typeof createCoordinator>
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [...refs, hidden.ref],
+      openArtifactPage: async (workspace, file) => {
+        browsed.push([workspace, file])
+        if (workspace === 'id:bot-chat') throw Object.assign(Error('selector_not_found'), { code: 'selector_not_found' })
+      },
       send: async (run, item) => { notices.push([run, item.body]); return {} } }) } }, { host })
     await c.links.rename({ revision: (await c.links.snapshot()).revision, name })
     await c.links.start()
-    return { c, worker, notices, project }
+    return { c, worker, notices, browsed, project }
   }
   const a = await open('甲工作间'), b = await open('乙工作间')
   let resumeReports = () => {}
@@ -98,6 +105,8 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     assert.equal(shared[0].feedback?.tasks[0].artifacts[0].registeredAt, review.artifacts[0].registeredAt)
     const browserRef = { projectId: 'p1', taskId: review.id, artifactId: review.artifacts[0].id }
     assert.equal(await b.c.links.browserArtifact(id, browserRef), 'https://example.com/preview')
+    assert.deepEqual(await b.worker.request('project.openArtifact', { connectionId: id, ...browserRef }), { opened: true })
+    assert.deepEqual(b.browsed.splice(0), [['id:bot-chat', 'https://example.com/preview'], ['id:local-wt', 'https://example.com/preview']])
     await assert.rejects(() => b.c.links.browserArtifact(id, { ...browserRef, projectId: 'p2' }), /未开放/)
     a.c.links.stop()
     const offline = (await b.c.links.refresh()).peers[0]
