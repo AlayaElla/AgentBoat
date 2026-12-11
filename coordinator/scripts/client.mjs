@@ -1,4 +1,4 @@
-import { activeUserDataPath, executable, ownerMessages, release } from './orca-cli.mjs';
+import { activeUserDataPath, currentCaller, executable, ownerMessages, release } from './orca-cli.mjs';
 import { installedRequest } from './cli-bridge.mjs';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -24,7 +24,7 @@ const leadActions = ['lead-take', 'lead-ready', 'lead-handoff', 'lead-resume'];
 const leadAction = leadActions.includes(operation);
 const allowed = [...leadActions, 'projects', 'overview', 'main-read', 'main-bind', 'project-lead', 'project-lead-switch', 'project-lead-bind', 'message', 'read', 'bind', 'submit', 'feedback', 'feedback-file', 'reply-decision', 'owner-messages', 'worker-feedback', 'feishu-reply', 'links-read', 'links-refresh', 'links-invite', 'links-cancel-invite', 'links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send', 'hide', 'restore', 'delete', 'main-targets', 'connections', 'connection-read', 'connection-check', 'connection-send', 'connection-reply'];
 if (!allowed.includes(operation)) throw new Error('用法：node client.mjs projects|overview|main-read|main-targets|connections | connection-read|connection-check <名字> | main-bind|project-lead-switch|project-lead-bind|connection-send|connection-reply|links-send < stdin | read|project-lead <projectId> | bind|submit|message|feedback|feishu-reply|hide|restore|delete <input.json>');
-const caller = process.env.ORCA_AGENT_SESSION_ID ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID}` : process.env.ORCA_TERMINAL_HANDLE;
+const caller = currentCaller();
 const profileEnv = release ? { ...process.env, ORCA_USER_DATA_PATH: activeUserDataPath() } : process.env;
 const currentRun = () => JSON.parse(execFileSync(executable, ['orchestration', 'run-current', '--environment', 'local', '--json', '--full'], { encoding: 'utf8', windowsHide: true, env: profileEnv, timeout: 25000, maxBuffer: 1024 * 1024 }));
 
@@ -208,11 +208,6 @@ try {
       if (Array.isArray(view.peers)) {
         const peer = view.peers.find(p => p.id === input.id.trim());
         reply.result.result = { id: input.id, requestId: input.requestId, revision: view.revision, pendingMessages: peer?.pendingMessages ?? null };
-      }
-    } else if (operation === 'feishu-reply') {
-      if (Array.isArray(view.deliveries)) {
-        const delivery = view.deliveries.find(d => d.id === `agent-reply:${input.requestId.trim()}`);
-        reply.result.result = { eventId: input.eventId, requestId: input.requestId, revision: view.revision, state: delivery?.state ?? 'uncertain', error: delivery?.error };
       }
     } else if (operation === 'connection-send' || operation === 'connection-reply') {
       if (Array.isArray(view.a2a?.entries)) {

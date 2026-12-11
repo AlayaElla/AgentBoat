@@ -216,13 +216,10 @@ test('feedback attachment notices run the active candidate client or the aligned
   process.env.ORCA_USER_DATA_PATH = profile;
   t.after(() => { if (oldProfile === undefined) delete process.env.ORCA_USER_DATA_PATH; else process.env.ORCA_USER_DATA_PATH = oldProfile; });
   const kind = process.platform === 'win32' ? 'junction' : 'dir';
-  const previous = version('a'), oldClient = path.join(previous, client);
+  const previous = version('a');
   const candidate = path.join(temp, "Candidate's approved folder");
   cpSync(previous, candidate, { recursive: true });
   symlinkSync(previous, stable, kind);
-  // Restore the two parser differences from before feedback-file was introduced.
-  writeFileSync(oldClient, readFileSync(oldClient, 'utf8').replace("const feedbackFile = operation === 'feedback-file';", 'const feedbackFile = false;').replace(", 'feedback-file',", ','));
-  await assert.rejects(run([path.join(stable, client), 'feedback-file']), /用法：node client\.mjs projects/);
 
   const { build } = await import('esbuild');
   const orca = realpathSync(path.isAbsolute(executable) ? executable : execFileSync('which', [executable], { encoding: 'utf8' }).trim());

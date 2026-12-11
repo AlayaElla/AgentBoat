@@ -16,6 +16,8 @@ export function userDataPath(platform = process.platform, env = process.env, hom
     : path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'orca'));
 }
 
+export const currentCaller = (env = process.env) =>
+  env.ORCA_AGENT_SESSION_ID ? `orca_session_id:${env.ORCA_AGENT_SESSION_ID}` : env.ORCA_TERMINAL_HANDLE;
 export const pluginKey = 'alayaella.agentboat';
 // The worker is bundled at the release root while client and hook scripts keep their source layout.
 const workerRelease = existsSync(new URL('./setup.mjs', import.meta.url)) && existsSync(new URL('./orca-plugin.json', import.meta.url));

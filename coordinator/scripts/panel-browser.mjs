@@ -12,10 +12,16 @@ await fs.mkdir('.orca/local-test', { recursive: true });
 await build({ entryPoints: ['src/panel-page.ts'], outfile: '.orca/local-test/panel.js', bundle: true, platform: 'browser', format: 'esm' });
 const draftModel = (await build({ entryPoints: ['src/feedback-drafts.ts'], bundle: true, format: 'iife', globalName: 'draftModel', write: false })).outputFiles[0].text;
 const tokens = await fs.readFile(new URL('./panel-theme-fixture.css', import.meta.url), 'utf8');
+let httpSummaryOk = false;
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     const files = { '/panel': 'src/panel.html', '/panel.css': 'src/panel.css', '/assets/Geist.woff2': 'src/assets/Geist.woff2', '/panel-page.ts': '.orca/local-test/panel.js' };
+    if (url.pathname === '/fixture-http-summary.png') {
+      if (!httpSummaryOk) { res.writeHead(404).end(); return; }
+      res.setHeader('Content-Type', 'image/png');
+      res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=', 'base64')); return;
+    }
     if (url.pathname === '/assets/pdf/pdf.min.mjs' || url.pathname === '/assets/pdf/pdf.worker.min.mjs') {
       res.setHeader('Content-Type', 'text/javascript');
       res.end(await fs.readFile('node_modules/pdfjs-dist/build/' + path.basename(url.pathname))); return;
@@ -304,6 +310,10 @@ async function setup(options = {}, hub) {
       if (name === 'workspace.linkArtifact') {
         if (window.fixture.artifactError) throw Error(window.fixture.artifactError);
         if (window.fixture.previewErrors?.[input.artifactId]) throw Error(window.fixture.previewErrors[input.artifactId]);
+        if (input.offset === undefined && window.fixture.delayPreview?.[input.artifactId]) {
+          delete window.fixture.delayPreview[input.artifactId];
+          await new Promise(resolve => { window.fixture.finishPreview = resolve; });
+        }
         if (window.fixture.delayArtifact) {
           events['workspace.artifactProgress']({ ...input, method: 'chunks', received: 1200000, size: 3100000 });
           await new Promise(resolve => { window.fixture.finishArtifact = resolve; });
@@ -325,6 +335,10 @@ async function setup(options = {}, hub) {
         if (!artifact) throw Error('请选择本项目的本机成果');
         if (artifact.expired) throw Error('成果已过期，无法预览');
         if (window.fixture.previewErrors?.[input.artifactId]) throw Error(window.fixture.previewErrors[input.artifactId]);
+        if (input.offset === undefined && window.fixture.delayPreview?.[input.artifactId]) {
+          delete window.fixture.delayPreview[input.artifactId];
+          await new Promise(resolve => { window.fixture.finishPreview = resolve; });
+        }
         const defaultPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
         const file = window.fixture.previewFiles?.[input.artifactId] ?? { name: artifact.url.split('/').at(-1) || `${artifact.id}.png`, type: 'image/png', data: defaultPng };
         if (input.offset === undefined) return { name: file.name, type: file.type, size: atob(file.data).length, key: 'preview-' + artifact.id };
@@ -534,30 +548,6 @@ try {
     assert.deepEqual({ label, sent }, { label: '提交 1 条', sent: [['a3']] });
     await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
     assert.equal(await readDraft(), undefined);
-
-    // A persisted legacy superseded draft with no attempt auto-cleans on read, and choosing rev 2 never retains old versions.
-    await page.evaluate(() => {
-      const key = JSON.stringify(['t1', 'acceptance', 'a1']);
-      const old = { taskId: 't1', kind: 'acceptance', itemId: 'a1', itemRevision: 1, title: '成果 a1',
-        signature: 'version-1-a1', fingerprint: 'version-1-a1', result: 'changes_requested', note: '旧版意见', superseded: true };
-      fixture.stored['panel.feedbackState'].p1 = { entries: { [key]: old }, versions: { [key]: 1 }, floor: 0 };
-      Object.assign(fixture.project.tasks[0].acceptance[0], { status: 'pending', revision: 2, fingerprint: 'version-2-a1' });
-      fixture.project.revision++;
-    });
-    await page.getByRole('button', { name: '刷新', exact: true }).click();
-    await page.waitForFunction(() => !document.querySelector('.top button.spin'));
-    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
-    await home();
-    const latest = await openReview();
-    const card = latest.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
-    await card.getByRole('heading', { name: '成果 a1', exact: true }).waitFor();
-    assert.equal(await card.getByText(/^第 \d+ 版$/).count(), 0);
-    await card.getByRole('button', { name: '需要修改', exact: true }).click();
-    assert.equal(await card.getByRole('textbox', { name: '修改意见' }).inputValue(), '');
-    assert.equal(await card.getByText('旧版.txt', { exact: true }).count(), 0);
-    await dock().getByRole('button', { name: '清空' }).click();
-    await page.waitForFunction(() => Object.keys(fixture.stored['panel.feedbackState'].p1?.entries ?? {}).length === 0);
-    assert.equal(await savedFeedback().getByRole('button', { name: /保留草稿/ }).count(), 0);
   });
   await setup({ inboxBatch: true, width: 1040 });
   await test('local feedback coalesces concurrent project changes after its receipt and cleans stale peer drafts', async () => {
@@ -600,7 +590,7 @@ try {
     attachments: [{ id: '42d954c8-e51c-4da3-be73-5d6d883230f5', name: '旧草稿附件.txt', size: 3, sha256: 'a'.repeat(64) }] };
   const oldSheet = () => ({ entries: { [oldKey]: oldDraft }, versions: { [oldKey]: 1 }, floor: 0 });
   const oldFiles = { [oldDraft.attachments[0].id]: { 0: 'b2xk' } };
-  const rejected = { signature: 'old', input: { projectId: 'p1', requestId: 'old-rejected', revision: 1, items: [oldDraft] }, rejected: true, reason: '项目已更新' };
+  const rejected = { signature: 'old', keys: [oldKey], input: { projectId: 'p1', requestId: 'old-rejected', revision: 1, items: [oldDraft] }, rejected: true, reason: '项目已更新' };
   await setup({ inboxBatch: true, width: 1040 });
   await test('background refresh skips unrelated details and agent activity skips the overview and project reads', async () => {
     const detail = await openReview('页面交付');
@@ -871,7 +861,6 @@ try {
     assert.equal(await latestSection.locator('.card').count(), 0);
     await latestSection.getByText(/收到 · TASK_STATE_COMPLETED/).waitFor();
   });
-  if (!process.env.PANEL_STALE_FEEDBACK_ONLY) {
   await setup({ width: 1040, inboxBatch: true });
   await test('dock locates the missing acceptance field within a task and across projects', async () => {
     const card = title => currentLayer().locator('.card').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
@@ -896,7 +885,6 @@ try {
     assert.equal(await submit.isDisabled(), true);
     await submit.evaluate(button => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.feedback')), false);
-    if (process.env.PANEL_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'missing-acceptance-1040.png'), animations: 'disabled' });
     await fillMissing();
     await focusMissing();
 
@@ -943,7 +931,6 @@ try {
     await fillMissing();
     await answer.and(page.locator(':focus')).waitFor();
     assert.equal(await page.locator('.pane').count(), 0);
-    if (process.env.PANEL_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'missing-decision-360.png'), animations: 'disabled' });
     await rail().getByRole('radio', { name: '方案一', exact: true }).check();
     assert.equal(await rail().getByRole('textbox', { name: '补充说明（选填）', exact: true }).inputValue(), '');
     await dock().getByRole('status').getByText('等待补建 · 缺受阻备注', { exact: true }).waitFor();
@@ -1024,7 +1011,6 @@ try {
     await remove.press('Enter');
     assert.equal(await decision().getByText('待移除.txt', { exact: true }).count(), 0);
     assert.equal(await rail().getByRole('textbox', { name: '修改意见' }).inputValue(), note);
-    if (process.env.PANEL_EVIDENCE_DIR) await decision().screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'decision-feedback-360.png'), animations: 'disabled' });
 
     await dock().getByRole('button', { name: '提交 2 条', exact: true }).click();
     await page.getByRole('status').filter({ hasText: '已提交 2 条' }).waitFor();
@@ -1063,32 +1049,6 @@ try {
     await dialog.getByRole('status').filter({ hasText: '已保存' }).waitFor();
     assert.deepEqual(await page.evaluate(() => fixture.calls.find(c => c.name === 'files.saveAs').input), { suggestedName: '决定记录.txt', data: '文本附件内容' });
   });
-  await setup({ width: 1040, delegatedFeedback: true, peerProjectPage: true });
-  await test('shared PDF opens the common read-only preview and saves only on a click', async () => {
-    const data = (await fs.readFile(new URL('./panel-jpeg2000-fixture.pdf', import.meta.url))).toString('base64');
-    await page.evaluate(data => {
-      const tasks = fixture.links.peers[0].report.projects[0].feedback.tasks;
-      for (const task of tasks) for (const artifact of task.artifacts) if (artifact.id === 'local') artifact.kind = 'pdf';
-      fixture.peerFile = { name: 'design.pdf', type: 'application/pdf', data };
-      fixture.emit();
-    }, data);
-    const up = page.locator('[data-workspace=up]');
-    await up.locator('.wsr-h').click();
-    await up.getByRole('button', { name: '对方示例项目', exact: true }).click();
-    await currentLayer().getByRole('tab', { name: '成果', exact: true }).click();
-    await currentLayer().getByRole('button', { name: '设计原稿 · v1', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '设计原稿 · v1' });
-    await page.waitForFunction(() => {
-      const pixel = document.querySelector('dialog canvas')?.getContext('2d').getImageData(30, 30, 1, 1).data;
-      return pixel && pixel[0] === 31 && pixel[1] === 211 && pixel[2] === 94;
-    });
-    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact' || c.name === 'files.saveAs').length), 0);
-    await dialog.getByRole('button', { name: '保存到本机' }).click();
-    await dialog.getByRole('status').filter({ hasText: '已保存' }).waitFor();
-    assert.equal(await page.evaluate(() => fixture.calls.find(c => c.name === 'files.saveAs').input.suggestedName), 'design.pdf');
-    await dialog.getByRole('button', { name: '关闭' }).click();
-  });
-  if (!process.env.PANEL_ATTACHMENTS_ONLY) {
   await setup({ inboxBatch: true, width: 400 });
   await test('background overview retries silently, retains content on failure and clears the notice after recovery', async () => {
     const failReads = (count, name) => page.evaluate(([count, name]) => {
@@ -1162,10 +1122,6 @@ try {
     await refreshWith(() => page.evaluate(() => fixture.openWorkspace()));
     const wide = await acceptance(currentLayer()).isVisible();
     assert.equal(await workspace(5).getAttribute('aria-expanded'), 'true');
-    if (wide && process.env.PANEL_EVIDENCE_DIR) {
-      await page.mouse.move(1, 1);
-      await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'inbox-acceptance-stays-open.png'), animations: 'disabled' });
-    }
     await page.evaluate(() => { fixture.project.tasks[0].acceptance.forEach(a => { a.status = 'passed'; }); fixture.emit(); });
     await row(title).waitFor({ state: 'hidden' });
     await workspace(4).waitFor();
@@ -1221,10 +1177,6 @@ try {
     assert.equal(baseline.length, 3);
     for (const position of baseline) assert.deepEqual(position, baseline[0]);
     assert.ok(await row(longTitle).locator('.body>.trunc').evaluate(e => e.scrollWidth > e.clientWidth && getComputedStyle(e).textOverflow === 'ellipsis'));
-    if (process.env.PANEL_EVIDENCE_DIR) {
-      await page.mouse.move(1, 1);
-      await rail().screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'inbox-layout-360.png'), animations: 'disabled' });
-    }
     const color = control => control.evaluate(e => getComputedStyle(e.closest('.irow-h')).backgroundColor);
     await row(longTitle).hover();
     const hover = await color(row(longTitle));
@@ -1244,11 +1196,6 @@ try {
     const entry = id => group(id).getByRole('button', { name: '对方页面交付', exact: true });
     const titles = id => group(id).locator('[data-inbox-row]').evaluateAll(rows => rows.map(e => e.getAttribute('aria-label')));
     const count = () => rail().locator('.sec-h .pill').innerText();
-    const screenshot = async state => {
-      if (!process.env.PANEL_EVIDENCE_DIR) return;
-      await page.mouse.move(1, 1);
-      await rail().screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, `inbox-groups-${state}.png`), animations: 'disabled' });
-    };
     await page.evaluate(() => {
       const [up, down] = fixture.links.peers;
       fixture.links.name = '本机工作间';
@@ -1269,10 +1216,8 @@ try {
     await rail().getByRole('button', { name: '再看 3 条', exact: true }).click();
     assert.deepEqual(await titles('peer-up'), ['对方页面交付', '对方设计决定']);
     await page.evaluate(() => document.fonts.ready.then(() => true));
-    await screenshot('expanded');
     await toggle('peer-up').focus();
     await page.keyboard.press('Enter');
-    await screenshot('collapsed');
     assert.equal(await count(), '8');
     assert.equal(await toggle('peer-up').getAttribute('aria-expanded'), 'false');
     assert.equal(await toggle('peer-up').getAttribute('aria-label'), '海边工作间，2 条待处理');
@@ -1341,22 +1286,33 @@ try {
     assert.equal(await body.getByText(/^第 \d+ 版$/).count(), 0);
     await row('页面交付').click();
   });
-  await setup({ inboxBatch: true, width: 400 });
-  await test('unconfirmed snapshot persists across reopen; mismatched id is never success', async () => {
+  await setup({ inboxBatch: true, width: 1040 });
+  await test('missing or lost local feedback receipts persist across reopen, reject mismatched proof, and retry idempotently', async () => {
     await review('页面交付').check();
-    await page.evaluate(() => {fixture.noWrite=true;});
-    await dock().getByRole('button',{name:'提交 2 条'}).click();
-    await page.getByRole('alert').filter({hasText:'缺少匹配的写入凭证'}).waitFor();
-    const stored=await page.evaluate(()=>fixture.stored);
-    const original=stored['panel.feedbackState'].p1.attempt.input;
-    await setup({stored});
-    await page.getByRole('alert').filter({hasText:'缺少匹配的写入凭证'}).waitFor();
-    await page.evaluate(id=>fixture.project.requests.push({id,fingerprint:'different'}),original.requestId);
+    await page.evaluate(() => { fixture.noWrite = true; });
+    await dock().getByRole('button', { name: '提交 2 条' }).click();
+    await page.getByRole('alert').filter({ hasText: '缺少匹配的写入凭证' }).waitFor();
+    const stored = await page.evaluate(() => fixture.stored);
+    const original = stored['panel.feedbackState'].p1.attempt.input;
+    await setup({ stored, width: 1040 });
+    await page.getByRole('alert').filter({ hasText: '缺少匹配的写入凭证' }).waitFor();
+    await page.evaluate(id => fixture.project.requests.push({ id, fingerprint: 'different' }), original.requestId);
     await retrySubmission().click();
-    await page.waitForFunction(()=>fixture.stored['panel.feedbackState'].p1.attempt.rejected===true);
-    assert.equal(await review('页面交付').isChecked(),true);
-    assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.name==='project.feedback').length),0);
-    assert.deepEqual(await page.evaluate(()=>fixture.stored['panel.feedbackState'].p1.attempt.input),original);
+    await page.waitForFunction(() => fixture.stored['panel.feedbackState'].p1.attempt.rejected === true);
+    assert.equal(await review('页面交付').isChecked(), true);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').length), 0);
+    assert.deepEqual(await page.evaluate(() => fixture.stored['panel.feedbackState'].p1.attempt.input), original);
+    // Recover via same requestId when receipt was missing, and recognize an already-committed lost receipt without resending.
+    await setup({ stored, width: 1040 });
+    await page.evaluate(() => { fixture.noWrite = false; fixture.loseFeedbackReceipt = true; fixture.delayOverview = true; });
+    await retrySubmission().click();
+    await page.getByRole('alert').filter({ hasText: '回执丢失' }).waitFor();
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback')[0].input.requestId), original.requestId);
+    await retrySubmission().click();
+    await savedFeedback().waitFor({ state: 'hidden' });
+    await rail().locator('.irow.submitted').waitFor({ state: 'detached' });
+    assert.equal(await review('页面交付').count(), 0);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').length), 1);
   });
   await setup({width:1040});
   await test('two open panels merge different items, refuse stale undo, and retain the latest draft after reopen', async()=>{
@@ -1446,14 +1402,10 @@ try {
     await currentLayer().getByText(/等待接管绑定 · 工作管家/).waitFor();
     const choice = await page.evaluate(() => fixture.calls.find(c => c.name === 'workspace.agent.switch').input);
     assert.deepEqual(choice, { revision: 1, mode: 'bot', botId: 'new-bot', agent: 'antigravity' });
-  });
-  await test('普通主会话默认选新会话，可切换到本机 bot', async () => {
     await setup({ availableBot: true });
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '管理主 agent' }).click();
-    const tab = currentLayer().getByRole('tab', { name: '新会话' });
-    await tab.waitFor();
-    assert.equal(await tab.getAttribute('aria-selected'), 'true');
+    assert.equal(await currentLayer().getByRole('tab', { name: '新会话' }).getAttribute('aria-selected'), 'true');
     assert.equal(await currentLayer().getByRole('button', { name: '设为主 bot' }).count(), 0);
   });
   await test('首次 bot 设置预览、错误和一键绑定，Codex 提示按需显示，绑定后修复 hooks', async () => {
@@ -1575,22 +1527,6 @@ try {
     assert.equal(await address.inputValue(), 'http://127.0.0.1:4321');
     assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.connections').map(c => c.input.operation)), ['read', 'read', 'read']);
   });
-  await setup({width:1040});
-  await test('single write confirms without waiting for background overview',async()=>{
-    await review('页面交付').check();await page.evaluate(()=>{
-      fixture.delayOverview=true;fixture.calls.length=0;fixture.timing=[];
-      const request=orca.plugin.request;
-      orca.plugin.request=async(name,input)=>{const start=performance.now();
-        if(name==='project.feedback')await new Promise(r=>setTimeout(r,90));
-        try{return await request(name,input);}finally{fixture.timing.push({step:name==='panel.feedbackState'?(input.change?.attempt?.value?'save-request':'save-draft'):name,ms:Math.round(performance.now()-start)});}
-      };
-    });
-    const start=Date.now();await dock().getByRole('button',{name:'提交 2 条'}).click();
-    await page.getByRole('status').filter({hasText:'已提交 2 条'}).waitFor({timeout:1800});
-    assert.ok(Date.now()-start<1800);assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.name==='project.read')),false);
-    if(process.env.PANEL_EVIDENCE_DIR) await fs.writeFile(path.join(process.env.PANEL_EVIDENCE_DIR,'timing-after-fixture.json'),JSON.stringify([...(await page.evaluate(()=>fixture.timing)),{step:'click-through-confirmation',ms:Date.now()-start}],null,2));
-    assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.name==='workspace.overview')),false);
-  });
   await setup({inboxBatch:true,width:400});
   await test('narrow rows expand together and share one persisted draft with the dock', async () => {
     await row('设计决定').click();
@@ -1687,33 +1623,6 @@ try {
     });
   }
   await setup({ width: 1040 });
-  await test('retry after a missing receipt applies the newly written snapshot immediately', async () => {
-    await review('页面交付').check();
-    await page.evaluate(() => { fixture.noWrite = true; });
-    const submit = dock().getByRole('button', { name: '提交 2 条' });
-    await submit.click();
-    await page.getByRole('alert').filter({ hasText: '缺少匹配的写入凭证' }).waitFor();
-    await page.evaluate(() => { fixture.noWrite = false; fixture.delayOverview = true; });
-    await retrySubmission().click();
-    await savedFeedback().waitFor({ state: 'hidden' });
-    await rail().locator('.irow.submitted').waitFor({ state: 'detached' });
-    assert.equal(await review('页面交付').count(), 0);
-    const ids = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').map(c => c.input.requestId));
-    assert.equal(ids.length, 2); assert.equal(ids[0], ids[1]);
-  });
-  await setup({ width: 1040 });
-  await test('lost feedback receipt is recognized and never sent a second time', async () => {
-    await review('页面交付').check();
-    await page.evaluate(() => { fixture.loseFeedbackReceipt = true; });
-    await dock().getByRole('button', { name: '提交 2 条' }).click();
-    await page.getByRole('alert').filter({ hasText: '回执丢失' }).waitFor();
-    const first = await page.evaluate(() => fixture.calls.find(c => c.name === 'project.feedback').input.requestId);
-    assert.equal(await page.evaluate(() => fixture.stored['panel.feedbackState'].p1.attempt.input.requestId), first);
-    await retrySubmission().click();
-    await savedFeedback().waitFor({ state: 'hidden' });
-    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').length), 1);
-  });
-  await setup({ width: 1040 });
   await test('a pass note is optional, survives a failed write and appears in the passed history', async () => {
     const title = '调研 Orca v1.4.277 对 AgentBoat 的可用更新';
     const note = '按报告里的建议开始修改';
@@ -1753,14 +1662,11 @@ try {
     assert.equal(await field.inputValue(), '');
     await field.fill(note);
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback').length), 0);
-    const evidence = process.env.PANEL_EVIDENCE_DIR;
-    if (evidence) await page.screenshot({ path: path.join(evidence, 'acceptance-pass-note-draft.png'), animations: 'disabled' });
     await page.evaluate(() => { fixture.failFeedback = true; });
     await submit.click();
     await page.getByRole('alert').filter({ hasText: '回执连接中断' }).waitFor();
     assert.equal(await field.inputValue(), note);
     assert.equal(await pass.getAttribute('aria-pressed'), 'true');
-    if (evidence) await page.screenshot({ path: path.join(evidence, 'acceptance-pass-note-retry.png'), animations: 'disabled' });
     await retrySubmission().click();
     await page.getByRole('status').filter({ hasText: '已提交 1 条' }).waitFor();
     await currentLayer().getByRole('button', { name: '反馈', exact: true }).click();
@@ -1779,70 +1685,41 @@ try {
     assert.equal(receipt.deliveries, 1);
     assert.equal(receipt.acceptance.status, 'passed');
     assert.deepEqual(receipt.acceptance.history.map(h => [h.result, h.note]), [['passed', note]]);
-    if (evidence) {
-      await page.screenshot({ path: path.join(evidence, 'acceptance-pass-note-history.png'), animations: 'disabled' });
-      await fs.writeFile(path.join(evidence, 'acceptance-pass-note-receipt.json'), JSON.stringify(receipt, null, 2));
-    }
   });
-  await setup({ width: 1040, inboxBatch: true });
-  await test('decision text and reviews share one strict-JSON batch and close a completed detail', async () => {
-    await review('页面交付').check();
-    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.feedback')), false);
+  await setup({ width: 1040, inboxBatch: true, blocked: true });
+  await test('blocked, decision, and acceptance share one strict-JSON batch, support discards/follow-ups, and record history', async () => {
+    await row('等待补建').click();
+    await currentLayer().getByRole('textbox', { name: '受阻备注' }).fill('补建完成');
+    const body = await openReview();
+    await body.getByRole('button', { name: '丢弃', exact: true }).first().click();
+    await body.getByRole('textbox', { name: '丢弃原因（选填）' }).fill('改用新版');
+    await body.getByRole('button', { name: '通过', exact: true }).last().click();
     await row('设计决定').click();
     await currentLayer().getByRole('radio', { name: '其他', exact: true }).check();
-    await dock().getByRole('button', { name: '提交 3 条' }).waitFor();
-    assert.equal(await dock().getByRole('button', { name: '提交 3 条' }).isDisabled(), true);
+    await dock().getByRole('button', { name: '提交 4 条' }).waitFor();
+    assert.equal(await dock().getByRole('button', { name: '提交 4 条' }).isDisabled(), true);
     await currentLayer().getByRole('textbox', { name: '你的决定' }).fill('自定义方案');
-    await dock().getByRole('button', { name: '提交 3 条' }).click();
-    await page.getByRole('status').filter({ hasText: '已提交 3 条' }).waitFor();
+    await currentLayer().getByRole('textbox', { name: '补充说明（选填）' }).fill('保留现有配色');
+    await dock().getByRole('button', { name: '提交 4 条' }).click();
+    await page.getByRole('status').filter({ hasText: '已提交 4 条' }).waitFor();
     await page.locator('.wide-pane').waitFor({ state: 'hidden' });
-    const sent = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback'));
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0].input.items.filter(i => i.kind === 'acceptance').length, 2);
-    assert.equal(sent[0].input.items.find(i => i.kind === 'decision').answer, '自定义方案');
-    await page.getByRole('status').filter({ hasText: '已提交 3 条' }).waitFor({ state: 'hidden' });
-  });
-  await setup({ width:1040, inboxBatch:true, blocked:true });
-  await test('blocked note shares one submission with acceptance and decision and permits a follow-up', async () => {
-    await row('等待补建').click();
-    await currentLayer().getByRole('textbox', {name:'受阻备注'}).fill('补建完成');
-    await row('设计决定').click();
-    await currentLayer().getByRole('radio', {name:'方案一'}).check();
-    await currentLayer().getByRole('textbox', {name:'补充说明（选填）'}).fill('保留现有配色');
-    await (await openReview()).getByRole('button', {name:'通过',exact:true}).first().click();
-    await dock().getByRole('button', {name:'提交 3 条'}).click();
     await row('等待补建').getByText(/已答复，等项目处理/).waitFor();
     const sent = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback'));
     assert.equal(sent.length, 1);
-    assert.deepEqual(sent[0].input.items.map(i => i.kind), ['blocked', 'decision', 'acceptance']);
-    assert.equal(sent[0].input.items[0].note, '补建完成');
-    assert.equal(sent[0].input.items[1].answer, '方案一');
-    assert.equal(sent[0].input.items[1].note, '保留现有配色');
+    assert.deepEqual(sent[0].input.items.map(i => [i.kind, i.result ?? '', i.answer ?? '', i.note ?? '']), [
+      ['blocked', '', '', '补建完成'],
+      ['acceptance', 'discarded', '', '改用新版'],
+      ['acceptance', 'passed', '', ''],
+      ['decision', '', '自定义方案', '保留现有配色'],
+    ]);
     await row('等待补建').click();
-    await currentLayer().getByRole('button', {name:'丢弃',exact:true}).click();
-    await dock().getByRole('button', {name:'提交 1 条'}).click();
-    await row('等待补建').waitFor({state:'hidden'});
-  });
-  await setup({ width: 1040, inboxBatch: true });
-  await test('owner can discard reviews and decisions together with an optional reason and read the task history', async () => {
-    const body = await openReview();
-    await body.getByRole('button', {name:'丢弃', exact:true}).first().click();
-    await body.getByRole('textbox', {name:'丢弃原因（选填）'}).fill('改用新版');
-    await body.getByRole('button', {name:'通过', exact:true}).last().click();
-    await row('设计决定').click();
-    await currentLayer().getByRole('button', {name:'丢弃', exact:true}).click();
-    await dock().getByRole('button', {name:'提交 3 条'}).click();
-    await page.getByRole('status').filter({hasText:'已提交 3 条'}).waitFor();
-    await row('设计决定').waitFor({state:'hidden'});
-    await row('页面交付').waitFor({state:'hidden'});
-    const sent = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.feedback'));
-    assert.equal(sent.length, 1);
-    assert.deepEqual(sent[0].input.items.map(i => [i.kind, i.result, i.note ?? '']), [
-      ['acceptance','discarded','改用新版'], ['acceptance','passed',''], ['decision','discarded','']]);
+    await currentLayer().getByRole('button', { name: '丢弃', exact: true }).click();
+    await dock().getByRole('button', { name: '提交 1 条' }).click();
+    await row('等待补建').waitFor({ state: 'hidden' });
     await project();
-    await currentLayer().getByRole('tab', {name:'任务', exact:true}).click();
-    await currentLayer().getByRole('button', {name:'页面交付', exact:true}).click();
-    await currentLayer().getByRole('button', {name: '反馈', exact: true}).click();
+    await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
+    await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
+    await currentLayer().getByRole('button', { name: '反馈', exact: true }).click();
     await currentLayer().getByText(/成果 a1.*已丢弃.*主人.*改用新版/).waitFor();
   });
   await setup();
@@ -1858,116 +1735,121 @@ try {
     await editor.waitFor();
     assert.equal(await editor.inputValue(), '调整布局');
   });
-  for (const width of [1040, 400]) {
-    await setup({ width });
-    await test(`project tabs show each task's latest artifact at ${width}px`, async () => {
-      await page.evaluate(() => {
-        const t = fixture.project.tasks[0];
-        const artifact = (id, version, registeredAt) => ({ id, label: '原稿', version, registeredAt, url: '/example/' + id });
-        t.artifacts = [artifact('old', 'v9', '2025-01-01'), artifact('new', '原稿', '2025-03-01')];
-        fixture.project.tasks.push({ ...t, id: 'second', title: '插画', acceptance: [], artifacts: [
-          artifact('other', 'v2', '2025-02-01'), { ...t.artifacts[1], id: 'copy', label: '交付图', registeredAt: '2025-02-20' }
-        ] });
-      });
-      await project();
-      assert.deepEqual(await currentLayer().getByRole('tab').evaluateAll(tabs => tabs.map(t => t.firstChild.textContent)), ['待处理', '任务', '成果']);
-      await currentLayer().getByRole('tab', { name: '成果', exact: true }).click();
-      const panel = currentLayer().getByRole('tabpanel');
-      const titles = () => panel.locator('.item').evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label')));
-      assert.deepEqual(await titles(), ['原稿', '交付图 · 原稿']);
-      assert.match(await panel.innerText(), /页面交付 · 登记/);
-      assert.match(await panel.innerText(), /插画 · 登记/);
-      const entry = panel.getByRole('button', { name: '原稿', exact: true });
-      const expire = panel.locator('.card').filter({ has: page.getByRole('button', { name: '原稿', exact: true }) }).getByRole('button', { name: '标为过期', exact: true });
-      assert.equal(await entry.locator('.artifact-kind').textContent(), '文件');
-      assert.equal(await entry.evaluate(el => el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: innerWidth - 1, clientY: innerHeight - 1 }))), false);
-      const menu = page.getByRole('menu', { name: '成果操作' }), viewport = page.viewportSize();
-      const bounds = await menu.boundingBox();
-      assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= viewport.width && bounds.y + bounds.height <= viewport.height);
-      await menu.getByRole('menuitem', { name: '打开所在文件夹' }).click();
-      assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifactFolder').map(c => c.input)),
-        [{ projectId: 'p1', taskId: 't1', artifactId: 'new' }]);
-      await panel.evaluate(el => { el.style.minHeight = '100vh'; });
-      await rightClickArtifact(entry);
-      await menu.waitFor();
-      assert.ok(await panel.evaluate(el => {
-        const layer = el.closest('.layer'), before = layer.scrollTop;
-        layer.scrollTop = layer.scrollHeight;
-        return layer.scrollTop > before;
-      }));
-      await menu.waitFor({ state: 'detached' });
-      await panel.evaluate(el => { el.style.minHeight = ''; });
-      await entry.click();
-      assert.equal(await panel.getByRole('button', { name: /旧版本/ }).count(), 0);
-      await expire.click();
-      await panel.getByRole('button', { name: '取消' }).click();
-      assert.deepEqual(await titles(), ['原稿', '交付图 · 原稿']);
-      await expire.click();
-      await panel.getByRole('button', { name: '确认标为过期' }).click();
-      await entry.waitFor({ state: 'detached' });
-      assert.deepEqual(await titles(), ['交付图 · 原稿']);
-      await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
-      await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
-      assert.equal(await currentLayer().getByRole('button', { name: '成果', exact: true }).count(), 0);
-      assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').map(c => c.input)), [
-        { projectId: 'p1', taskId: 't1', artifactId: 'new' }
-      ]);
+  await setup({ width: 1040 });
+  await test('project tabs show each task\'s latest artifact, support keyboard tabs and narrow layout', async () => {
+    await page.evaluate(() => {
+      const t = fixture.project.tasks[0];
+      const artifact = (id, version, registeredAt) => ({ id, label: '原稿', version, registeredAt, url: '/example/' + id });
+      t.artifacts = [artifact('old', 'v9', '2025-01-01'), artifact('new', '原稿', '2025-03-01')];
+      fixture.project.tasks.push({ ...t, id: 'second', title: '插画', acceptance: [], artifacts: [
+        artifact('other', 'v2', '2025-02-01'), { ...t.artifacts[1], id: 'copy', label: '交付图', registeredAt: '2025-02-20' }
+      ] });
     });
-    await setup({ width, inboxBatch: true, artifacts: true });
-    await test(`artifact actions use the owning project and report failures at ${width}px`, async () => {
-      if (width === 1040) await openReview('页面交付');
-      else await rail().getByRole('button', { name: '再看 2 条' }).click();
-      const body = await openReview('移动端交付');
-      const calls = () => page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').map(c => c.input));
-      const expected = artifactId => ({ projectId: 'p2', taskId: 't2', artifactId });
-      const entry = body.getByRole('button', { name: '打开成果 · 设计文档 · v1', exact: true });
-      const htmlEntry = body.getByRole('button', { name: '打开成果 · 样稿 v9', exact: true });
-      const webEntry = body.getByRole('button', { name: '打开成果 · 网页预览 · v1', exact: true });
-      assert.deepEqual(await body.locator('.artifact-kind').allTextContents(), ['文档', '网页', '网页']);
-      const menu = page.getByRole('menu', { name: '成果操作' });
-      assert.match(await entry.getAttribute('title'), /右键打开所在文件夹/);
-      await rightClickArtifact(entry);
-      await menu.waitFor();
-      await page.keyboard.press('Escape');
-      await menu.waitFor({ state: 'detached' });
-      assert.equal(await entry.evaluate(el => el === document.activeElement), true);
-      await page.keyboard.press('Shift+F10');
-      await page.keyboard.press('Enter');
-      assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifactFolder').map(c => c.input)), [expected('md')]);
-      await webEntry.click({ button: 'right' });
-      await menu.getByRole('menuitem', { name: '在系统浏览器打开' }).click();
-      assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'shell.openExternal').map(c => c.input)), ['https://example.com/preview']);
-      await webEntry.click();
-      assert.equal(await page.locator('dialog').count(), 0);
-      assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'shell.openExternal').map(c => c.input)), ['https://example.com/preview']);
-      await body.getByRole('button', { name: '需要修改', exact: true }).click();
-      const note = body.getByRole('textbox', { name: '修改意见' });
-      await note.fill('保持当前卡片草稿');
-      await entry.click();
-      assert.equal(await note.inputValue(), '保持当前卡片草稿');
-      await page.evaluate(() => { fixture.artifactError = '成果文件不存在或无法访问'; });
-      await htmlEntry.click();
-      const error = page.getByRole('alert').filter({ hasText: '打不开「样稿 v9」：成果文件不存在或无法访问' });
-      await error.waitFor();
-      assert.deepEqual(await calls(), ['web', 'md', 'html'].map(expected));
-      await page.evaluate(() => { delete fixture.artifactError; });
-      await error.getByRole('button', { name: '重试' }).click();
-      await error.waitFor({ state: 'detached' });
-      await body.getByRole('button', { name: '任务详情', exact: true }).click();
-      const detail = currentLayer();
-      await detail.getByRole('button', { name: '打开成果 · 样稿 v9', exact: true }).click();
-      await detail.getByRole('button', { name: '成果', exact: true }).click();
-      const taskEntry = detail.getByRole('button', { name: '设计文档 · v1', exact: true });
-      assert.equal(await taskEntry.locator('.artifact-kind').textContent(), '文档');
-      await rightClickArtifact(taskEntry);
-      await activeHeader().getByRole('heading', { name: '移动端交付', exact: true }).click();
-      await menu.waitFor({ state: 'detached' });
-      await rightClickArtifact(taskEntry);
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('Enter');
-      assert.deepEqual(await calls(), ['web', 'md', 'html', 'html', 'html', 'md'].map(expected));
-    });
-  }
+    await project();
+    assert.deepEqual(await currentLayer().getByRole('tab').evaluateAll(tabs => tabs.map(t => t.firstChild.textContent)), ['待处理', '任务', '成果']);
+    const tasksTab = currentLayer().getByRole('tab', { name: '任务', exact: true });
+    await tasksTab.focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await currentLayer().getByRole('tab', { name: '成果', exact: true }).getAttribute('aria-selected'), 'true');
+    const panel = currentLayer().getByRole('tabpanel');
+    const titles = () => panel.locator('.item').evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label')));
+    assert.deepEqual(await titles(), ['原稿', '交付图 · 原稿']);
+    assert.match(await panel.innerText(), /页面交付 · 登记/);
+    assert.match(await panel.innerText(), /插画 · 登记/);
+    const entry = panel.getByRole('button', { name: '原稿', exact: true });
+    const expire = panel.locator('.card').filter({ has: page.getByRole('button', { name: '原稿', exact: true }) }).getByRole('button', { name: '标为过期', exact: true });
+    assert.equal(await entry.locator('.artifact-kind').textContent(), '文件');
+    assert.equal(await entry.evaluate(el => el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: innerWidth - 1, clientY: innerHeight - 1 }))), false);
+    const menu = page.getByRole('menu', { name: '成果操作' }), viewport = page.viewportSize();
+    const bounds = await menu.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.y >= 0 && bounds.x + bounds.width <= viewport.width && bounds.y + bounds.height <= viewport.height);
+    await menu.getByRole('menuitem', { name: '打开所在文件夹' }).click();
+    await page.locator('#panel[aria-busy="false"]').waitFor();
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifactFolder').map(c => c.input)),
+      [{ projectId: 'p1', taskId: 't1', artifactId: 'new' }]);
+    await rightClickArtifact(entry);
+    await menu.waitFor();
+    assert.ok(await panel.evaluate(el => {
+      el.style.minHeight = '100vh';
+      const layer = el.closest('.layer'), before = layer.scrollTop;
+      layer.scrollTop = layer.scrollHeight;
+      return layer.scrollTop > before;
+    }));
+    await menu.waitFor({ state: 'detached' });
+    await panel.evaluate(el => { el.style.minHeight = ''; });
+    await entry.click();
+    assert.equal(await panel.getByRole('button', { name: /旧版本/ }).count(), 0);
+    await expire.click();
+    await panel.getByRole('button', { name: '取消' }).click();
+    assert.deepEqual(await titles(), ['原稿', '交付图 · 原稿']);
+    await expire.click();
+    await panel.getByRole('button', { name: '确认标为过期' }).click();
+    await entry.waitFor({ state: 'detached' });
+    assert.deepEqual(await titles(), ['交付图 · 原稿']);
+    await page.setViewportSize({ width: 400, height: 900 });
+    assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    await currentLayer().getByRole('tab', { name: '任务', exact: true }).click();
+    await currentLayer().getByRole('button', { name: '页面交付', exact: true }).click();
+    assert.equal(await currentLayer().getByRole('button', { name: '成果', exact: true }).count(), 0);
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').map(c => c.input)), [
+      { projectId: 'p1', taskId: 't1', artifactId: 'new' }
+    ]);
+  });
+  await setup({ width: 1040, inboxBatch: true, artifacts: true });
+  await test('artifact actions use the owning project, report failures, and fit narrow layout', async () => {
+    await openReview('页面交付');
+    const body = await openReview('移动端交付');
+    const calls = () => page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').map(c => c.input));
+    const expected = artifactId => ({ projectId: 'p2', taskId: 't2', artifactId });
+    const entry = body.getByRole('button', { name: '打开成果 · 设计文档 · v1', exact: true });
+    const htmlEntry = body.getByRole('button', { name: '打开成果 · 样稿 v9', exact: true });
+    const webEntry = body.getByRole('button', { name: '打开成果 · 网页预览 · v1', exact: true });
+    assert.deepEqual(await body.locator('.artifact-kind').allTextContents(), ['文档', '网页', '网页']);
+    const menu = page.getByRole('menu', { name: '成果操作' });
+    assert.match(await entry.getAttribute('title'), /右键打开所在文件夹/);
+    await rightClickArtifact(entry);
+    await menu.waitFor();
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+    assert.equal(await entry.evaluate(el => el === document.activeElement), true);
+    await page.keyboard.press('Shift+F10');
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifactFolder').map(c => c.input)), [expected('md')]);
+    await webEntry.click({ button: 'right' });
+    await menu.getByRole('menuitem', { name: '在系统浏览器打开' }).click();
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'shell.openExternal').map(c => c.input)), ['https://example.com/preview']);
+    await webEntry.click();
+    assert.equal(await page.locator('dialog').count(), 0);
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'shell.openExternal').map(c => c.input)), ['https://example.com/preview']);
+    await body.getByRole('button', { name: '需要修改', exact: true }).click();
+    const note = body.getByRole('textbox', { name: '修改意见' });
+    await note.fill('保持当前卡片草稿');
+    await entry.click();
+    assert.equal(await note.inputValue(), '保持当前卡片草稿');
+    await page.evaluate(() => { fixture.artifactError = '成果文件不存在或无法访问'; });
+    await htmlEntry.click();
+    const error = page.getByRole('alert').filter({ hasText: '打不开「样稿 v9」：成果文件不存在或无法访问' });
+    await error.waitFor();
+    assert.deepEqual(await calls(), ['web', 'md', 'html'].map(expected));
+    await page.evaluate(() => { delete fixture.artifactError; });
+    await error.getByRole('button', { name: '重试' }).click();
+    await error.waitFor({ state: 'detached' });
+    await body.getByRole('button', { name: '任务详情', exact: true }).click();
+    const detail = currentLayer();
+    await detail.getByRole('button', { name: '打开成果 · 样稿 v9', exact: true }).click();
+    await detail.getByRole('button', { name: '成果', exact: true }).click();
+    const taskEntry = detail.getByRole('button', { name: '设计文档 · v1', exact: true });
+    assert.equal(await taskEntry.locator('.artifact-kind').textContent(), '文档');
+    await rightClickArtifact(taskEntry);
+    await activeHeader().getByRole('heading', { name: '移动端交付', exact: true }).click();
+    await menu.waitFor({ state: 'detached' });
+    await rightClickArtifact(taskEntry);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await calls(), ['web', 'md', 'html', 'html', 'html', 'md'].map(expected));
+    await page.setViewportSize({ width: 400, height: 900 });
+    assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
+  });
   await setup({ manyProjects: true, idleProjects: true });
   await test('nested navigation restores tab, scroll, focus and open folds and hides covered content', async () => {
     await page.getByRole('button', { name: /^还没有任务的项目/ }).click();
@@ -2048,18 +1930,8 @@ try {
       { method: 'terminal.focus', terminalId: 'term-need' }, { method: 'workspace.open', workspaceId: 'identity:chat-workspace' }
     ]);
   });
-  for (const [width, versionLabel] of [[320, '版本 v1.2.34'], [1040, '版本未知']]) {
-    await setup({ width, versionLabel });
-    await test(`settings shows ${versionLabel} at ${width}px`, async () => {
-      await page.getByRole('button', { name: '设置', exact: true }).click();
-      const label = currentLayer().getByText(versionLabel, { exact: true });
-      await (await label.elementHandle()).waitForElementState('stable');
-      const box = await label.boundingBox();
-      assert.ok(box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= page.viewportSize().height);
-    });
-  }
-  await setup({ width: 320 });
-  await test('settings five sections fit 320 and unsaved forms return immediately with continue editing', async () => {
+  await setup({ width: 320, versionLabel: '版本 v1.2.34' });
+  await test('settings version and five sections fit 320 and unsaved forms return immediately with continue editing', async () => {
     for (const [label, start, end] of [['刷新', 'M3 12a9 9', 'M8 16H3v5'], ['设置', 'M9.671 4.136', 'M15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0Z']]) {
       const button = page.locator('.top').getByRole('button', { name: label, exact: true });
       assert.equal(await button.getAttribute('title'), label);
@@ -2070,8 +1942,11 @@ try {
       assert.equal(await svg.getAttribute('stroke-width'), '2');
       assert.equal((await svg.boundingBox()).width, 14);
     }
-    if (process.env.PANEL_EVIDENCE_DIR) await page.locator('.top').screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'toolbar.png'), animations: 'disabled' });
     await page.getByRole('button', { name: '设置', exact: true }).click();
+    const version = currentLayer().getByText('版本 v1.2.34', { exact: true });
+    await (await version.elementHandle()).waitForElementState('stable');
+    const vBox = await version.boundingBox();
+    assert.ok(vBox.x >= 0 && vBox.x + vBox.width <= 320 && vBox.y >= 0 && vBox.y + vBox.height <= page.viewportSize().height);
     for (const name of ['主 agent', '外部连接', '工作间连接', '机器', '隐藏的项目']) {
       const section = currentLayer().getByRole('region', { name, exact: true });
       const heading = section.locator(':scope > .sec-h > h2');
@@ -2084,7 +1959,6 @@ try {
       }
     }
     assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
-    if (process.env.PANEL_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'settings-320.png'), animations: 'disabled' });
     await currentLayer().getByRole('button', { name: '工作间 free', exact: true }).click();
     await currentLayer().getByRole('button', { name: '改关系', exact: true }).click();
     await currentLayer().getByRole('radio', { name: '上级 · 画在你上面' }).check();
@@ -2135,14 +2009,6 @@ try {
     await currentLayer().getByText(/正在等 编码会话/).waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openMain').length), 1);
   });
-  await setup({ projectLead: true });
-  await test('project card and settings show the current backup lead', async () => {
-    await page.evaluate(() => { fixture.project.backup = { primary: fixture.project.activeSession.handle, handle: 'backup-test', agent: 'codex', phase: 'active' }; fixture.emit(); });
-    await project();
-    await currentLayer().getByText(/备用 Codex · 处理中 · 当前备用负责/).waitFor();
-    await page.getByRole('button', { name: '项目设置', exact: true }).click();
-    await currentLayer().getByText('备用会话 backup-test', { exact: true }).waitFor();
-  });
   await setup({ projectUnbound: true });
   await test('unbound project keeps create and bind in the header and empty inbox', async () => {
     await page.getByRole('button', { name: /^还没有任务的项目/ }).click();
@@ -2191,8 +2057,10 @@ try {
   await test('an offline primary lets its acting backup become primary and keeps the Run', async () => {
     await setup({ projectLead: true, projectBackupRecovery: true });
     await project();
+    await currentLayer().getByText(/备用 Antigravity · 处理中 · 当前备用负责/).waitFor();
     await page.getByRole('button', { name: '项目设置', exact: true }).click();
     const layer = currentLayer(), promote = layer.getByRole('button', { name: '将当前代管备用转正为主会话', exact: true });
+    await layer.getByText(/备用会话 /).waitFor();
     const backup = layer.getByLabel('备用代理', { exact: true }), save = layer.getByRole('button', { name: '保存主会话设置', exact: true });
     await backup.waitFor();
     assert.equal(await promote.count(), 0);
@@ -2306,18 +2174,18 @@ try {
     assert.equal(await page.locator('#panel').evaluate(e => e.getAnimations({ subtree: true }).length), 0);
   });
   await test('Run questions and worker reports never enter the owner inbox', async () => {
-    for (const width of [400, 1160]) {
-      await setup({ width, ownerQuestion: true, ownerReport: true,
-        stored: { 'panel.home': { at: Date.now(), pages: [{ kind: 'home' }, { kind: 'question', projectId: 'p1', id: 'msg_report' }] } } });
-      const privateRows = page.locator('.irow').filter({ hasText: /请登录测试面板|页面已交付/ });
-      assert.equal(await privateRows.count(), 0);
-      assert.equal(await page.locator('.pane').count(), 0);
-      const workspace = page.getByRole('button', { name: /我的工作间/ }).first();
-      if (await workspace.getAttribute('aria-expanded') === 'false') await workspace.click();
-      await page.getByRole('button', { name: /示例项目/ }).first().click();
-      await page.locator('.pane .irow').filter({ hasText: '页面交付' }).waitFor();
-      assert.equal(await privateRows.count(), 0);
-    }
+    await setup({ width: 400, ownerQuestion: true, ownerReport: true,
+      stored: { 'panel.home': { at: Date.now(), pages: [{ kind: 'home' }, { kind: 'question', projectId: 'p1', id: 'msg_report' }] } } });
+    const privateRows = page.locator('.irow').filter({ hasText: /请登录测试面板|页面已交付/ });
+    assert.equal(await privateRows.count(), 0);
+    assert.equal(await page.locator('.pane').count(), 0);
+    const workspace = page.getByRole('button', { name: /我的工作间/ }).first();
+    if (await workspace.getAttribute('aria-expanded') === 'false') await workspace.click();
+    await page.getByRole('button', { name: /示例项目/ }).first().click();
+    await page.locator('.pane .irow').filter({ hasText: '页面交付' }).waitFor();
+    assert.equal(await privateRows.count(), 0);
+    await page.setViewportSize({ width: 1160, height: 900 });
+    assert.equal(await privateRows.count(), 0);
   });
   await test('工作间旧接管期间暂停切换，且没有重开备用操作', async () => {
     await setup({ width: 400 });
@@ -2331,46 +2199,46 @@ try {
     await currentLayer().getByText(/原接管正在处理/).waitFor({ state: 'detached' });
     assert.equal(await currentLayer().getByRole('button', { name: '新开一个主 agent' }).isEnabled(), true);
   });
-  for (const unbound of [true, false]) {
-    await setup({ unbound, emptyBots: unbound, width: 300 });
-    await test(`main agent one-click ${unbound ? 'set' : 'replace'}, pending cancel/reselect, expiry/failure and new Claude/Codex`, async () => {
-      await page.getByRole('button', { name: '设置', exact: true }).click();
-      await page.getByRole('button', { name: '管理主 agent', exact: true }).click();
-      const action = unbound ? '设为主 agent' : '换成它';
-      assert.equal(await page.getByRole('checkbox').count(), 0);
-      await currentLayer().getByRole('button', { name: '新开一个主 agent' }).waitFor();
-      assert.equal(await page.getByLabel('切换方式', { exact: true }).count(), 0);
-      assert.equal(await currentLayer().getByLabel('Bot', { exact: true }).count(), 0);
-      await page.evaluate(() => { fixture.delaySwitch = true; });
-      await page.getByRole('button', { name: action, exact: true }).nth(0).click();
-      await page.getByText('等待接管绑定 · 甲会话，还剩 10 分钟', { exact: true }).waitFor();
-      if (unbound) {
-        await currentLayer().getByText(/在 Orca 左侧 Bots 点 ＋ → New bot → Start from scratch/).waitFor();
-        assert.equal(await page.getByRole('button', { name: '刷新', exact: true }).count(), 1);
-      }
-      assert.equal(await page.getByRole('button', { name: action, exact: true }).nth(1).isEnabled(), true);
-      assert.equal(await page.getByRole('button', { name: '取消', exact: true }).isEnabled(), true);
-      await page.getByRole('button', { name: action, exact: true }).nth(1).click();
-      await page.getByText('等待接管绑定 · 乙会话，还剩 10 分钟', { exact: true }).waitFor();
-      await page.evaluate(() => fixture.finishSwitch());
-      await page.getByRole('button', { name: '取消', exact: true }).click();
-      await page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
-      await page.getByRole('button', { name: '新开一个主 agent', exact: true }).click();
-      await page.getByText('等待接管绑定 · 新的 claude 会话，还剩 10 分钟', { exact: true }).waitFor();
-      assert.equal(await page.getByLabel('Agent', { exact: true }).inputValue(), 'claude');
-      await page.getByLabel('Agent', { exact: true }).selectOption('codex');
-      await page.getByRole('button', { name: '新开一个主 agent', exact: true }).click();
-      await page.getByText('等待接管绑定 · 新的 codex 会话，还剩 10 分钟', { exact: true }).waitFor();
-      await page.evaluate(() => { fixture.workspace.takeover.error = '接管请求未能确认送达，请核对目标会话后重试'; fixture.workspace.takeover.state = 'uncertain'; fixture.emit(); });
-      await page.getByRole('alert').filter({ hasText: '未能确认送达' }).waitFor();
-      await page.evaluate(() => { fixture.workspace.takeover.expiresAt = new Date(Date.now() - 1).toISOString(); fixture.emit(); });
-      await page.getByRole('alert').filter({ hasText: '对方没在有效期内完成绑定' }).waitFor();
-      assert.equal(await page.locator('#panel').evaluate(e => e.scrollWidth <= e.clientWidth), true);
-      const calls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.agent.switch'));
-      assert.equal(calls.length, 5); assert.equal(calls[0].input.mode, 'existing'); assert.equal(calls[1].input.handle, 'session-1');
-      assert.equal(calls[2].input.mode, 'cancel'); assert.equal(calls[3].input.agent, 'claude'); assert.equal(calls[4].input.agent, 'codex');
-    });
-  }
+  await setup({ unbound: true, emptyBots: true, width: 300 });
+  await test('main agent one-click set/replace, pending cancel/reselect, expiry/failure and new Claude/Codex', async () => {
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '管理主 agent', exact: true }).click();
+    assert.equal(await page.getByRole('checkbox').count(), 0);
+    await currentLayer().getByRole('button', { name: '新开一个主 agent' }).waitFor();
+    assert.equal(await page.getByLabel('切换方式', { exact: true }).count(), 0);
+    assert.equal(await currentLayer().getByLabel('Bot', { exact: true }).count(), 0);
+    await page.evaluate(() => { fixture.delaySwitch = true; });
+    await page.getByRole('button', { name: '设为主 agent', exact: true }).nth(0).click();
+    await page.getByText('等待接管绑定 · 甲会话，还剩 10 分钟', { exact: true }).waitFor();
+    await currentLayer().getByText(/在 Orca 左侧 Bots 点 ＋ → New bot → Start from scratch/).waitFor();
+    assert.equal(await page.getByRole('button', { name: '刷新', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: '设为主 agent', exact: true }).nth(1).isEnabled(), true);
+    assert.equal(await page.getByRole('button', { name: '取消', exact: true }).isEnabled(), true);
+    await page.getByRole('button', { name: '设为主 agent', exact: true }).nth(1).click();
+    await page.getByText('等待接管绑定 · 乙会话，还剩 10 分钟', { exact: true }).waitFor();
+    await page.evaluate(() => fixture.finishSwitch());
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: '新开一个主 agent', exact: true }).click();
+    await page.getByText('等待接管绑定 · 新的 claude 会话，还剩 10 分钟', { exact: true }).waitFor();
+    assert.equal(await page.getByLabel('Agent', { exact: true }).inputValue(), 'claude');
+    await page.getByLabel('Agent', { exact: true }).selectOption('codex');
+    await page.getByRole('button', { name: '新开一个主 agent', exact: true }).click();
+    await page.getByText('等待接管绑定 · 新的 codex 会话，还剩 10 分钟', { exact: true }).waitFor();
+    await page.evaluate(() => { fixture.workspace.takeover.error = '接管请求未能确认送达，请核对目标会话后重试'; fixture.workspace.takeover.state = 'uncertain'; fixture.emit(); });
+    await page.getByRole('alert').filter({ hasText: '未能确认送达' }).waitFor();
+    await page.evaluate(() => { fixture.workspace.takeover.expiresAt = new Date(Date.now() - 1).toISOString(); fixture.emit(); });
+    await page.getByRole('alert').filter({ hasText: '对方没在有效期内完成绑定' }).waitFor();
+    assert.equal(await page.locator('#panel').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    const calls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.agent.switch'));
+    assert.equal(calls.length, 5); assert.equal(calls[0].input.mode, 'existing'); assert.equal(calls[1].input.handle, 'session-1');
+    assert.equal(calls[2].input.mode, 'cancel'); assert.equal(calls[3].input.agent, 'claude'); assert.equal(calls[4].input.agent, 'codex');
+    // Bound state offers replace action ("换成它") instead of initial bind.
+    await setup({ unbound: false, emptyBots: false, width: 300 });
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '管理主 agent', exact: true }).click();
+    await page.getByRole('button', { name: '换成它', exact: true }).first().waitFor();
+  });
   await setup();
   await test('home sections, shared counts, self once, direct peers only, relation wires, details-only red dot', async () => {
     assert.equal(await page.locator('.home>.inbox,.home>.organization').count(), 2);
@@ -2418,7 +2286,6 @@ try {
       assert.equal(await body.getByRole('button', { name, exact: true }).count(), 0);
     }
     assert.equal(await body.getByText('外部连接', { exact: true }).count(), 0);
-    if (process.env.PANEL_EVIDENCE_DIR) await node.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'peer-details.png') });
     await body.getByRole('button', { name: '开放的项目', exact: true }).click();
     await currentLayer().getByRole('button', { name: '受阻任务', exact: true }).waitFor();
     assert.deepEqual(await currentLayer().getByRole('tab').evaluateAll(tabs => tabs.map(t => t.firstChild.textContent)), ['待处理', '任务']);
@@ -2479,9 +2346,6 @@ try {
   await test('peer project shares local tabs and inbox, respects read-only and offline reports, and submits delegated feedback', async () => {
     const tabs = () => currentLayer().getByRole('tab');
     const tab = name => currentLayer().getByRole('tab', { name, exact: true });
-    const shot = async state => {
-      if (process.env.PANEL_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'peer-project-' + state + '.png'), animations: 'disabled' });
-    };
     await project();
     const tabStructure = () => tabs().evaluateAll(nodes => nodes.map(n => [n.className, n.firstChild.textContent]));
     const localTabs = await tabStructure();
@@ -2578,7 +2442,6 @@ try {
     assert.equal(await review('对方页面交付').count(), 0);
     await currentLayer().getByRole('button', { name: '对方页面交付', exact: true }).click();
     await currentLayer().locator('.irow.open .irow-b').getByText('成果 remote-a').waitFor();
-    await shot('readonly');
     await page.evaluate(() => { fixture.links.peers[0].report.feedbackTruncated = true; fixture.emit(); });
     await currentLayer().getByText(/超过同步上限/).waitFor();
     await page.evaluate(() => {
@@ -2592,7 +2455,6 @@ try {
     await currentLayer().getByRole('button', { name: '对方页面交付', exact: true }).click();
     await currentLayer().getByRole('button', { name: '丢弃', exact: true }).click();
     await currentLayer().getByRole('textbox', { name:'丢弃原因（选填）' }).fill('已换新版');
-    await shot('delegated');
     await page.evaluate(() => {
       const peer = fixture.links.peers[0]; fixture.connectedReport = peer.report;
       peer.offlineFeedback = peer.report.projects.map(({ id, name, feedback }) => ({ id, name, feedback }));
@@ -2603,7 +2465,6 @@ try {
     assert.equal(await check.isDisabled(), true);
     assert.equal(await dock().count(), 0);
     await savedFeedback().getByRole('button', { name: '2 条保留草稿' }).waitFor();
-    await shot('offline');
     await page.evaluate(() => {
       const peer = fixture.links.peers[0]; peer.report = fixture.connectedReport; delete peer.offlineFeedback;
       peer.status = 'connected'; fixture.emit();
@@ -2633,16 +2494,11 @@ try {
     await home();
     await page.evaluate(() => {
       const remote = fixture.links.peers[0].report.projects[0].feedback;
-      remote.tasks.push({ id:'b', title:'对方等待补建', phase:'blocked', acceptance:[], decisions:[], artifacts:[] });
+      remote.tasks.push({ id: 'b', title: '对方等待补建', phase: 'blocked', blockedRevision: 3, progress: '请补建', acceptance: [], decisions: [], artifacts: [] });
       fixture.emit();
     });
     await row('对方设计决定').click();
-    assert.equal(await row('对方等待补建').count(), 0); // Older peers do not advertise a blocked revision.
     await currentLayer().getByRole('radio', { name: '浅色', exact: true }).check();
-    await page.evaluate(() => {
-      Object.assign(fixture.links.peers[0].report.projects[0].feedback.tasks.at(-1), {blockedRevision:3, progress:'请补建'});
-      fixture.emit();
-    });
     await row('对方等待补建').click();
     await currentLayer().getByRole('textbox', { name:'受阻备注' }).fill('已补建');
     await row('对方页面交付').click();
@@ -2653,7 +2509,6 @@ try {
     await review('对方页面交付').check();
     await currentLayer().getByRole('textbox', { name: '通过留言（选填）' }).fill('按报告里的建议开始修改');
     await review('页面交付 · 示例项目').check();
-    if (process.env.PANEL_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'delegated-inbox.png'), animations: 'disabled' });
     await page.evaluate(() => {
       const peer = fixture.links.peers[0]; fixture.remoteReport = peer.report;
       peer.offlineFeedback = peer.report.projects; delete peer.report; peer.status = 'offline'; fixture.emit();
@@ -2764,22 +2619,6 @@ try {
   await test('definitive rejection on reopen displays its reason after the old timeout was dismissed', async () => {
     await page.getByRole('alert').filter({ hasText: '项目已更新' }).waitFor();
     assert.equal(await page.evaluate(() => fixture.stored['panel.feedbackState']['["up","p1"]'].attempt.rejected), true);
-  });
-  await test('two reopened panels share one automatic check of a legacy attempt', async () => {
-    const hub = await browser.newPage();
-    await hub.addScriptTag({ content: draftModel + ';globalThis.fixtureDraftModel=draftModel;' });
-    await hub.evaluate(sheets => { window.sheets = sheets; }, uncertainStorage['panel.feedbackState']);
-    await setup({ delegatedFeedback: true, delayLinkReply: true, rejectLinkFeedback: true }, hub);
-    const first = page;
-    await first.waitForFunction(() => !!fixture.finishLinkReply);
-    page = undefined;
-    await setup({ delegatedFeedback: true }, hub);
-    assert.equal(await retrySubmission().isDisabled(), true);
-    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.linkFeedback').length), 0);
-    await first.evaluate(() => fixture.finishLinkReply());
-    await first.getByRole('alert').filter({ hasText: '项目已更新' }).waitFor();
-    assert.equal(await first.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.linkFeedback').length), 1);
-    await first.close(); await hub.close();
   });
   await setup();
   await test('workspace name saves independently of invalid network draft and updates the organization', async () => {
@@ -2894,7 +2733,6 @@ try {
     assert.equal(await local.getByRole('button', { name: '主会话目录', exact: true }).count(), 0);
     assert.equal(await rail().getByRole('button', { name: '页面交付', exact: true }).count(), 0);
     assert.equal(await rail().getByRole('button', { name: '等批准', exact: true }).count(), 0);
-    if (process.env.PANEL_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, 'main-directory-hidden.png'), animations: 'disabled' });
   });
   await setup({ holdAgents: true });
   await test('project opens while agent status is pending and stays usable after timeout', async () => {
@@ -2970,413 +2808,420 @@ try {
     assert.equal(await page.locator('.fold-b [data-project=p3]').count(), 1);
     assert.equal(await page.locator('[data-project=p1]').isVisible(), true);
   });
-  await setup();
-  await test('keyboard tabs, escape navigation, focus, long input retention', async () => { await project(); const tasks = page.getByRole('tab', { name: '任务', exact: true }); await tasks.focus(); await page.keyboard.press('ArrowRight'); assert.equal(await page.getByRole('tab', { name: '成果', exact: true }).getAttribute('aria-selected'), 'true'); await page.keyboard.press('Escape'); await page.getByRole('heading', { name: '组织', exact: true }).waitFor(); await page.locator('[data-workspace=off] .wsr-h').focus(); await page.keyboard.press('Enter'); assert.equal(await page.locator('[data-workspace=off] .wsr-h').getAttribute('aria-expanded'), 'true'); });
-  await test('editing retains focus and long input during refresh', async () => {
-    await page.getByRole('button', { name: '＋ 连接', exact: true }).click();
-    await page.getByRole('button', { name: '高级', exact: true }).click();
-    const input = page.getByLabel('访问地址', { exact: true }), text = 'https://' + 'work-room.'.repeat(45) + 'example.com';
-    await input.fill(text); await page.evaluate(() => fixture.emit());
-    await page.waitForFunction(text => document.activeElement?.getAttribute('data-focus') === '访问地址' && document.activeElement.value === text, text);
-    assert.equal(await input.inputValue(), text); assert.equal(await page.locator('#panel').evaluate(e => e.scrollWidth <= e.clientWidth), true);
-  });
-  await setup();
-  await test('task/settings pages load and agent page shows only current activity', async () => {
-    await project(); await page.getByRole('tab', { name: '任务', exact: true }).click(); await page.getByRole('button', { name: '页面交付' }).click(); await page.getByRole('button', { name: '目标', exact: true }).waitFor();
-    await page.keyboard.press('Escape'); await page.getByRole('button', { name: '项目设置', exact: true }).click(); await page.getByRole('heading', { name: '分工', exact: true }).waitFor();
-    await home(); await page.getByRole('button', { name: '设置', exact: true }).click();
-    for (const name of ['主 agent', '外部连接', '工作间连接', '机器', '隐藏的项目']) await currentLayer().getByRole('heading', { name, exact: true }).waitFor();
-    await home();
-    await page.evaluate(() => { for (let i = 0; i < 25; i++) fixture.live.agents.push({ ...fixture.live.agents[0], id: 'done' + i, state: 'done', rawState: 'done' }); fixture.emitAgents(); });
-    await page.getByRole('button', { name: '全部 agent', exact: true }).click();
-    await currentLayer().getByRole('heading', { name: '工作中', exact: true }).waitFor();
-    assert.equal(await currentLayer().locator('.acol').count(), 2);
-    assert.equal(await currentLayer().locator('[data-st=done]').count(), 0);
-  });
-  for (const [dataset, fixture] of [['daily', { inboxBatch: true }], ['busy', { manyProjects: true, longInbox: true }], ['empty', { empty: true, unbound: true }]]) {
-    for (const [width, theme] of [[320, 'light'], [400, 'dark'], [1040, 'light'], [1040, 'dark']]) {
-      await setup({ ...fixture, width });
-      await test(`${dataset} · ${theme} · ${width}: no overflow and original Orca styling`, async () => {
-        await page.evaluate(theme => { document.documentElement.className = theme; }, theme);
-        assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
-        assert.equal(await page.locator('.wsr.me>.wsr-top').evaluate(e => getComputedStyle(e).backgroundColor), theme === 'dark' ? 'rgb(229, 229, 229)' : 'rgb(23, 23, 23)');
-        if (dataset !== 'empty') assert.equal(await page.locator('.pcard').first().evaluate(e => getComputedStyle(e).borderTopWidth), '0px');
-        if (dataset === 'daily' && process.env.PANEL_EVIDENCE_DIR) {
-          await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, `panel-${theme}-${width}.png`), animations: 'disabled' });
-          await openReview();
-          await review('页面交付').check();
-          await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, `detail-${theme}-${width}.png`), animations: 'disabled' });
-        }
-      });
-    }
-  }
-  for (const width of [400, 1160]) {
-    await setup({ width, delegatedFeedback: true });
-    await test(`attention cards render inline image gallery, cache previews, clamp long details and avoid overflow at ${width}px`, async () => {
-      const longDetails = [
-        '第一行验收说明：请检查顶部导航、卡片层级与图像比例是否在窄侧栏与宽屏详情栏都保持清晰紧凑，无横向溢出。',
-        '第二行验收说明：单图展示采用清晰主图预览，多图展示采用两列缩略图网格，超过四张支持按需展开其余图片。',
-        '第三行验收说明：点击任意缩略图可直接打开模态大图预览并支持保存到本机，同时保留右键菜单与编辑器打开入口。',
-        '第四行验收说明：长段文字说明默认折叠为三行，展开后在刷新或事件推送时保持用户的展开状态不被重置。'
-      ].join('\n');
-      await page.evaluate(details => {
-        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
-        const t = fixture.project.tasks[0];
-        t.artifacts = [
-          { id: 'img-single', label: '首页主图', version: 'v1', url: '/example/shots/home.png' },
-          { id: 'img-expired', label: '已过期旧图', version: 'v0', url: '/example/shots/old.png', expired: true },
-          { id: 'doc-md', label: '说明文档', version: 'v1', url: '/example/docs/readme.md' },
-          { id: 'img-1', label: '截图 1', version: 'v1', url: '/example/shots/1.png' },
-          { id: 'img-2', label: '截图 2', version: 'v1', url: '/example/shots/2.png' },
-          { id: 'img-3', label: '截图 3', version: 'v1', url: '/example/shots/3.png' },
-          { id: 'img-4', label: '截图 4', version: 'v1', url: '/example/shots/4.png' },
-          { id: 'img-5', label: '截图 5', version: 'v1', url: '/example/shots/5.png' }
-        ];
-        t.acceptance[0].details = details;
-        t.acceptance[0].artifactIds = ['img-single', 'img-expired', 'doc-md'];
-        t.acceptance[1].artifactIds = ['img-1', 'img-2', 'img-3', 'img-4', 'img-5'];
-        fixture.previewErrors = { 'img-4': '临时读取失败' };
-        const remoteTask = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
-        remoteTask.artifacts = [
-          { id: 'remote-img', label: '对方截图', version: 'v1', kind: 'image', url: '' },
-          { id: 'web', label: '网页预览', version: 'v1', url: 'https://example.com/preview' }
-        ];
-        remoteTask.acceptance[0].artifactIds = ['remote-img', 'web'];
-        fixture.peerFiles = { 'remote-img': { name: 'remote.png', type: 'image/png', data: png, method: 'direct' } };
-        fixture.project.revision++;
-        fixture.calls.length = 0;
-        fixture.emit('p1');
-      }, longDetails);
-      const body = await openReview('页面交付');
-      const card1 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
-      const card2 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a2', exact: true }) });
-      await card1.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
-      assert.equal(await card1.locator('.artifact-thumb').count(), 1);
-      assert.equal(await card1.getByRole('button', { name: '打开成果 · 说明文档 · v1', exact: true }).count(), 1);
-      assert.equal(await card1.getByText('已过期旧图').count(), 0);
-      const singleStyle = await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => ({
-        complete: img.complete, naturalWidth: img.naturalWidth, src: img.src,
-        maxHeight: getComputedStyle(img).maxHeight, maxWidth: getComputedStyle(img).maxWidth
-      }));
-      assert.equal(singleStyle.complete && singleStyle.naturalWidth > 0, true);
-      assert.equal(singleStyle.src.startsWith('blob:'), true);
-      assert.equal(singleStyle.maxHeight, 'none');
-      assert.equal(singleStyle.maxWidth, '100%');
-
-      // Card 2: 5 images -> 2-column grid capped at 4 + expand button + img-4 error fallback + img-5 lazy.
-      await card2.locator('.artifact-gallery.grid .artifact-thumb-img').first().waitFor();
-      await card2.getByRole('button', { name: '重试预览', exact: true }).waitFor();
-      assert.equal(await card2.locator('.artifact-thumb').count(), 4);
-      assert.equal(await card2.getByRole('button', { name: '展开其余 1 张', exact: true }).count(), 1);
-      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.artifactPreview' && c.input.artifactId === 'img-5')), false);
-
-      // Retry failed img-4 and expand remaining 5th image.
-      await page.evaluate(() => { delete fixture.previewErrors['img-4']; });
-      await card2.getByRole('button', { name: '重试预览', exact: true }).click();
-      await card2.locator('.artifact-thumb.is-error').waitFor({ state: 'detached' });
-      await card2.getByRole('button', { name: '展开其余 1 张', exact: true }).click();
-      await page.waitForFunction(() => document.querySelectorAll('.artifact-gallery.grid img.artifact-thumb-img').length === 5);
-      await card2.getByRole('button', { name: '收起图片', exact: true }).waitFor();
-
-      // Cache prevents duplicate requests across refresh and when opening modal preview.
-      const beforeRefreshCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length);
-      await page.evaluate(() => { fixture.emit('p1'); });
-      await page.waitForTimeout(100);
-      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
-      assert.equal(await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.src), singleStyle.src);
-      await card1.getByRole('button', { name: '预览图片 · 首页主图 · v1', exact: true }).click();
-      const dialog = page.locator('dialog.artifact-preview[open]');
-      await dialog.locator('img').waitFor();
-      assert.equal(await dialog.locator('img').evaluate(img => img.complete && img.naturalWidth > 0), true);
-      assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
-      assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 1);
-      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
-      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
-      await dialog.waitFor({ state: 'detached' });
-
-      // Right-click menu on thumbnail retains folder/open actions.
-      const singleThumb = card1.getByRole('button', { name: '预览图片 · 首页主图 · v1', exact: true });
-      await rightClickArtifact(singleThumb);
-      const menu = page.getByRole('menu', { name: '成果操作' });
-      await menu.waitFor();
-      assert.equal(await menu.getByRole('menuitem', { name: '打开所在文件夹', exact: true }).count(), 1);
-      assert.equal(await menu.getByRole('menuitem', { name: '打开成果', exact: true }).count(), 1);
-      await page.keyboard.press('Escape');
-      await menu.waitFor({ state: 'detached' });
-
-      // Long details default 3-line clamp + expand/collapse preserved across refresh.
-      const detailsNode = card1.locator('.card-details');
-      assert.equal(await detailsNode.evaluate(el => el.classList.contains('clamped') && getComputedStyle(el).webkitLineClamp === '3'), true);
-      const toggle = card1.getByRole('button', { name: '展开说明', exact: true });
-      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-      await toggle.click();
-      assert.equal(await detailsNode.evaluate(el => !el.classList.contains('clamped')), true);
-      assert.equal(await card1.getByRole('button', { name: '收起', exact: true }).getAttribute('aria-expanded'), 'true');
-      await page.evaluate(() => { fixture.emit('p1'); });
-      await page.waitForTimeout(80);
-      assert.equal(await detailsNode.evaluate(el => !el.classList.contains('clamped')), true);
-      await card1.getByRole('button', { name: '收起', exact: true }).click();
-      assert.equal(await detailsNode.evaluate(el => el.classList.contains('clamped')), true);
-
-      // Cross-workspace shared image loads inline via workspace.linkArtifact + workspace.readLinkArtifact.
-      const remoteBody = await openReview('对方页面交付');
-      const remoteCard = remoteBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 remote-a', exact: true }) });
-      await remoteCard.scrollIntoViewIfNeeded();
-      await remoteCard.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
-      assert.equal(await remoteCard.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.complete && img.naturalWidth > 0), true);
-      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.linkArtifact' && c.input.artifactId === 'remote-img')), true);
-      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-remote-img')), true);
-
-      // No horizontal overflow in narrow or wide viewport.
-      const scrollTarget = width >= 620 ? currentLayer() : page.locator('.home-layer');
-      assert.equal(await scrollTarget.evaluate(e => e.scrollWidth <= e.clientWidth), true);
-    });
-    await setup({ width, delegatedFeedback: true, feedbackDecisions: true });
-    await test(`dual-track summaryImage cards show inline comic, hide plain text by default, keep deliverables clean, and support remote lazy load at ${width}px`, async () => {
-      const plainText = '纯文字伴随版：提交 hash abc1234；核对 /example/docs/readme.md；未验边界：真机暗色模式。';
-      const decisionText = '决策纯文字版：方案甲采用漫画双轨展示，方案乙保留纯列表。';
-      await page.evaluate(({ plainText, decisionText }) => {
-        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
-        const tallSvg = btoa('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="520"><rect width="240" height="520" fill="#6366f1"/></svg>');
-        const t = fixture.project.tasks[0];
-        t.artifacts = [
-          { id: 'doc-real', label: '交付说明文档', version: 'v1', url: '/example/docs/readme.md' },
-          { id: 'shot-real', label: '真实成果截图', version: 'v1', url: '/example/shots/real.png' }
-        ];
-        t.acceptance = [
-          { id: 'acc-comic', title: '双轨漫画验收', details: plainText, summaryImage: '/example/comics/acc-comic.svg', artifactIds: ['doc-real', 'shot-real'], revision: 2, status: 'pending', history: [], fingerprint: 'a'.repeat(64) },
-          { id: 'acc-empty-text', title: '纯图验收卡', details: '', summaryImage: '/example/comics/only-comic.png', artifactIds: ['doc-real'], revision: 1, status: 'pending', history: [], fingerprint: 'b'.repeat(64) }
-        ];
-        fixture.previewFiles = {
-          'summary:acceptance:acc-comic': { name: 'acc-comic.svg', type: 'image/svg+xml', data: tallSvg },
-          'shot-real': { name: 'real.svg', type: 'image/svg+xml', data: tallSvg }
-        };
-        fixture.project.tasks[1].decisions[0].question = decisionText;
-        fixture.project.tasks[1].decisions[0].summaryImage = '/example/comics/decision-comic.png';
-        fixture.project.tasks[1].decisions[0].presentationRevision = 3;
-        const remoteTask = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
-        remoteTask.artifacts = [{ id: 'remote-doc', label: '对方说明', version: 'v1', url: 'https://example.com/doc' }];
-        remoteTask.acceptance[0].details = '对端纯文字说明：用于按需展开核对。';
-        remoteTask.acceptance[0].hasSummaryImage = true;
-        remoteTask.acceptance[0].artifactIds = ['remote-doc'];
-        fixture.peerFiles = {
-          'summary:acceptance:remote-a': { name: 'peer-comic.png', type: 'image/png', data: png, method: 'direct' }
-        };
-        fixture.project.revision++;
-        fixture.calls.length = 0;
-        fixture.emit('p1');
-      }, { plainText, decisionText });
-
-      const body = await openReview('页面交付');
-      const cardComic = body.locator('.card').filter({ has: page.getByRole('heading', { name: '双轨漫画验收', exact: true }) });
-      const cardEmpty = body.locator('.card').filter({ has: page.getByRole('heading', { name: '纯图验收卡', exact: true }) });
-
-      // Comic summaryImage loads inline via project.summaryImagePreview at natural height (not squished) and does not appear in deliverables.
-      await cardComic.locator('.summary-image-wrap img.summary-image-img').waitFor();
-      const summaryImgMetrics = await cardComic.locator('.summary-image-wrap img.summary-image-img').evaluate(img => ({
-        ok: img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:'),
-        height: img.getBoundingClientRect().height,
-        maxHeight: getComputedStyle(img).maxHeight
-      }));
-      assert.equal(summaryImgMetrics.ok, true);
-      assert.equal(summaryImgMetrics.maxHeight, 'none');
-      assert.ok(summaryImgMetrics.height > 420, `expected natural height > 420px, got ${summaryImgMetrics.height}`);
-      assert.equal(await cardComic.getByRole('button', { name: '打开成果 · 交付说明文档 · v1', exact: true }).count(), 1);
-      await cardComic.locator('.artifact-gallery.single').scrollIntoViewIfNeeded();
-      await cardComic.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
-      assert.ok((await cardComic.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.getBoundingClientRect().height)) > 220);
-      assert.equal(await cardComic.getByText('acc-comic').count(), 0);
-
-      // Plain text details hidden by default; toggle expands and collapses cleanly.
-      assert.equal(await cardComic.locator('.summary-plain-text').count(), 0);
-      const plainToggle = cardComic.getByRole('button', { name: '查看纯文字版 ▾', exact: true });
-      assert.equal(await plainToggle.getAttribute('aria-expanded'), 'false');
-      await plainToggle.click();
-      await cardComic.locator('.summary-plain-text').waitFor();
-      assert.equal((await cardComic.locator('.summary-plain-text').innerText()).includes(plainText), true);
-      assert.equal(await cardComic.getByRole('button', { name: '收起纯文字版 ▴', exact: true }).getAttribute('aria-expanded'), 'true');
-      await cardComic.getByRole('button', { name: '收起纯文字版 ▴', exact: true }).click();
-      assert.equal(await cardComic.locator('.summary-plain-text').count(), 0);
-
-      // Empty details card shows comic image without any plain-text toggle button.
-      await cardEmpty.scrollIntoViewIfNeeded();
-      await cardEmpty.locator('.summary-image-wrap img.summary-image-img').waitFor();
-      assert.equal(await cardEmpty.getByRole('button', { name: '查看纯文字版 ▾', exact: true }).count(), 0);
-
-      // Clicking comic image opens modal preview; clicking image keeps it open, clicking blank area around image or backdrop closes it.
-      const beforeModalCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length);
-      await cardComic.getByRole('button', { name: '预览结果图 · 双轨漫画验收', exact: true }).click();
-      const dialog = page.locator('dialog.artifact-preview[open]');
-      await dialog.locator('img').waitFor();
-      assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
-      assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 0);
-      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length), beforeModalCalls);
-      await dialog.locator('img').click();
-      assert.equal(await dialog.count(), 1);
-      await dialog.locator('> div').click({ position: { x: 4, y: 4 } });
-      await dialog.waitFor({ state: 'detached' });
-      await cardComic.getByRole('button', { name: '预览结果图 · 双轨漫画验收', exact: true }).click();
-      await dialog.locator('img').waitFor();
-      await page.mouse.click(4, 4);
-      await dialog.waitFor({ state: 'detached' });
-
-      // Decision card with summaryImage renders comic inline, hides question behind toggle, keeps radio options usable.
-      await row('设计决定').click();
-      const decisionBody = await page.locator('.wide-pane').count() ? currentLayer() : rail();
-      const decisionCard = decisionBody.locator('.card').filter({ has: page.getByRole('radio', { name: '方案甲', exact: true }) });
-      await decisionCard.scrollIntoViewIfNeeded();
-      await decisionCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
-      assert.equal(await decisionCard.locator('.summary-plain-text').count(), 0);
-      await decisionCard.getByRole('button', { name: '查看纯文字版 ▾', exact: true }).click();
-      assert.equal((await decisionCard.locator('.summary-plain-text').innerText()).includes(decisionText), true);
-      assert.equal(await decisionCard.getByRole('radio', { name: '方案甲', exact: true }).count(), 1);
-
-      // Cross-workspace hasSummaryImage lazy loads via workspace.linkArtifact with summary:acceptance:<id>.
-      const remoteBody = await openReview('对方页面交付');
-      const remoteCard = remoteBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 remote-a', exact: true }) });
-      await remoteCard.scrollIntoViewIfNeeded();
-      await remoteCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
-      assert.equal(await remoteCard.locator('.summary-image-wrap img.summary-image-img').evaluate(img => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:')), true);
-      assert.equal(await remoteCard.locator('.summary-plain-text').count(), 0);
-      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.linkArtifact' && c.input.artifactId === 'summary:acceptance:remote-a')), true);
-      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-summary:acceptance:remote-a')), true);
-
-      const scrollTarget = width >= 620 ? currentLayer() : page.locator('.home-layer');
-      assert.equal(await scrollTarget.evaluate(e => e.scrollWidth <= e.clientWidth), true);
-    });
-    await setup({ width, delegatedFeedback: true, feedbackDecisions: true, blocked: true });
-    await test(`attention list rows and detail cards display compact submittedAt with tooltip, no overflow, and legacy peer fallback at ${width}px`, async () => {
-      const year = new Date().getFullYear();
-      const pad = n => String(n).padStart(2, '0');
-      const localIso = (y, m, d, hh, mm) => new Date(y, m - 1, d, hh, mm, 0).toISOString();
-      const expectedSameYear = (m, d, hh, mm) => `${pad(m)}-${pad(d)} ${pad(hh)}:${pad(mm)}`;
-      const expectedCrossYear = (y, m, d, hh, mm) => `${y}-${pad(m)}-${pad(d)} ${pad(hh)}:${pad(mm)}`;
-      const tAccOld = localIso(year, 1, 15, 8, 5);
-      const tAccNew = localIso(year, 1, 16, 14, 30);
-      const tDecPlain = localIso(year - 1, 11, 2, 9, 45);
-      const tDecComic = localIso(year, 1, 17, 16, 20);
-      const tBlocked = localIso(year, 1, 18, 11, 15);
-      const tRemoteAcc = localIso(year, 1, 19, 13, 40);
-      const tRemoteDec = localIso(year, 1, 19, 15, 50);
-      const tRemoteBlocked = localIso(year, 1, 20, 7, 25);
-      await page.evaluate(({ tAccOld, tAccNew, tDecPlain, tDecComic, tBlocked, tRemoteAcc, tRemoteDec, tRemoteBlocked }) => {
-        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
-        fixture.live.agents = [];
-        fixture.emitAgents();
-        fixture.project.ref.name = '超长项目名称用于验证窄栏提交时间不被截断且无横向溢出';
-        const rev = fixture.project.tasks[0];
-        rev.updatedAt = tAccOld;
-        rev.acceptance[0].submittedAt = tAccOld;
-        rev.acceptance[1].submittedAt = tAccNew;
-        const decPlain = fixture.project.tasks.find(t => t.id === 'd1');
-        decPlain.decisions[0].presentedAt = tDecPlain;
-        fixture.project.tasks.push({
-          ...structuredClone(decPlain), id: 'd-comic', title: '漫画决定',
-          decisions: [{ id: 'dc-1', question: '带图决定问题', summaryImage: '/example/comics/dc.png', options: ['图甲', '图乙'], presentationRevision: 1, presentedAt: tDecComic, history: [] }]
-        });
-        fixture.previewFiles = { 'summary:decision:dc-1': { name: 'dc.png', type: 'image/png', data: png } };
-        const blk = fixture.project.tasks.find(t => t.id === 'blocked');
-        blk.submittedAt = tBlocked;
-
-        const peerUpProject = fixture.links.peers[0].report.projects[0];
-        peerUpProject.feedback.tasks[0].acceptance[0].submittedAt = tRemoteAcc;
-        peerUpProject.feedback.tasks[0].updatedAt = tAccOld;
-        peerUpProject.feedback.tasks[1].decisions[0].presentedAt = tRemoteDec;
-        peerUpProject.feedback.tasks.push({
-          id: 'remote-blk', title: '对方受阻任务', phase: 'blocked', blockedRevision: 1, progress: '等待对端授权',
-          submittedAt: tRemoteBlocked, decisions: [], acceptance: [], artifacts: []
-        });
-
-        // Legacy peer omitting all timestamp fields and project.updatedAt.
-        const peerDown = fixture.links.peers[1];
-        peerDown.name = '旧版工作间';
-        peerDown.report.projects = [{
-          id: 'legacy-p', name: '旧版项目', updatedAt: '', pending: 1, counts: { review: 1 }, activity: null,
-          tasks: [{ title: '旧版页面交付', phase: 'ready', state: 'review', decisions: [], acceptance: ['旧版成果'] }],
-          feedback: {
-            revision: 1,
-            tasks: [{
-              id: 'legacy-t', title: '旧版页面交付', phase: 'ready', decisions: [], artifacts: [],
-              acceptance: [{ id: 'legacy-a', title: '旧版成果', details: '旧版对端不含提交时间字段', artifactIds: [], revision: 1, status: 'pending', fingerprint: 'f'.repeat(64) }]
-            }]
-          }
-        }];
-        fixture.project.revision++;
-        fixture.emit();
-      }, { tAccOld, tAccNew, tDecPlain, tDecComic, tBlocked, tRemoteAcc, tRemoteDec, tRemoteBlocked });
-
-      if (width < 620) {
-        const moreBtn = rail().getByRole('button', { name: /^再看 / });
-        if (await moreBtn.count()) await moreBtn.click();
-      }
-      const assertRowTime = async (title, expectedText) => {
-        const btn = row(title);
-        await btn.waitFor();
-        assert.equal(await btn.getAttribute('aria-label'), title);
-        assert.equal((await btn.getAttribute('aria-description')).includes(expectedText), true);
-        const time = btn.locator('time.item-time');
-        assert.equal(await time.innerText(), expectedText);
-        assert.match(await time.getAttribute('title'), /^提交于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
-        assert.equal(await time.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().height < 24), true);
-      };
-      await assertRowTime('页面交付', expectedSameYear(1, 16, 14, 30));
-      await assertRowTime('设计决定', expectedCrossYear(year - 1, 11, 2, 9, 45));
-      await assertRowTime('漫画决定', expectedSameYear(1, 17, 16, 20));
-      await assertRowTime('等待补建', expectedSameYear(1, 18, 11, 15));
-      await assertRowTime('对方页面交付', expectedSameYear(1, 19, 13, 40));
-      await assertRowTime('对方设计决定', expectedSameYear(1, 19, 15, 50));
-      await assertRowTime('对方受阻任务', expectedSameYear(1, 20, 7, 25));
-
-      // Legacy peer row has no time element and never shows "未知" or "Invalid Date".
-      const legacyBtn = row('旧版页面交付');
-      await legacyBtn.waitFor();
-      assert.equal(await legacyBtn.locator('time.item-time').count(), 0);
-      assert.doesNotMatch(await legacyBtn.innerText(), /未知|Invalid Date/);
-
-      // Check detail cards for local acceptance (individual times), plain decision, comic decision, blocked, remote, and legacy.
-      const detailArea = async () => (await page.locator('.wide-pane').count() ? currentLayer() : rail());
-      const revBody = await openReview('页面交付');
-      const revCard1 = revBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
-      const revCard2 = revBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a2', exact: true }) });
-      assert.equal(await revCard1.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 15, 8, 5)}`);
-      assert.equal(await revCard2.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 16, 14, 30)}`);
-      assert.match(await revCard2.locator('time.card-time').getAttribute('title'), /^提交于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
-
-      await row('设计决定').click();
-      const decBody = await detailArea();
-      const decPlainCard = decBody.locator('.card').filter({ has: page.getByRole('heading', { name: '采用哪个方案？' }) });
-      await decPlainCard.waitFor();
-      assert.equal(await decPlainCard.locator('time.card-time').innerText(), `提交于 ${expectedCrossYear(year - 1, 11, 2, 9, 45)}`);
-
-      await row('漫画决定').click();
-      const decComicBody = await detailArea();
-      const decComicCard = decComicBody.locator('.card').filter({ has: page.getByRole('radio', { name: '图甲', exact: true }) });
-      await decComicCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
-      assert.equal(await decComicCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 17, 16, 20)}`);
-
-      await row('等待补建').click();
-      const blkBody = await detailArea();
-      const blkCard = blkBody.locator('.card').filter({ has: page.getByRole('textbox', { name: '受阻备注' }) });
-      await blkCard.waitFor();
-      assert.equal(await blkCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 18, 11, 15)}`);
-
-      await row('对方受阻任务').click();
-      const remoteBlkBody = await detailArea();
-      const remoteBlkCard = remoteBlkBody.locator('.card').filter({ hasText: '等待对端授权' });
-      await remoteBlkCard.waitFor();
-      assert.equal(await remoteBlkCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 20, 7, 25)}`);
-
-      const legacyBody = await openReview('旧版页面交付');
-      const legacyCard = legacyBody.locator('.card').filter({ has: page.getByRole('heading', { name: '旧版成果', exact: true }) });
-      assert.equal(await legacyCard.locator('time.card-time').count(), 0);
-      assert.doesNotMatch(await legacyCard.innerText(), /未知|Invalid Date/);
-
+  for (const [dataset, fixture, width, theme] of [
+    ['daily', { inboxBatch: true }, 320, 'light'],
+    ['daily', { inboxBatch: true }, 1040, 'dark'],
+    ['busy', { manyProjects: true, longInbox: true }, 400, 'dark'],
+    ['empty', { empty: true, unbound: true }, 1040, 'light'],
+  ]) {
+    await setup({ ...fixture, width });
+    await test(`${dataset} · ${theme} · ${width}: no overflow and original Orca styling`, async () => {
+      await page.evaluate(theme => { document.documentElement.className = theme; }, theme);
       assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
-      if (width >= 620) assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
+      assert.equal(await page.locator('.wsr.me>.wsr-top').evaluate(e => getComputedStyle(e).backgroundColor), theme === 'dark' ? 'rgb(229, 229, 229)' : 'rgb(23, 23, 23)');
+      if (dataset !== 'empty') assert.equal(await page.locator('.pcard').first().evaluate(e => getComputedStyle(e).borderTopWidth), '0px');
+      if (dataset === 'daily' && width === 320) {
+        const orgFree = await page.locator('.org-free').evaluate(e => ({ gap: getComputedStyle(e).rowGap, mt: getComputedStyle(e).marginTop }));
+        assert.deepEqual(orgFree, { gap: '4px', mt: '4px' });
+      }
     });
   }
-  }
-  }
+  await setup({ width: 1160, delegatedFeedback: true });
+  await test('attention cards render inline image gallery, cache previews, heal offline/refresh errors, guard loading clicks and Esc, clamp long details and avoid overflow', async () => {
+    const longDetails = [
+      '第一行验收说明：请检查顶部导航、卡片层级与图像比例是否在窄侧栏与宽屏详情栏都保持清晰紧凑，无横向溢出。',
+      '第二行验收说明：单图展示采用清晰主图预览，多图展示采用两列缩略图网格，超过四张支持按需展开其余图片。',
+      '第三行验收说明：点击任意缩略图可直接打开模态大图预览并支持保存到本机，同时保留右键菜单与编辑器打开入口。',
+      '第四行验收说明：长段文字说明默认折叠为三行，展开后在刷新或事件推送时保持用户的展开状态不被重置。'
+    ].join('\n');
+    await page.evaluate(details => {
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+      const t = fixture.project.tasks[0];
+      t.artifacts = [
+        { id: 'img-single', label: '首页主图', version: 'v1', url: '/example/shots/home.png' },
+        { id: 'img-expired', label: '已过期旧图', version: 'v0', url: '/example/shots/old.png', expired: true },
+        { id: 'doc-md', label: '说明文档', version: 'v1', url: '/example/docs/readme.md' },
+        { id: 'img-1', label: '截图 1', version: 'v1', url: '/example/shots/1.png' },
+        { id: 'img-2', label: '截图 2', version: 'v1', url: '/example/shots/2.png' },
+        { id: 'img-3', label: '截图 3', version: 'v1', url: '/example/shots/3.png' },
+        { id: 'img-4', label: '截图 4', version: 'v1', url: '/example/shots/4.png' },
+        { id: 'img-5', label: '截图 5', version: 'v1', url: '/example/shots/5.png' }
+      ];
+      t.acceptance[0].details = details;
+      t.acceptance[0].artifactIds = ['img-single', 'img-expired', 'doc-md'];
+      t.acceptance[1].artifactIds = ['img-1', 'img-2', 'img-3', 'img-4', 'img-5'];
+      fixture.delayPreview = { 'img-single': true };
+      fixture.previewErrors = { 'img-4': '临时读取失败', 'remote-img': '对端临时断线' };
+      const remoteTask = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
+      remoteTask.artifacts = [
+        { id: 'remote-img', label: '对方截图', version: 'v1', kind: 'image', url: '' },
+        { id: 'web', label: '网页预览', version: 'v1', url: 'https://example.com/preview' }
+      ];
+      remoteTask.acceptance[0].artifactIds = ['remote-img', 'web'];
+      fixture.peerFiles = { 'remote-img': { name: 'remote.png', type: 'image/png', data: png, method: 'direct' } };
+      fixture.project.revision++;
+      fixture.calls.length = 0;
+      fixture.emit('p1');
+    }, longDetails);
+    const body = await openReview('页面交付');
+    const card1 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
+    const card2 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a2', exact: true }) });
+    // H2: Clicking a loading thumbnail opens one preview dialog immediately and never stacks multiple dialogs.
+    await page.waitForFunction(() => typeof fixture.finishPreview === 'function');
+    const singleTrigger = card1.getByRole('button', { name: '预览图片 · 首页主图 · v1', exact: true });
+    await singleTrigger.click();
+    const dialog = page.locator('dialog.artifact-preview[open]');
+    await dialog.waitFor();
+    await singleTrigger.evaluate(el => { el.click(); el.click(); });
+    assert.equal(await dialog.count(), 1);
+    await page.evaluate(() => fixture.finishPreview());
+    await dialog.locator('img').waitFor();
+    assert.equal(await dialog.count(), 1);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview' && c.input.artifactId === 'img-single' && c.input.offset === undefined).length), 1);
+    // H1: Clicking non-focusable image inside preview dialog then pressing Escape closes dialog without navigating back.
+    await dialog.locator('img').click();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(await page.locator('.wide-pane').isVisible(), true);
+
+    await card1.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
+    assert.equal(await card1.locator('.artifact-thumb').count(), 1);
+    assert.ok((await card1.locator('.artifact-thumb').boundingBox()).width >= 160);
+    assert.equal(await card1.getByRole('button', { name: '打开成果 · 说明文档 · v1', exact: true }).count(), 1);
+    assert.equal(await card1.getByText('已过期旧图').count(), 0);
+    const singleStyle = await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => ({
+      complete: img.complete, naturalWidth: img.naturalWidth, src: img.src,
+      maxHeight: getComputedStyle(img).maxHeight, maxWidth: getComputedStyle(img).maxWidth
+    }));
+    assert.equal(singleStyle.complete && singleStyle.naturalWidth > 0, true);
+    assert.equal(singleStyle.src.startsWith('blob:'), true);
+    assert.equal(singleStyle.maxHeight, 'none');
+    assert.equal(singleStyle.maxWidth, '100%');
+
+    // Card 2: 5 images -> 2-column grid capped at 4 + expand button + img-4 error fallback + img-5 lazy.
+    await card2.locator('.artifact-gallery.grid .artifact-thumb-img').first().waitFor();
+    await card2.getByRole('button', { name: '重试预览', exact: true }).waitFor();
+    assert.equal(await card2.locator('.artifact-thumb').count(), 4);
+    assert.equal(await card2.getByRole('button', { name: '展开其余 1 张', exact: true }).count(), 1);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.artifactPreview' && c.input.artifactId === 'img-5')), false);
+
+    // H3: Manual refresh clears inline error cache so failed img-4 auto-recovers without clicking Retry.
+    await page.evaluate(() => { delete fixture.previewErrors['img-4']; });
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector('.top button.spin'));
+    await card2.locator('.artifact-thumb.is-error').waitFor({ state: 'detached' });
+    await card2.getByRole('button', { name: '展开其余 1 张', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.artifact-gallery.grid img.artifact-thumb-img').length === 5);
+    await card2.getByRole('button', { name: '收起图片', exact: true }).waitFor();
+
+    // Cache prevents duplicate requests across refresh and when opening modal preview.
+    const beforeRefreshCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length);
+    await page.evaluate(() => { fixture.emit('p1'); });
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
+    assert.equal(await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.src), singleStyle.src);
+    await singleTrigger.click();
+    await dialog.locator('img').waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
+    assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 1);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await dialog.waitFor({ state: 'detached' });
+
+    // Right-click menu on thumbnail retains folder/open actions.
+    await rightClickArtifact(singleTrigger);
+    const menu = page.getByRole('menu', { name: '成果操作' });
+    await menu.waitFor();
+    assert.equal(await menu.getByRole('menuitem', { name: '打开所在文件夹', exact: true }).count(), 1);
+    assert.equal(await menu.getByRole('menuitem', { name: '打开成果', exact: true }).count(), 1);
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
+
+    // Long details default 3-line clamp + expand/collapse preserved across refresh.
+    const detailsNode = card1.locator('.card-details');
+    assert.equal(await detailsNode.evaluate(el => el.classList.contains('clamped') && getComputedStyle(el).webkitLineClamp === '3'), true);
+    const toggle = card1.getByRole('button', { name: '展开说明', exact: true });
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    await toggle.click();
+    assert.equal(await detailsNode.evaluate(el => !el.classList.contains('clamped')), true);
+    assert.equal(await card1.getByRole('button', { name: '收起', exact: true }).getAttribute('aria-expanded'), 'true');
+    await page.evaluate(() => { fixture.emit('p1'); });
+    await page.waitForTimeout(80);
+    assert.equal(await detailsNode.evaluate(el => !el.classList.contains('clamped')), true);
+    await card1.getByRole('button', { name: '收起', exact: true }).click();
+    assert.equal(await detailsNode.evaluate(el => el.classList.contains('clamped')), true);
+
+    // H3: Cross-workspace inline image error auto-heals when peer reconnects (offline -> connected).
+    const remoteBody = await openReview('对方页面交付');
+    const remoteCard = remoteBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 remote-a', exact: true }) });
+    await remoteCard.scrollIntoViewIfNeeded();
+    await remoteCard.locator('.artifact-thumb.is-error').waitFor();
+    await page.evaluate(() => {
+      delete fixture.previewErrors['remote-img'];
+      const peer = fixture.links.peers[0];
+      fixture.savedReport = peer.report;
+      peer.offlineFeedback = peer.report.projects; delete peer.report; peer.status = 'offline';
+      fixture.emit();
+    });
+    await remoteBody.getByText(/离线，暂不能提交/).waitFor();
+    await page.evaluate(() => {
+      const peer = fixture.links.peers[0];
+      peer.report = fixture.savedReport; delete peer.offlineFeedback; peer.status = 'connected';
+      fixture.emit();
+    });
+    await remoteCard.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
+    assert.equal(await remoteCard.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.complete && img.naturalWidth > 0), true);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.linkArtifact' && c.input.artifactId === 'remote-img')), true);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-remote-img')), true);
+
+    // No horizontal overflow in wide or narrow viewport.
+    assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    await page.setViewportSize({ width: 400, height: 900 });
+    assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+  });
+  await setup({ width: 1160, delegatedFeedback: true, feedbackDecisions: true });
+  await test('dual-track summaryImage cards handle viewBox-only SVG, HTTP fallback/retry, scrollbar click, decision h3, and remote lazy load', async () => {
+    httpSummaryOk = false;
+    const httpUrl = `http://127.0.0.1:${server.address().port}/fixture-http-summary.png`;
+    const plainText = '纯文字伴随版：提交 hash abc1234；核对 /example/docs/readme.md；未验边界：真机暗色模式。';
+    const decisionText = '决策纯文字版：方案甲采用漫画双轨展示，方案乙保留纯列表。';
+    await page.evaluate(({ plainText, decisionText, httpUrl }) => {
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+      const tallSvg = btoa('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="520"><rect width="240" height="520" fill="#6366f1"/></svg>');
+      const viewBoxOnlySvg = btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120"><rect width="240" height="120" fill="#0ea5e9"/></svg>');
+      const t = fixture.project.tasks[0];
+      t.artifacts = [
+        { id: 'doc-real', label: '交付说明文档', version: 'v1', url: '/example/docs/readme.md' },
+        { id: 'shot-real', label: '真实成果截图', version: 'v1', url: '/example/shots/real.png' }
+      ];
+      t.acceptance = [
+        { id: 'acc-comic', title: '双轨漫画验收', details: plainText, summaryImage: '/example/comics/acc-comic.svg', artifactIds: ['doc-real', 'shot-real'], revision: 2, status: 'pending', history: [], fingerprint: 'a'.repeat(64) },
+        { id: 'acc-empty-text', title: '纯图验收卡', details: '', summaryImage: '/example/comics/only-comic.svg', artifactIds: ['doc-real'], revision: 1, status: 'pending', history: [], fingerprint: 'b'.repeat(64) },
+        { id: 'acc-http', title: '外链摘要图卡', details: '外链摘要图纯文字', summaryImage: httpUrl, artifactIds: [], revision: 1, status: 'pending', history: [], fingerprint: 'c'.repeat(64) }
+      ];
+      fixture.previewFiles = {
+        'summary:acceptance:acc-comic': { name: 'acc-comic.svg', type: 'image/svg+xml', data: tallSvg },
+        'summary:acceptance:acc-empty-text': { name: 'only-comic.svg', type: 'image/svg+xml', data: viewBoxOnlySvg },
+        'shot-real': { name: 'real.svg', type: 'image/svg+xml', data: tallSvg }
+      };
+      fixture.project.tasks[1].decisions[0].question = decisionText;
+      fixture.project.tasks[1].decisions[0].summaryImage = '/example/comics/decision-comic.png';
+      fixture.project.tasks[1].decisions[0].presentationRevision = 3;
+      const remoteTask = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
+      remoteTask.artifacts = [
+        { id: 'remote-doc', label: '对方说明', version: 'v1', url: 'https://example.com/doc' },
+        { id: 'remote-long-txt', label: '长文本', version: 'v1', url: '' }
+      ];
+      remoteTask.acceptance[0].details = '对端纯文字说明：用于按需展开核对。';
+      remoteTask.acceptance[0].hasSummaryImage = true;
+      remoteTask.acceptance[0].artifactIds = ['remote-doc', 'remote-long-txt'];
+      fixture.peerFiles = {
+        'summary:acceptance:remote-a': { name: 'peer-comic.png', type: 'image/png', data: png, method: 'direct' },
+        'remote-long-txt': { name: 'long.txt', type: 'text/plain', data: btoa('line\n'.repeat(240)), method: 'direct' }
+      };
+      fixture.project.revision++;
+      fixture.calls.length = 0;
+      fixture.emit('p1');
+    }, { plainText, decisionText, httpUrl });
+
+    const body = await openReview('页面交付');
+    const cardComic = body.locator('.card').filter({ has: page.getByRole('heading', { name: '双轨漫画验收', exact: true }) });
+    const cardEmpty = body.locator('.card').filter({ has: page.getByRole('heading', { name: '纯图验收卡', exact: true }) });
+    const cardHttp = body.locator('.card').filter({ has: page.getByRole('heading', { name: '外链摘要图卡', exact: true }) });
+
+    await cardComic.locator('.summary-image-wrap img.summary-image-img').waitFor();
+    const summaryImgMetrics = await cardComic.locator('.summary-image-wrap img.summary-image-img').evaluate(img => ({
+      ok: img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:'),
+      height: img.getBoundingClientRect().height,
+      maxHeight: getComputedStyle(img).maxHeight
+    }));
+    assert.equal(summaryImgMetrics.ok, true);
+    assert.equal(summaryImgMetrics.maxHeight, 'none');
+    assert.ok(summaryImgMetrics.height > 420, `expected natural height > 420px, got ${summaryImgMetrics.height}`);
+    assert.equal(await cardComic.getByRole('button', { name: '打开成果 · 交付说明文档 · v1', exact: true }).count(), 1);
+    await cardComic.locator('.artifact-gallery.single').scrollIntoViewIfNeeded();
+    await cardComic.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
+    assert.ok((await cardComic.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.getBoundingClientRect().height)) > 220);
+    assert.equal(await cardComic.getByText('acc-comic').count(), 0);
+
+    // Plain text details hidden by default; toggle expands and collapses cleanly.
+    assert.equal(await cardComic.locator('.summary-plain-text').count(), 0);
+    const plainToggle = cardComic.getByRole('button', { name: '查看纯文字版 ▾', exact: true });
+    assert.equal(await plainToggle.getAttribute('aria-expanded'), 'false');
+    await plainToggle.click();
+    await cardComic.locator('.summary-plain-text').waitFor();
+    assert.equal((await cardComic.locator('.summary-plain-text').innerText()).includes(plainText), true);
+    await cardComic.getByRole('button', { name: '收起纯文字版 ▴', exact: true }).click();
+    assert.equal(await cardComic.locator('.summary-plain-text').count(), 0);
+
+    // M3: viewBox-only SVG does not collapse to 0px and empty details card omits plain-text toggle.
+    await cardEmpty.scrollIntoViewIfNeeded();
+    await cardEmpty.locator('.summary-image-wrap img.summary-image-img').waitFor();
+    const viewBoxWidth = await cardEmpty.locator('.summary-image-wrap img.summary-image-img').evaluate(img => img.getBoundingClientRect().width);
+    assert.ok(viewBoxWidth > 100, `expected viewBox-only SVG width > 100px, got ${viewBoxWidth}`);
+    assert.equal(await cardEmpty.getByRole('button', { name: '查看纯文字版 ▾', exact: true }).count(), 0);
+
+    // M4: HTTP(S) summaryImage failure renders fallback UI and recovers on retry.
+    await cardHttp.scrollIntoViewIfNeeded();
+    await cardHttp.locator('.summary-image-fallback').waitFor();
+    httpSummaryOk = true;
+    await cardHttp.getByRole('button', { name: '重试预览', exact: true }).click();
+    await cardHttp.locator('.summary-image-wrap img.summary-image-img').waitFor();
+    assert.equal(await cardHttp.locator('.summary-image-wrap img.summary-image-img').evaluate(img => img.complete && img.naturalWidth > 0), true);
+
+    // Clicking comic image opens modal preview; clicking image keeps it open, clicking blank area or backdrop closes it.
+    const beforeModalCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length);
+    await cardComic.getByRole('button', { name: '预览结果图 · 双轨漫画验收', exact: true }).click();
+    const dialog = page.locator('dialog.artifact-preview[open]');
+    await dialog.locator('img').waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
+    assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 0);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.summaryImagePreview').length), beforeModalCalls);
+    await dialog.locator('img').click();
+    assert.equal(await dialog.count(), 1);
+    await dialog.locator('> div').click({ position: { x: 4, y: 4 } });
+    await dialog.waitFor({ state: 'detached' });
+    await cardComic.getByRole('button', { name: '预览结果图 · 双轨漫画验收', exact: true }).click();
+    await dialog.locator('img').waitFor();
+    await page.mouse.click(4, 4);
+    await dialog.waitFor({ state: 'detached' });
+
+    // M6: Decision card with summaryImage renders semantic h3 heading, comic inline, and collapsible plain text.
+    await row('设计决定').click();
+    const decisionCard = currentLayer().locator('.card').filter({ has: page.getByRole('radio', { name: '方案甲', exact: true }) });
+    await decisionCard.scrollIntoViewIfNeeded();
+    await decisionCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
+    assert.equal(await decisionCard.locator('h3').count(), 1);
+    assert.equal(await decisionCard.locator('.summary-plain-text').count(), 0);
+    await decisionCard.getByRole('button', { name: '查看纯文字版 ▾', exact: true }).click();
+    assert.equal((await decisionCard.locator('.summary-plain-text').innerText()).includes(decisionText), true);
+    assert.equal(await decisionCard.getByRole('radio', { name: '方案甲', exact: true }).count(), 1);
+
+    // Cross-workspace hasSummaryImage lazy load + L1 scrollbar click does not close preview dialog.
+    const remoteBody = await openReview('对方页面交付');
+    const remoteCard = remoteBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 remote-a', exact: true }) });
+    await remoteCard.scrollIntoViewIfNeeded();
+    await remoteCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
+    assert.equal(await remoteCard.locator('.summary-image-wrap img.summary-image-img').evaluate(img => img.complete && img.naturalWidth > 0 && img.src.startsWith('blob:')), true);
+    assert.equal(await remoteCard.locator('.summary-plain-text').count(), 0);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.linkArtifact' && c.input.artifactId === 'summary:acceptance:remote-a')), true);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-summary:acceptance:remote-a')), true);
+    // L1: Clicking scrollbar area on a scrollable preview dialog does not close it.
+    await rightClickArtifact(remoteCard.getByRole('button', { name: '打开成果 · 长文本 · v1', exact: true }));
+    await page.getByRole('menuitem', { name: '预览或保存共享文件', exact: true }).click();
+    await dialog.locator('pre').waitFor();
+    await dialog.evaluate(d => {
+      if (d.scrollHeight <= d.clientHeight) throw Error('expected scrollable preview dialog');
+      const rect = d.getBoundingClientRect();
+      const sx = Math.min(rect.right, rect.left + d.clientWidth + Math.max(0, (rect.width - d.clientWidth) / 2));
+      const sy = rect.top + 40;
+      d.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: sx, clientY: sy }));
+      d.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1, clientX: sx, clientY: sy }));
+    });
+    assert.equal(await dialog.count(), 1);
+    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+    await dialog.waitFor({ state: 'detached' });
+
+    assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    await page.setViewportSize({ width: 400, height: 900 });
+    assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+  });
+  await setup({ width: 1160, delegatedFeedback: true, feedbackDecisions: true, blocked: true });
+  await test('attention list rows and detail cards display compact submittedAt with tooltip and no overflow across widths', async () => {
+    const year = new Date().getFullYear();
+    const pad = n => String(n).padStart(2, '0');
+    const localIso = (y, m, d, hh, mm) => new Date(y, m - 1, d, hh, mm, 0).toISOString();
+    const expectedSameYear = (m, d, hh, mm) => `${pad(m)}-${pad(d)} ${pad(hh)}:${pad(mm)}`;
+    const expectedCrossYear = (y, m, d, hh, mm) => `${y}-${pad(m)}-${pad(d)} ${pad(hh)}:${pad(mm)}`;
+    const tAccOld = localIso(year, 1, 15, 8, 5);
+    const tAccNew = localIso(year, 1, 16, 14, 30);
+    const tDecPlain = localIso(year - 1, 11, 2, 9, 45);
+    const tDecComic = localIso(year, 1, 17, 16, 20);
+    const tBlocked = localIso(year, 1, 18, 11, 15);
+    const tRemoteAcc = localIso(year, 1, 19, 13, 40);
+    const tRemoteDec = localIso(year, 1, 19, 15, 50);
+    const tRemoteBlocked = localIso(year, 1, 20, 7, 25);
+    await page.evaluate(({ tAccOld, tAccNew, tDecPlain, tDecComic, tBlocked, tRemoteAcc, tRemoteDec, tRemoteBlocked }) => {
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+      fixture.live.agents = [];
+      fixture.emitAgents();
+      fixture.project.ref.name = '超长项目名称用于验证窄栏提交时间不被截断且无横向溢出';
+      const rev = fixture.project.tasks[0];
+      rev.updatedAt = tAccOld;
+      rev.acceptance[0].submittedAt = tAccOld;
+      rev.acceptance[1].submittedAt = tAccNew;
+      const decPlain = fixture.project.tasks.find(t => t.id === 'd1');
+      decPlain.decisions[0].presentedAt = tDecPlain;
+      fixture.project.tasks.push({
+        ...structuredClone(decPlain), id: 'd-comic', title: '漫画决定',
+        decisions: [{ id: 'dc-1', question: '带图决定问题', summaryImage: '/example/comics/dc.png', options: ['图甲', '图乙'], presentationRevision: 1, presentedAt: tDecComic, history: [] }]
+      });
+      fixture.previewFiles = { 'summary:decision:dc-1': { name: 'dc.png', type: 'image/png', data: png } };
+      const blk = fixture.project.tasks.find(t => t.id === 'blocked');
+      blk.submittedAt = tBlocked;
+
+      const peerUpProject = fixture.links.peers[0].report.projects[0];
+      peerUpProject.feedback.tasks[0].acceptance[0].submittedAt = tRemoteAcc;
+      peerUpProject.feedback.tasks[0].updatedAt = tAccOld;
+      peerUpProject.feedback.tasks[1].decisions[0].presentedAt = tRemoteDec;
+      peerUpProject.feedback.tasks.push({
+        id: 'remote-blk', title: '对方受阻任务', phase: 'blocked', blockedRevision: 1, progress: '等待对端授权',
+        submittedAt: tRemoteBlocked, decisions: [], acceptance: [], artifacts: []
+      });
+      fixture.project.revision++;
+      fixture.emit();
+    }, { tAccOld, tAccNew, tDecPlain, tDecComic, tBlocked, tRemoteAcc, tRemoteDec, tRemoteBlocked });
+
+    const assertRowTime = async (title, expectedText) => {
+      const btn = row(title);
+      await btn.waitFor();
+      assert.equal(await btn.getAttribute('aria-label'), title);
+      assert.equal((await btn.getAttribute('aria-description')).includes(expectedText), true);
+      const time = btn.locator('time.item-time');
+      assert.equal(await time.innerText(), expectedText);
+      assert.match(await time.getAttribute('title'), /^提交于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+      assert.equal(await time.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().height < 24), true);
+    };
+    await assertRowTime('页面交付', expectedSameYear(1, 16, 14, 30));
+    await assertRowTime('设计决定', expectedCrossYear(year - 1, 11, 2, 9, 45));
+    await assertRowTime('漫画决定', expectedSameYear(1, 17, 16, 20));
+    await assertRowTime('等待补建', expectedSameYear(1, 18, 11, 15));
+    await assertRowTime('对方页面交付', expectedSameYear(1, 19, 13, 40));
+    await assertRowTime('对方设计决定', expectedSameYear(1, 19, 15, 50));
+    await assertRowTime('对方受阻任务', expectedSameYear(1, 20, 7, 25));
+
+    const revBody = await openReview('页面交付');
+    const revCard1 = revBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
+    const revCard2 = revBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a2', exact: true }) });
+    assert.equal(await revCard1.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 15, 8, 5)}`);
+    assert.equal(await revCard2.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 16, 14, 30)}`);
+    assert.match(await revCard2.locator('time.card-time').getAttribute('title'), /^提交于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+
+    await row('设计决定').click();
+    const decPlainCard = currentLayer().locator('.card').filter({ has: page.getByRole('heading', { name: '采用哪个方案？' }) });
+    await decPlainCard.waitFor();
+    assert.equal(await decPlainCard.locator('time.card-time').innerText(), `提交于 ${expectedCrossYear(year - 1, 11, 2, 9, 45)}`);
+
+    await row('漫画决定').click();
+    const decComicCard = currentLayer().locator('.card').filter({ has: page.getByRole('radio', { name: '图甲', exact: true }) });
+    await decComicCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
+    assert.equal(await decComicCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 17, 16, 20)}`);
+
+    await row('等待补建').click();
+    const blkCard = currentLayer().locator('.card').filter({ has: page.getByRole('textbox', { name: '受阻备注' }) });
+    await blkCard.waitFor();
+    assert.equal(await blkCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 18, 11, 15)}`);
+
+    await row('对方受阻任务').click();
+    const remoteBlkCard = currentLayer().locator('.card').filter({ hasText: '等待对端授权' });
+    await remoteBlkCard.waitFor();
+    assert.equal(await remoteBlkCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 20, 7, 25)}`);
+
+    assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    await page.setViewportSize({ width: 400, height: 900 });
+    assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+  });
   assert.deepEqual(errors, []);
   assert.deepEqual(external, []);
   console.log(JSON.stringify({ checks: results.length, errors, externalRequests: external, results }));

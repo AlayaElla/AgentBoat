@@ -6,14 +6,10 @@ export type FeedbackAttachment = { id: string; name: string; size: number; sha25
 export type FeedbackTarget = { projectId: string; taskId: string; itemId: string; itemRevision: number; kind?: 'acceptance' | 'decision'; presentationRevision?: number }
 export const feedbackFileCount = 10, feedbackFileBytes = 25 * 1024 ** 2, feedbackBatchBytes = 100 * 1024 ** 2
 export const feedbackPartBytes = 48_000, delegatedFeedbackFileBytes = 96 * 1024
-export function feedbackFileUnavailable(report: { attachmentFeedback?: true; decisionAttachments?: true } | undefined, kind: FeedbackTarget['kind']) {
-  if (kind === 'decision') return report?.decisionAttachments ? '' : '对方工作间暂不支持决定附件，请在项目所在工作间处理'
-  return report?.attachmentFeedback ? '' : '对方工作间暂不支持验收附件，请在项目所在工作间处理'
-}
 
-export type Draft = FeedbackItem & { signature: string; title: string; superseded?: true }
+export type Draft = FeedbackItem & { signature: string; title: string }
 export type InboxRow = { id: string; title: string; projectId?: string; taskId?: string; kind: Attention['kind'] | 'agent'; count?: number; replied?: boolean; submittedAt?: string; agent?: LiveAgent }
-export type Attempt = { signature: string; input?: DelegatedFeedback; keys?: string[]; rows?: InboxRow[]; reason?: string; rejected?: boolean; checkingUntil?: number; autoChecked?: boolean }
+export type Attempt = { signature: string; input?: DelegatedFeedback; keys: string[]; rows?: InboxRow[]; reason?: string; rejected?: boolean; checkingUntil?: number; autoChecked?: boolean }
 export const feedbackFailure = (a?: Attempt) => a?.reason && JSON.stringify([a.input?.requestId ?? a.signature, !!a.rejected, a.rejected ? a.reason : ''])
 type Sheet = { entries: Record<string, Draft>; attempt?: Attempt; dismissed?: string; versions: Record<string, number>; floor: number }
 export type Sheets = Record<string, Sheet>
@@ -26,7 +22,7 @@ export function staleCleanupDelta(sheets: Sheets, projectId: string, isStale: (d
   const clearDismissedRejected = !!sheet.attempt?.rejected && sheet.dismissed === feedbackFailure(sheet.attempt)
   if (sheet.attempt && !clearDismissedRejected) return
   const items = Object.entries(sheet.entries)
-    .filter(([key, draft]) => draft.superseded || isStale(draft, key))
+    .filter(([key, draft]) => isStale(draft, key))
     .map(([key]) => ({ key, version: versionOf(sheet, key), value: null as null }))
   if (!items.length && !clearDismissedRejected) return
   return { projectId, items, ...(clearDismissedRejected ? { attempt: { version: versionOf(sheet, 'attempt'), value: null } } : {}) }
@@ -59,12 +55,6 @@ export function applyDelta(sheets: Sheets, change: Delta) {
     sheet.versions.attempt = attempt.version + 1
   }
   if (change.dismiss && change.dismiss === feedbackFailure(sheet.attempt)) sheet.dismissed = change.dismiss
-  if (!sheet.attempt) {
-    for (const [key, entry] of Object.entries(sheet.entries)) if (entry.superseded) {
-      delete sheet.entries[key]
-      sheet.versions[key] = versionOf(sheet, key) + 1
-    }
-  }
   if (!sheet.attempt && !Object.keys(sheet.entries).length && (attempt || Object.keys(sheet.versions).length > 64)) {
     sheet.floor = Math.max(sheet.floor, ...Object.values(sheet.versions)) + 1
     sheet.versions = {}
