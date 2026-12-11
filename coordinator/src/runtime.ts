@@ -14,7 +14,7 @@ import { readAgents, type AgentsSnapshot } from './agents'
 import type { Project } from './model'
 import type { HostApi } from 'orca/host'
 import { agentFlags, launchReceipt, validAgentId, type AgentLaunch } from '../../workspace/agent-launch.mjs'
-import { inboxLimit, openRunMail, type OrcaQuestion, type VerifiedOrcaQuestion, type OrcaWorkerRecord } from '../scripts/orca-questions.mjs'
+import { inboxLimit, openRunMail, questionMaxAge, type OrcaQuestion, type VerifiedOrcaQuestion, type OrcaWorkerRecord } from '../scripts/orca-questions.mjs'
 import { workerReport, type WorkerReport } from '../scripts/worker-reports.mjs'
 import { activeUserDataPath, localOrcaClient, localOrcaRequest, ownerMessages, pluginKey, release } from '../scripts/orca-cli.mjs'
 
@@ -310,12 +310,14 @@ export class OrcaRuntime implements CoordinatorRuntime {
     const done = await submitted?.(reports)
     const pending = done?.size ? messages.filter(m => !done.has(m.id)) : messages
     const actionable = await this.openMail(pending, runId)
+    const now = Date.now()
     const waiting = pending.flatMap((m: any) => {
       const at = Date.parse(typeof m.created_at === 'string' ? m.created_at.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z') : '')
       if (m.to_handle !== 'run:' + runId || !Number.isFinite(at)) return []
       if (m.type === 'worker_done') {
         const report = workerReport(m)
-        return report?.taskId && report.dispatchId ? [{ at: report.at!, title: m.subject || '执行者回报', read: !!m.read, report }] : []
+        return report?.taskId && report.dispatchId && Number.isFinite(report.at) && now - report.at! <= questionMaxAge
+          ? [{ at: report.at!, title: m.subject || '执行者回报', read: !!m.read, report }] : []
       }
       if (m.read) return []
       if (m.type === 'handoff' && m.from_handle === `plugin:${pluginKey}` && m.thread_id?.startsWith('workspace-agent:')) {

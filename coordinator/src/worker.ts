@@ -1608,7 +1608,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
           ...project.requests.flatMap(req => req.submission && (!project.runId || req.submission.runId === project.runId) ? [Date.parse(req.submission.submittedAt ?? '') || 0] : [])
         ) : 0
         pending.push(...mail.filter(m => m.report
-          ? (submitted ? !submitted.has(m.report.id) : !m.read)
+          ? (submitted ? !submitted.has(m.report.id) : !m.read) && !(project && m.read && lastSubmittedAt > 0 && m.at <= lastSubmittedAt)
           : !(project && m.status && lastSubmittedAt > 0 && m.at <= lastSubmittedAt)))
         const sourceTimes = new Map<string, number>()
         if (project) {

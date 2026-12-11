@@ -33,5 +33,13 @@ export function projectSubmissions(project) {
   if (Array.isArray(project.settledExecutions) && project.settledExecutions.length) {
     submissions.push({ at: NaN, executions: project.settledExecutions });
   }
+  if (Array.isArray(project.requests)) {
+    for (const r of project.requests) {
+      const sub = r?.submission;
+      if (Array.isArray(sub?.executions) && sub.executions.length) {
+        submissions.push({ at: Date.parse(sub.submittedAt), executions: sub.executions });
+      }
+    }
+  }
   return submissions;
 }

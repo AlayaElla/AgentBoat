@@ -21,7 +21,7 @@ const label = (r: Binding) => 'ref' in r ? r.ref.name : '工作间'
 const available = (r: Binding) => !('ref' in r && r.hidden) && !takeoverActive(r.takeover)
 const chat = (handle?: string) => !!handle?.startsWith('orca_session_id:')
 const unopened = (b?: BackupLead) => !b || b.phase === 'unavailable' || b.phase === 'single'
-type LeadState = Pick<AgentSession, 'online' | 'state'> & { agent?: string }
+type LeadState = Pick<AgentSession, 'online' | 'state' | 'stateStartedAt'> & { agent?: string }
 const bothStopped = '主用和备用均停住，请主人核对会话'
 const bothStoppedKeyPrefix = 'bothStopped:'
 const isBothStoppedKey = (k: string) => k.startsWith(bothStoppedKeyPrefix)
@@ -53,8 +53,11 @@ function leadState(inventory: TargetInventory | undefined, workspace: string, ha
 
 export function stopped(session: LeadState, pendingSince: number | undefined, now: number) {
   if (session.online === 'offline') return 'Orca 中找不到在线会话'
-  if (session.online === 'online' && ['done', 'blocked', 'waiting'].includes(session.state ?? '') &&
-    pendingSince !== undefined && now - pendingSince > 15 * 60_000) return '待处理事项已超过 15 分钟'
+  if (session.online === 'online' && ['done', 'blocked', 'waiting'].includes(session.state ?? '') && pendingSince !== undefined) {
+    const idleSince = typeof session.stateStartedAt === 'number' && Number.isFinite(session.stateStartedAt)
+      ? Math.max(pendingSince, session.stateStartedAt) : pendingSince
+    if (now - idleSince > 15 * 60_000) return '待处理事项已超过 15 分钟'
+  }
 }
 
 export const projectBackupBusy = (b?: BackupLead) => !!b && ['opening', 'taking', 'active', 'handoff', 'returning'].includes(b.phase)

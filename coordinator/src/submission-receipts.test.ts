@@ -261,5 +261,26 @@ test('settledExecutions preserves evicted completed task proofs within 48h, dedu
     assert.ok((saved.settledExecutions?.length ?? 0) > 0 && (saved.settledExecutions?.length ?? 0) < 40)
     assert.equal(saved.settledExecutions?.some(e => e.dispatchId === 'cap_d_0'), false)
     assert.equal(saved.settledExecutions?.at(-1)?.dispatchId, 'cap_d_39')
+
+    // 6. Legacy evicted tasks from before settledExecutions existed are still recognized via project.requests[].submission.
+    const legacySaved = {
+      ...fresh(refs[0]),
+      runId: 'run_legacy',
+      requests: [{
+        id: 'req-legacy', fingerprint: 'fp-legacy',
+        submission: {
+          id: 'legacy-done', phase: 'ready' as const, runId: 'run_legacy', revision: 3,
+          pendingAcceptance: true, pendingDecision: false, decisionQuestionIds: [],
+          submittedAt: new Date(baseNow - 2 * 3600_000).toISOString(),
+          executions: [{ runId: 'run_legacy', taskId: 't_leg', dispatchId: 'd_leg', agent: 'antigravity', submittedAt: new Date(baseNow - 2 * 3600_000).toISOString() }]
+        }
+      }]
+    }
+    const legacyReport = workerReport({
+      id: 'msg_legacy_req', type: 'worker_done', run_id: 'run_legacy', from_handle: 'dispatch:d_leg',
+      created_at: new Date(baseNow - 3 * 3600_000).toISOString(),
+      payload: { taskId: 't_leg', dispatchId: 'd_leg', outcome: 'succeeded' }
+    })!
+    assert.ok(submittedReports(legacySaved, [legacyReport]).has('msg_legacy_req'))
   } finally { Date.now = realNow; c.stop(); await worker.deactivate() }
 })

@@ -1127,3 +1127,100 @@ test('真实主用和备用均停住仅告警一次，主用 working/done 波动
     assert.equal(env.deliveries.length, 2)
   } finally { await close() }
 })
+
+test('超 24h 旧 worker_done、历史 requests 回执已认领回报、已读过时回报与刚完工的 stateStartedAt 均不触发 bothStopped', async () => {
+  const justFinishedAt = now - 27_000
+  const agy: AgentSession = { ...primary, handle: 'orca_session_id:agy_live', agent: 'antigravity', state: 'done', stateStartedAt: justFinishedAt, online: 'online' }
+  const submitAt = new Date(now - 90_000).toISOString()
+  const p: Project = {
+    ...fresh(refs[0]),
+    runId: 'run_project',
+    mainAgentHandle: agy.handle,
+    mainSession: agy,
+    leadAgents: { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } },
+    backup: {
+      primary: agy.handle, handle: 'orca_session_id:codex_dead', agent: 'codex',
+      phase: 'standby', cycle: 'c-live-repro', since: now - 48 * 60 * minute,
+      problem: '主用和备用均停住，请主人核对会话'
+    },
+    requests: [{
+      id: 'legacy-evicted-req', fingerprint: 'fp-1',
+      submission: {
+        id: 'evicted-task', phase: 'ready', runId: 'run_project', revision: 10,
+        pendingAcceptance: true, pendingDecision: false, decisionQuestionIds: [],
+        submittedAt: new Date(now - 20 * 60 * minute).toISOString(),
+        executions: [{ runId: 'run_project', taskId: 'task_legacy_22h', dispatchId: 'ctx_legacy_22h', agent: 'antigravity', submittedAt: new Date(now - 20 * 60 * minute).toISOString() }]
+      }
+    }]
+  }
+  const w: Workspace = { version: 1, revision: 0, runId: 'run_owner', requests: [] }
+  let inboxMessages: Record<string, any>[] = [
+    // 1. 38h old worker_done (outside 24h questionMaxAge window)
+    { id: 'msg_38h', run_id: p.runId, type: 'worker_done', from_handle: 'structworker_old', to_handle: 'run:' + p.runId,
+      subject: '38小时前旧回报', body: 'done', created_at: new Date(now - 38 * 60 * minute).toISOString(), read: 1,
+      payload: { taskId: 'task_38h', dispatchId: 'ctx_38h', outcome: 'succeeded' } },
+    // 2. 22h old worker_done from task evicted before settledExecutions, rescued via project.requests[].submission
+    { id: 'msg_22h_req', run_id: p.runId, type: 'worker_done', from_handle: 'structworker_22h', to_handle: 'run:' + p.runId,
+      subject: '22小时前已提交回报', body: 'done', created_at: new Date(now - 22 * 60 * minute).toISOString(), read: 1,
+      payload: { taskId: 'task_legacy_22h', dispatchId: 'ctx_legacy_22h', outcome: 'succeeded' } },
+    // 3. 18h old read worker_done without receipt, superseded by newer lead submit
+    { id: 'msg_18h_read', run_id: p.runId, type: 'worker_done', from_handle: 'structworker_18h', to_handle: 'run:' + p.runId,
+      subject: '18小时前已读旧回报', body: 'done', created_at: new Date(now - 18 * 60 * minute).toISOString(), read: 1,
+      payload: { taskId: 'task_18h', dispatchId: 'ctx_18h', outcome: 'succeeded' } }
+  ]
+  const host = mockHost({
+    storage: { ['project:' + p.ref.id]: p as any, workspace: w as any },
+    results: { 'workspace.list': { workspaces: [{ id: p.ref.workspace.replace(/^id:/, ''), projectId: p.ref.repoId, hostId: 'local', path: p.ref.path, kind: 'worktree', name: '项目', branch: 'main' }], truncated: false } }
+  })
+  const realRuntime = new OrcaRuntime(async () => 'orca')
+  ;(realRuntime as any).call = async (args: string[]) => {
+    if (args[1] === 'inbox') return { messages: inboxMessages }
+    if (args[1] === 'task-list') return { runId: p.runId, tasks: [] }
+    if (args[1] === 'worker-list') return { workers: [], page: { hasMore: false } }
+    throw Error('unexpected Orca call: ' + args.join(' '))
+  }
+  const deliveries: Delivery[] = []
+  let c!: ReturnType<typeof testCoordinator>
+  const worker = await mountWorker({ default: api => {
+    c = testCoordinator(api, {
+      projects: async () => [p.ref],
+      targets: async () => ({ sessions: [agy], workspaces: [{ workspace: agy.workspace, name: '项目', path: agy.path }] }),
+      mail: (runId, submitted) => realRuntime.mail(runId, submitted),
+      send: async (_run, d) => { deliveries.push(d); return {} }
+    })
+  } }, { host })
+  try {
+    await c.store.mutate(p.ref.id, undefined, row => {
+      submitTask(row, { id: 'fresh-ready', title: '刚提交验收', goal: '目标', phase: 'ready', progress: '刚完成提交' })
+      row.tasks[0].submittedAt = submitAt
+      row.tasks[0].updatedAt = submitAt
+    })
+    await c.refreshQuestions()
+    await c.checkBackups()
+    await c.flush(p.ref.id)
+    // Stale bothStopped must be cleared and ZERO owner notifications sent.
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    assert.equal(deliveries.length, 0)
+
+    // Even if a brand-new unread handoff arrived 20m ago while primary was actively working until 27s ago,
+    // stopped() measures idle duration since stateStartedAt (27s < 15m) and must NOT trigger bothStopped yet.
+    inboxMessages = [{
+      id: 'msg_recent_turn', run_id: p.runId, type: 'handoff', from_handle: 'plugin:alayaella.agentboat',
+      to_handle: 'run:' + p.runId, thread_id: 'workspace-agent:recent-1', subject: '新消息', body: 'hi',
+      created_at: new Date(now - 20 * minute).toISOString(), read: 0
+    }]
+    await c.refreshQuestions()
+    await c.checkBackups()
+    await c.flush(p.ref.id)
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    assert.equal(deliveries.length, 0)
+
+    // Once primary has genuinely been idle (done) for > 15 min with that unread handoff, bothStopped triggers once.
+    agy.stateStartedAt = now - 16 * minute
+    await c.refreshQuestions()
+    await c.checkBackups()
+    await c.flush(p.ref.id)
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(deliveries.length, 1)
+  } finally { c.stop(); await worker.deactivate() }
+})
