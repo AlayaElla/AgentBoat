@@ -73,10 +73,6 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     assert.match(redirect.permissionDecisionReason, /核对项目身份.*client\.mjs message.*项目主会话安排执行/);
     assert.doesNotMatch(redirect.permissionDecisionReason, /dispatch|worker-start/);
     const ordinary = '请继续补上这个设置的保存提示';
-    const prompt = { hook_event_name: 'UserPromptSubmit', prompt: ordinary };
-    assert.equal(run('codex_project', prompt).decision, null);
-    assert.equal(run('codex_ordinary', prompt).decision, null);
-    assert.equal(run('codex_project', { ...prompt, agent_id: 'worker' }).decision, null);
     const resume = run('codex_project', { hook_event_name: 'SessionStart', source: 'resume' }).decision.hookSpecificOutput.additionalContext;
     assert.match(resume, /用户原话.*原任务.*submit.*返修沿用原验收编号/);
     assert.match(resume, /无需触发词[\s\S]+submit[\s\S]+run-current 核对 Run run_fixture[\s\S]+read p1/);

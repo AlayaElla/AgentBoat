@@ -1,4 +1,4 @@
-import { activeUserDataPath, executable as orca, release } from '../coordinator/scripts/orca-cli.mjs';
+import { activeUserDataPath, currentCaller, executable as orca, release } from '../coordinator/scripts/orca-cli.mjs';
 import { installedRequest } from '../coordinator/scripts/cli-bridge.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, realpathSync, appendFileSync, unlinkSync } from 'node:fs';
@@ -109,7 +109,7 @@ function initIfNeeded() {
   if (!existsSync(path.join(home, 'templates/code.json')) || !existsSync(path.join(home, 'memory/.git/index'))) init();
 }
 async function currentWorkspaceMain(runId) {
-  const caller = process.env.ORCA_AGENT_SESSION_ID ? `orca_session_id:${process.env.ORCA_AGENT_SESSION_ID}` : process.env.ORCA_TERMINAL_HANDLE;
+  const caller = currentCaller();
   const main = await bridge('main-read');
   if (main.backup && ['active', 'handoff', 'returning'].includes(main.backup.phase)) main.session = { ...main.session, handle: main.backup.handle };
   if (!caller || !main.runId || main.session?.handle !== caller || (runId !== undefined && runId !== main.runId)) throw new Error('请在已绑定的工作间主 agent 会话中执行');

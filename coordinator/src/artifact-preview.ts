@@ -3,8 +3,10 @@ import type { ArtifactRef, StreamMethod } from './link-artifacts'
 import { kindFromFilename } from './artifact-kind'
 
 export type PreviewFileInfo = { name: string; type: string; size: number; key: string; method?: StreamMethod }
+export type PreviewCached = { name: string; type: string; size: number; blob: Blob; method?: StreamMethod }
 export type PreviewOptions = {
-  cached?: { name: string; type: string; size: number; blob: Blob; method?: StreamMethod }
+  cached?: PreviewCached
+  pending?: () => Promise<PreviewCached | undefined>
   openAction?: { label: string; run: () => void }
 }
 export const previewableImageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml'] as const
@@ -61,13 +63,45 @@ async function showPdf(bytes: Uint8Array, body: HTMLElement, dialog: HTMLDialogE
 }
 
 function attachBlankClose(dialog: HTMLDialogElement, body: HTMLElement) {
-  const isBlank = (target: EventTarget | null) => target === dialog || target === body
+  const isBlank = (e: MouseEvent) => {
+    if (e.target === body) return true
+    if (e.target !== dialog) return false
+    const rect = dialog.getBoundingClientRect()
+    const outside = e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom
+    if (outside) return true
+    const inContentX = e.clientX >= rect.left + dialog.clientLeft && e.clientX < rect.left + dialog.clientLeft + dialog.clientWidth
+    const inContentY = e.clientY >= rect.top + dialog.clientTop && e.clientY < rect.top + dialog.clientTop + dialog.clientHeight
+    return inContentX && inContentY
+  }
   let blankDown = false
-  dialog.addEventListener('pointerdown', e => { blankDown = e.button === 0 && isBlank(e.target) })
+  dialog.addEventListener('pointerdown', e => { blankDown = e.button === 0 && isBlank(e) })
   dialog.addEventListener('click', e => {
-    if (isBlank(e.target) && (blankDown || e.detail === 0)) dialog.close()
+    if (isBlank(e) && (blankDown || e.detail === 0)) dialog.close()
     blankDown = false
   })
+}
+
+function createPreviewDialog(label: string, initialStatus = '', openAction?: PreviewOptions['openAction']) {
+  const dialog = document.createElement('dialog'), body = document.createElement('div')
+  dialog.className = 'artifact-preview'
+  dialog.setAttribute('aria-label', label)
+  const title = document.createElement('h2'), close = document.createElement('button')
+  title.textContent = label; close.textContent = '关闭'; close.onclick = () => dialog.close()
+  const status = document.createElement('p')
+  status.setAttribute('role', 'status')
+  status.textContent = initialStatus
+  dialog.append(title, close)
+  if (openAction) {
+    const open = document.createElement('button')
+    open.textContent = openAction.label
+    open.onclick = () => { dialog.close(); openAction.run() }
+    dialog.append(open)
+  }
+  dialog.append(body, status)
+  attachBlankClose(dialog, body)
+  dialog.addEventListener('close', () => dialog.remove(), { once: true })
+  document.body.append(dialog); dialog.showModal()
+  return { dialog, body, status }
 }
 
 export async function previewArtifact(
@@ -77,42 +111,37 @@ export async function previewArtifact(
   read: (key: string, offset: number) => Promise<string>,
   options?: PreviewOptions
 ) {
-  const dialog = document.createElement('dialog'), body = document.createElement('div')
-  dialog.className = 'artifact-preview'
-  dialog.setAttribute('aria-label', label)
-  const title = document.createElement('h2'), close = document.createElement('button')
-  title.textContent = label; close.textContent = '关闭'; close.onclick = () => dialog.close()
-  const status = document.createElement('p')
-  status.setAttribute('role', 'status')
-  status.textContent = options?.cached ? '' : ref ? '正在从对方取文件…' : '正在读取附件…'
-  dialog.append(title, close)
-  if (options?.openAction) {
-    const open = document.createElement('button')
-    open.textContent = options.openAction.label
-    open.onclick = () => { dialog.close(); options.openAction!.run() }
-    dialog.append(open)
-  }
-  dialog.append(body, status)
-  attachBlankClose(dialog, body)
-  dialog.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation() })
-  dialog.addEventListener('close', () => dialog.remove(), { once: true })
-  document.body.append(dialog); dialog.showModal()
+  if (document.querySelector('dialog.artifact-preview[open]')) return
+  const { dialog, body, status } = createPreviewDialog(
+    label,
+    options?.cached ? '' : ref ? '正在从对方取文件…' : '正在读取附件…',
+    options?.openAction
+  )
   const methodLabel = (method: StreamMethod) => method === 'direct' ? '整文件直传' : '分块传输'
   const progress = !options?.cached && ref ? orca.plugin.on('workspace.artifactProgress', p => {
     if (p.id === ref.id && p.projectId === ref.projectId && p.taskId === ref.taskId && p.artifactId === ref.artifactId)
       status.textContent = !p.size ? methodLabel(p.method) : `${methodLabel(p.method)} ${(p.received / 1e6).toFixed(1)}/${(p.size / 1e6).toFixed(1)} MB`
   }) : undefined
+  let progressDisposed = false
+  const disposeProgress = () => { if (!progressDisposed) { progressDisposed = true; progress?.dispose() } }
+  if (progress) dialog.addEventListener('close', disposeProgress, { once: true })
   try {
     let fileName: string, fileType: string, fileMethod: StreamMethod | undefined
     let blob: Blob
     let rawBytes: Uint8Array | undefined
-    if (options?.cached) {
-      fileName = options.cached.name
-      fileType = options.cached.type
-      fileMethod = options.cached.method
-      blob = options.cached.blob
+    let cached = options?.cached
+    if (!cached && options?.pending) {
+      cached = await options.pending()
+      if (!dialog.open) return
+    }
+    if (cached) {
+      disposeProgress()
+      fileName = cached.name
+      fileType = cached.type
+      fileMethod = cached.method
+      blob = cached.blob
     } else {
-      const file = await getFile().finally(() => progress?.dispose())
+      const file = await getFile().finally(disposeProgress)
       if (!dialog.open) return
       const bytes = await readArtifactBytes(file, read, () => !dialog.open)
       if (!bytes || !dialog.open) return
@@ -138,7 +167,10 @@ export async function previewArtifact(
       const img = document.createElement('img')
       const url = URL.createObjectURL(blob)
       dialog.addEventListener('close', () => URL.revokeObjectURL(url), { once: true })
-      img.alt = label; img.onerror = () => { status.textContent = '此图片无法预览' }; img.src = url
+      img.alt = label
+      img.onload = () => { if (img.getBoundingClientRect().width === 0) img.style.width = '100%' }
+      img.onerror = () => { status.textContent = '此图片无法预览' }
+      img.src = url
       body.append(img)
     } else if (fileType === 'application/pdf') {
       const bytes = rawBytes ?? new Uint8Array(await blob.arrayBuffer())
@@ -157,25 +189,18 @@ export async function previewArtifact(
     retry.textContent = '重试'
     retry.onclick = () => { dialog.close(); void previewArtifact(label, ref, getFile, read, options?.openAction ? { openAction: options.openAction } : undefined) }
     body.replaceChildren(retry)
+  } finally {
+    disposeProgress()
   }
 }
 
 export function previewImageUrl(label: string, url: string) {
-  const dialog = document.createElement('dialog'), body = document.createElement('div')
-  dialog.className = 'artifact-preview'
-  dialog.setAttribute('aria-label', label)
-  const title = document.createElement('h2'), close = document.createElement('button')
-  title.textContent = label; close.textContent = '关闭'; close.onclick = () => dialog.close()
-  const status = document.createElement('p')
-  status.setAttribute('role', 'status')
+  if (document.querySelector('dialog.artifact-preview[open]')) return
+  const { body, status } = createPreviewDialog(label)
   const img = document.createElement('img')
   img.alt = label
+  img.onload = () => { if (img.getBoundingClientRect().width === 0) img.style.width = '100%' }
   img.onerror = () => { status.textContent = '此图片无法预览' }
   img.src = url
   body.append(img)
-  dialog.append(title, close, body, status)
-  attachBlankClose(dialog, body)
-  dialog.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation() })
-  dialog.addEventListener('close', () => dialog.remove(), { once: true })
-  document.body.append(dialog); dialog.showModal()
 }

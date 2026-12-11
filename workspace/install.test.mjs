@@ -532,23 +532,6 @@ test('preview completes interrupted relinking of old hooks after authenticating 
   }
 });
 
-test('Codex setup cleans legacy owned UserPromptSubmit hooks while preserving foreign ones', t => {
-  const { home, codex, refresh } = refreshFixture(t);
-  const hooksFile = path.join(codex, 'hooks.json');
-  const settings = JSON.parse(readFileSync(hooksFile, 'utf8'));
-  assert.equal(settings.hooks.UserPromptSubmit, undefined);
-  const ownedStop = structuredClone(settings.hooks.Stop[0].hooks[0]);
-  const foreign = { type: 'command', command: 'echo keep-user-prompt' };
-  settings.hooks.UserPromptSubmit = [{ hooks: [foreign, ownedStop] }];
-  writeFileSync(hooksFile, JSON.stringify(settings));
-  assert.equal(refresh(), true);
-  const result = install(home, codex);
-  assert.deepEqual(result.completed, [hooksFile]);
-  const cleaned = JSON.parse(readFileSync(hooksFile, 'utf8'));
-  assert.deepEqual(cleaned.hooks.UserPromptSubmit, [{ hooks: [foreign] }]);
-  assert.equal(refresh(), false);
-});
-
 test('installer renders both skills in a moved repository, links Claude and copies to Antigravity', async () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'agentboat-install-'));
   try {

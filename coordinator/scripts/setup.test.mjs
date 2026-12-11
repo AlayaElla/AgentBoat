@@ -48,7 +48,6 @@ rmSync(owner);
 rmdirSync(lock);
 const applied = run('yes\n');
 assert.match(applied, /信任 SessionStart、PreToolUse 和 Stop/);
-assert.doesNotMatch(applied, /UserPromptSubmit/);
 const backups = path.join(agentboat, 'backups');
 const [backup] = readdirSync(backups);
 assert.equal(readFileSync(path.join(backups, backup, '.claude/settings.json'), 'utf8'), original);

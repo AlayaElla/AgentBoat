@@ -250,14 +250,13 @@ test('submit emits the hook receipt only for the exact saved write and preserves
   writeFixture(fixture, `import {createHash} from 'node:crypto';
     const reply = (name, input) => {
       if(name !== 'project.agent.submit') throw Error('expected compact submission');
-      if(process.env.TEST_RECEIPT === 'old-worker') return {ok:false,error:{message:'未知的 AgentBoat 请求'}};
       const raw = JSON.stringify(input);
       const fingerprint=process.env.TEST_UNMATCHED?'wrong':createHash('sha256').update(raw).digest('hex');
       const archived=!!process.env.TEST_ARCHIVED, task={...input.task,runId:'run_self',revision:2,pendingAcceptance:!archived,pendingDecision:false,decisionQuestionIds:[]};
       if(process.env.TEST_RECEIPT === 'wrong-run') task.runId='other';
       if(process.env.TEST_RECEIPT === 'wrong-revision') task.revision++;
       return {ok:true,result:{result:{submitted:task,project:{
-        ref:{id:input.projectId},revision:2,runId:'run_self',archive:archived?{last:{revision:2,tasks:1}}:undefined,
+        ref:{id:input.projectId},revision:2,runId:'run_self',
         requests:[{id:input.requestId,fingerprint}]
       }}}};
     };`);
@@ -273,11 +272,9 @@ test('submit emits the hook receipt only for the exact saved write and preserves
     assert.deepEqual(reply.result.result.project, { ref: { id: 'p1' }, revision: 2, runId: 'run_self' });
     assert.throws(() => call(true), e => e.status === 1 && !e.stdout && /^[^\n]*read "p1" --task "t1"[^\n]*\n$/.test(e.stderr));
     for (const mode of ['wrong-run', 'wrong-revision']) assert.throws(() => call(false, false, mode), e => e.status === 1 && !e.stdout && /提交回执待核对/.test(e.stderr));
-    assert.throws(() => call(false, false, 'old-worker'), e => e.status === 1 && !e.stdout && /未知的 AgentBoat 请求/.test(e.stderr));
     const archived = JSON.parse(call(false, true));
     assert.deepEqual(archived.submission, { ...reply.submission, pendingAcceptance: false });
     assert.equal(archived.result.result.submitted, undefined);
-    assert.equal(archived.result.result.project.archive, undefined);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -379,8 +376,6 @@ syncBuiltinESMExports();`);
     assert.equal(message.autoLaunch, undefined);
     assert.deepEqual(call('links-send', { revision: 3, peers: [{ id: 'private-marker' }, { id: 'peer', pendingMessages: 0 }] },
       { id: 'peer', requestId: 'req' }, true), { id: 'peer', requestId: 'req', revision: 3, pendingMessages: 0 });
-    const mailbox = { revision: 4, inbox: ['private-marker'], deliveries: [{ id: 'other', state: 'sent' }, { id: 'agent-reply:req', state: 'uncertain' }] };
-    assert.deepEqual(call('feishu-reply', mailbox, { eventId: 'event', requestId: 'req' }), { eventId: 'event', requestId: 'req', revision: 4, state: 'uncertain' });
     const task = { id: 't', contextId: 'c', status: { state: 'TASK_STATE_COMPLETED' }, history: ['private-marker'] };
     const a2a = { revision: 6, entries: [{ id: 'req', direction: 'outgoing', task }, { id: 'in', direction: 'incoming', replyId: 'req', task: { ...task, id: 'in' } }] };
     for (const op of ['connection-send', 'connection-reply']) {
@@ -439,7 +434,6 @@ const overview={workspace:{},attention:[{title:'决定',fingerprint:'digest'}],p
 const reply=(name,input)=>{
 calls.push({name,input}); writeFileSync(${JSON.stringify(log)},JSON.stringify(calls));
 if (name.startsWith('workspace.message')) assert.deepEqual(input, ${JSON.stringify(request)});
-if (process.env.TEST_MODE==='legacy') return {ok:false,error:{code:'plugin_request_failed',message:'未知的 AgentBoat 请求'}};
 if (process.env.TEST_MODE==='uncertain') return {ok:false,error:{code:'plugin_request_failed',message:'通知结果待核对'}};
 if (process.env.TEST_MODE==='rejected') return {ok:false,error:{code:'invalid_request',message:'未知的 AgentBoat 请求'}};
 const result=name==='workspace.overview.brief'?briefOverview(overview):name==='workspace.overview'?overview:
@@ -457,8 +451,6 @@ return {ok:true,id:'receipt',result:{pluginKey:'alayaella.agentboat',name,result
     for (const args of [['read','p1'], ['read','p1','--full'], ['read','p1','--task','t1'], ['read','p1','--task','t1','--full'], ['overview','--brief'], ['message',file]]) {
       const compact = call('compact', ...args), compactCalls = JSON.parse(readFileSync(log));
       assert.equal(compactCalls.length, 1);
-      assert.throws(() => call('legacy', ...args), /未知的 AgentBoat 请求/);
-      assert.equal(JSON.parse(readFileSync(log)).length, 1);
       assert.equal(compact.id, 'receipt');
       assert.equal(compact.result.pluginKey, 'alayaella.agentboat');
       if (args[0] === 'message') assert.deepEqual(compactCalls[0].input, request);

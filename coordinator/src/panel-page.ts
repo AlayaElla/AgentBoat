@@ -11,7 +11,7 @@ import type { AgentActivity, AgentsSnapshot, MainAgentActivity } from './model'
 import type { DelegatedFeedback, FeedbackTask, LinksSnapshot, SharedReport, Sharing } from './links'
 
 type Page = { kind: string; projectId?: string; id?: string; pid?: string; inboxRow?: string }
-import { applyDelta, delegatedFeedbackFileBytes, emptySheet, feedbackBatchBytes, feedbackFailure, feedbackFileBytes, feedbackFileCount, feedbackFileUnavailable, feedbackPartBytes, staleCleanupDelta, versionOf, type Attempt, type Delta, type Draft, type FeedbackAttachment, type FeedbackTarget, type InboxRow, type Sheets } from './feedback-drafts'
+import { applyDelta, delegatedFeedbackFileBytes, emptySheet, feedbackBatchBytes, feedbackFailure, feedbackFileBytes, feedbackFileCount, feedbackPartBytes, staleCleanupDelta, versionOf, type Attempt, type Delta, type Draft, type FeedbackAttachment, type FeedbackTarget, type InboxRow, type Sheets } from './feedback-drafts'
 const root = document.getElementById('panel')!
 const req = (name: string, input?: any, timeoutMs?: number): Promise<any> => input === undefined
   ? orca.plugin.request(name as any)
@@ -259,10 +259,16 @@ const projectAgents = (id?: string) => {
   }
   return id ? renderCache.activeAgentsByProject!.get(id) ?? [] : renderCache.activeAgents
 }
+function formatRelativeDiff(diff: number, overDay: () => string) {
+  if (diff < 60_000) return '刚刚'
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
+  return overDay()
+}
 const relative = (at?: number | string) => {
   if (!at) return '未知'
-  const n = Date.now() - (typeof at === 'number' ? at : Date.parse(at))
-  return !Number.isFinite(n) ? '未知' : n < 60000 ? '刚刚' : n < 3600000 ? `${Math.floor(n / 60000)} 分钟前` : n < 86400000 ? `${Math.floor(n / 3600000)} 小时前` : new Date(at).toLocaleString()
+  const diff = Date.now() - (typeof at === 'number' ? at : Date.parse(at))
+  return Number.isFinite(diff) ? formatRelativeDiff(diff, () => new Date(at).toLocaleString()) : '未知'
 }
 const pad2 = (n: number) => String(n).padStart(2, '0')
 const firstValidTime = (...values: (string | undefined)[]) => values.find(v => !!v && Number.isFinite(Date.parse(v)))
@@ -275,7 +281,8 @@ function latestTime(values: (string | undefined)[]): string | undefined {
   }
   return best
 }
-function formatCompactTime(at?: string): { text: string; full: string; iso: string; ms: number } | undefined {
+type CompactTime = { text: string; full: string; iso: string; ms: number }
+function formatCompactTime(at?: string): CompactTime | undefined {
   if (!at) return undefined
   const ms = Date.parse(at)
   if (!Number.isFinite(ms)) return undefined
@@ -285,16 +292,12 @@ function formatCompactTime(at?: string): { text: string; full: string; iso: stri
   const full = `${d.getFullYear()}-${mm}-${dd} ${hh}:${min}:${pad2(d.getSeconds())}`
   return { text, full, iso: d.toISOString(), ms }
 }
-function relativeHint(ms: number): string {
+const relativeHint = (ms: number) => {
   const diff = Date.now() - ms
-  if (!Number.isFinite(diff) || diff < 0) return ''
-  if (diff < 60_000) return '刚刚'
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
-  return `${Math.floor(diff / 86_400_000)} 天前`
+  return Number.isFinite(diff) && diff >= 0 ? formatRelativeDiff(diff, () => `${Math.floor(diff / 86_400_000)} 天前`) : ''
 }
-function submittedTimeEl(at: string | undefined, cls: string, prefix = '') {
-  const formatted = formatCompactTime(at)
+function submittedTimeEl(at: string | CompactTime | undefined, cls: string, prefix = '') {
+  const formatted = typeof at === 'string' ? formatCompactTime(at) : at
   if (!formatted) return null
   const rel = relativeHint(formatted.ms)
   const tip = rel ? `提交于 ${formatted.full}（${rel}）` : `提交于 ${formatted.full}`
@@ -377,7 +380,7 @@ function updateNode(old: Node, next: Node) {
   }
   for (const { name } of Array.from(old.attributes)) if (name !== 'data-navigating' && !(name === 'open' && old instanceof HTMLDetailsElement) && !next.hasAttribute(name)) old.removeAttribute(name)
   for (const { name, value } of Array.from(next.attributes)) if (old.getAttribute(name) !== value) old.setAttribute(name, value)
-  for (const event of ['onclick', 'onchange', 'oninput', 'onblur', 'onkeydown', 'oncontextmenu', 'onpaste', 'ondragover', 'ondrop', 'onerror'] as const) (old as any)[event] = next[event]
+  for (const event of ['onclick', 'onchange', 'oninput', 'onblur', 'onkeydown', 'oncontextmenu', 'onpaste', 'ondragover', 'ondrop', 'onload', 'onerror'] as const) (old as any)[event] = next[event]
   if (next.dataset.skip !== undefined) return
   updateChildren(old, next)
   if (old instanceof HTMLInputElement && next instanceof HTMLInputElement) {
@@ -605,7 +608,11 @@ async function readOverview(seq: number, manual = false) {
     try {
       const next: Overview = await req('workspace.overview')
       if (seq !== refreshSeq) return false
+      const prevPeers = new Map((all?.links?.peers ?? []).map(p => [p.id, p.status]))
       all = next
+      for (const p of next.links?.peers ?? []) {
+        if (p.status === 'connected' && prevPeers.get(p.id) !== 'connected') clearInlineImageErrors(p.id)
+      }
       visibleProjectIds = new Set(next.projects.map(p => p.ref.id))
       overviewIssue = ''
       return true
@@ -692,6 +699,7 @@ async function refresh(forceAgents = false, projectIds?: ReadonlySet<string>) {
   const n = ++refreshSeq
   if (forceAgents) {
     refreshing = true
+    clearInlineImageErrors()
     if (active.approvalMode !== null) active.approvalMode = undefined
     render()
   }
@@ -717,7 +725,7 @@ async function refresh(forceAgents = false, projectIds?: ReadonlySet<string>) {
   }
 }
 function matchesFeedbackVersion(draft: Draft, item: { itemRevision?: number; fingerprint?: string; signature?: string; presentationRevision?: number } | undefined, reviewTotal?: number) {
-  if (!item || draft.superseded) return false
+  if (!item) return false
   if (draft.kind === 'decision') return draft.signature === item.signature && draft.presentationRevision === item.presentationRevision
   return draft.itemRevision !== undefined && draft.itemRevision === item.itemRevision && (draft.kind === 'blocked' ||
     draft.fingerprint === item.fingerprint && (draft.reviewTotal === undefined || draft.reviewTotal === reviewTotal))
@@ -734,7 +742,6 @@ function validDraft(task: FeedbackTask | undefined, draft: Draft, remote: boolea
 }
 const pendingAcceptances = (task?: FeedbackTask) => task?.phase === 'ready' ? task.acceptance.filter(a => a.status === 'pending') : []
 function feedbackDraftState(projectId: string, draft: Draft, links = all.links): 'selected' | 'stale' | 'unavailable' {
-  if (draft.superseded) return 'stale'
   if (isRemote(projectId)) {
     if (!links) return 'unavailable'
     const { peer, project } = remoteSource(projectId, links.peers)
@@ -760,7 +767,7 @@ function attemptUnavailable(id: string) {
 }
 const selectedChoices = (id: string, row?: InboxRow) => openAttempt(id) ? [] : Object.entries(choices(id)).filter(([, draft]) =>
   (!row || matchesRow(draft, row)) && feedbackDraftState(id, draft) === 'selected')
-const attemptChoices = (id: string, attempt: Attempt) => attempt.keys ? attempt.keys.map(key => [key, choices(id)[key]] as [string, Draft]) : Object.entries(choices(id))
+const attemptChoices = (id: string, attempt: Attempt) => attempt.keys.map(key => [key, choices(id)[key]] as [string, Draft])
 const draftIdentity = (d: Draft) => key(d.taskId, d.kind, d.itemId)
 const matchingChoice = (entries: [string, Draft][], draft: Draft, match: (saved: Draft) => boolean) =>
   entries.find(([, saved]) => draftIdentity(saved) === draftIdentity(draft) && match(saved))
@@ -1039,10 +1046,10 @@ function renderInboxRow(r: DisplayRow, scope: string) {
     !!awaiting && statusDrafts.filter(d => d.result === 'passed').length === r.count
   const summary = r.kind === 'agent' && r.details ? 'Agent · 需要你' : r.agent ? `${agentName(r.agent.agent)} · ${relative(r.agent.since)}开始等待`
     : `${review ? `${r.count} 项成果` : r.kind === 'decision' ? '待决定' : r.replied ? '已答复，等项目处理' : '受阻'} · ${inboxProjectName(r.projectId!, scope !== homeFrame.key)}${unavailable && scope === homeFrame.key ? ' · 暂不可提交' : ''}`
-  const compactTime = !r.agent ? formatCompactTime(r.submittedAt)?.text : undefined
-  const timeEl = !r.agent ? submittedTimeEl(r.submittedAt, 'item-time') : null
+  const formattedTime = !r.agent ? formatCompactTime(r.submittedAt) : undefined
+  const timeEl = submittedTimeEl(formattedTime, 'item-time')
   const subtitle = timeEl ? el('span', { class: 'irow-meta xs muted' }, el('span', { class: 'irow-summary trunc' }, summary), timeEl) : undefined
-  const description = compactTime ? `${summary} · ${compactTime}` : summary
+  const description = formattedTime ? `${summary} · ${formattedTime.text}` : summary
   const action = item(r.title, summary, () => {
     if (!r.details) return openInbox(r, scope)
     if (open) expandedRows.delete(k)
@@ -1122,7 +1129,7 @@ function inbox(projectId?: string, entries: DisplayRow[] = inboxRows(projectId))
       reviews.length >= 2 ? button('全选验收', () => { for (const r of reviews) selectReview(r, true); render() }, 'text sm') : null),
     !projectId ? peers().filter(p => p.report?.feedbackTruncated).map(p => small(`「${p.name}」开放的待处理内容超过同步上限，部分项目暂未列出`)) : null,
     body,
-    !wideInbox && remaining ? keyed(button(more ? '收起' : `再看 ${remaining} 条`, () => { more = !more; remember(); render() }, 'text sm inbox-more'), 'inbox-more') : null,
+    !wideInbox && remaining ? keyed(button(more ? '收起' : `再看 ${remaining} 条`, () => { more = !more; remember(); render() }, 'text sm'), 'inbox-more') : null,
     !entries.length ? small('没有要你处理的事') : null)
 }
 function home() {
@@ -1245,7 +1252,7 @@ const maxLocalImageConcurrency = 3
 const inlineImageExt = /\.(?:png|jpe?g|gif|webp|svg)$/i
 type InlineImageEntry = {
   status: 'loading' | 'ready' | 'error'
-  url?: string; blob?: Blob; name?: string; type?: string; size?: number
+  url?: string; blob?: Blob; name?: string; type?: string; size?: number; fluid?: boolean
   method?: import('./link-artifacts').StreamMethod; error?: string; promise?: Promise<void>
 }
 type InlineImageSpec =
@@ -1255,6 +1262,8 @@ const summaryImageArtifactId = (kind: 'acceptance' | 'decision', itemId: string)
 const inlineImages = new Map<string, InlineImageEntry>()
 const inlineImageSpecs = new Map<string, InlineImageSpec>()
 const renderedInlineKeys = new Set<string>()
+const httpSummaryImageErrors = new Set<string>()
+const httpSummaryImageRetries = new Map<string, number>()
 let inlineImageBytes = 0, previewRenderScheduled = false
 function schedulePreviewRender() {
   if (previewRenderScheduled || !all) return
@@ -1265,6 +1274,17 @@ function touchInlineImage(cacheKey: string, entry: InlineImageEntry) {
   inlineImages.delete(cacheKey)
   inlineImages.set(cacheKey, entry)
 }
+function clearInlineImageErrors(peerId?: string) {
+  for (const [k, entry] of inlineImages) {
+    if (entry.status !== 'error') continue
+    if (peerId) {
+      const spec = inlineImageSpecs.get(k)
+      if (!spec || !isRemote(spec.projectId) || JSON.parse(spec.projectId)[0] !== peerId) continue
+    }
+    inlineImages.delete(k)
+  }
+  if (!peerId) httpSummaryImageErrors.clear()
+}
 function evictInlineImages() {
   for (const [k, entry] of inlineImages) {
     if (inlineImages.size <= maxInlineCachedImages && inlineImageBytes <= maxInlineCachedBytes) break
@@ -1272,13 +1292,40 @@ function evictInlineImages() {
     if (entry.url) URL.revokeObjectURL(entry.url)
     inlineImageBytes = Math.max(0, inlineImageBytes - (entry.size ?? 0))
     inlineImages.delete(k)
+    inlineImageSpecs.delete(k)
+  }
+  if (inlineImageSpecs.size > maxInlineCachedImages * 2) {
+    for (const k of inlineImageSpecs.keys()) {
+      if (!inlineImages.has(k) && !renderedInlineKeys.has(k)) inlineImageSpecs.delete(k)
+    }
   }
 }
 window.addEventListener('pagehide', () => {
   for (const entry of inlineImages.values()) if (entry.url) URL.revokeObjectURL(entry.url)
   inlineImages.clear()
+  inlineImageSpecs.clear()
+  httpSummaryImageErrors.clear()
+  httpSummaryImageRetries.clear()
   inlineImageBytes = 0
 })
+function svgHasIntrinsicWidth(bytes: Uint8Array) {
+  const head = new TextDecoder().decode(bytes.subarray(0, 2048))
+  const openTag = head.match(/<svg\b[^>]*>/i)?.[0]
+  return !!openTag && /\bwidth\s*=\s*["']\s*(?:\d+(?:\.\d+)?|\.\d+)\s*(?:px|pt|pc|mm|cm|in|em|rem)?\s*["']/i.test(openTag)
+}
+function ensureFluidSvgVisible(e: Event) {
+  const img = e.currentTarget as HTMLImageElement
+  if (img.naturalWidth === 0 || img.getBoundingClientRect().width === 0) img.classList.add('is-svg')
+}
+function markInlineImageDecodeError(cacheKey: string, expectedUrl: string) {
+  const currentEntry = inlineImages.get(cacheKey)
+  if (currentEntry && currentEntry.url && currentEntry.url === expectedUrl) {
+    URL.revokeObjectURL(currentEntry.url)
+    inlineImageBytes = Math.max(0, inlineImageBytes - (currentEntry.size ?? 0))
+    inlineImages.set(cacheKey, { status: 'error', error: '图片无法解码' })
+    schedulePreviewRender()
+  }
+}
 let activeLocalImageLoads = 0
 const localImageQueue: (() => void)[] = []
 function runLocalImageLoad<T>(work: () => Promise<T>): Promise<T> {
@@ -1317,6 +1364,48 @@ function isInlineImageArtifact(projectId: string, ar: Artifact): boolean {
   const trimmed = ar.url.trim()
   return !!trimmed && (!/\.\w+$/.test(trimmed) || inlineImageExt.test(trimmed))
 }
+function inlineImageTransport(spec: InlineImageSpec) {
+  const { projectId, taskId } = spec
+  const openAction = spec.kind === 'artifact' ? { label: '打开成果', run: () => { void openArtifact(projectId, taskId, spec.artifact) } } : undefined
+  if (isRemote(projectId)) {
+    const [peerId, sourceProject] = JSON.parse(projectId) as [string, string]
+    const artifactId = spec.kind === 'artifact' ? spec.artifact.id : summaryImageArtifactId(spec.itemKind, spec.itemId)
+    const ref = { id: peerId, projectId: sourceProject, taskId, artifactId }
+    return {
+      peerId, ref, openAction,
+      oversizeMessage: '图片超过 10 MiB，请点击打开查看',
+      getFile: () => req('workspace.linkArtifact', ref, 120_000) as Promise<PreviewFileInfo>,
+      read: (key: string, offset: number) => req('workspace.readLinkArtifact', { id: peerId, key, offset }) as Promise<string>
+    }
+  }
+  if (spec.kind === 'summary') {
+    const ref = { projectId, taskId, kind: spec.itemKind, itemId: spec.itemId }
+    return {
+      peerId: undefined, ref: undefined, openAction,
+      oversizeMessage: '图片超过 10 MiB 预览上限',
+      getFile: () => req('project.summaryImagePreview', ref) as Promise<PreviewFileInfo>,
+      read: (key: string, offset: number) => req('project.summaryImagePreview', { ...ref, key, offset }) as Promise<string>
+    }
+  }
+  const ref = { projectId, taskId, artifactId: spec.artifact.id }
+  return {
+    peerId: undefined, ref: undefined, openAction,
+    oversizeMessage: '图片超过 10 MiB，请点击打开查看',
+    getFile: () => req('project.artifactPreview', ref) as Promise<PreviewFileInfo>,
+    read: (key: string, offset: number) => req('project.artifactPreview', { ...ref, key, offset }) as Promise<string>
+  }
+}
+async function fetchInlineImageBytes(
+  getFile: () => Promise<PreviewFileInfo>,
+  read: (key: string, offset: number) => Promise<string>,
+  oversizeMessage: string
+) {
+  const info = await getFile()
+  if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
+  if (info.size > maxInlineImageBytes) throw Error(oversizeMessage)
+  const data = await readArtifactBytes(info, read)
+  return { info, data }
+}
 function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
   const existing = inlineImages.get(cacheKey)
   if (existing && (!retry || existing.status === 'loading')) {
@@ -1325,12 +1414,11 @@ function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
   }
   const spec = inlineImageSpecs.get(cacheKey)
   if (!spec) return Promise.resolve()
-  const { projectId, taskId } = spec
+  const { projectId } = spec
   if (isRemote(projectId)) {
     const unavailable = remoteUnavailable(projectId)
     if (unavailable) {
-      inlineImages.set(cacheKey, { status: 'error', error: unavailable })
-      schedulePreviewRender()
+      if (retry) { inlineImages.set(cacheKey, { status: 'error', error: unavailable }); schedulePreviewRender() }
       return Promise.resolve()
     }
   }
@@ -1339,47 +1427,17 @@ function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
     inlineImageBytes = Math.max(0, inlineImageBytes - (existing.size ?? 0))
   }
   const entry: InlineImageEntry = { status: 'loading' }
+  const { peerId, getFile, read, oversizeMessage } = inlineImageTransport(spec)
   const work = async () => {
     try {
-      let file: PreviewFileInfo, bytes: Uint8Array<ArrayBuffer> | null
-      if (isRemote(projectId)) {
-        const [peerId, sourceProject] = JSON.parse(projectId) as [string, string]
-        const artifactId = spec.kind === 'artifact' ? spec.artifact.id : summaryImageArtifactId(spec.itemKind, spec.itemId)
-        const ref = { id: peerId, projectId: sourceProject, taskId, artifactId }
-        const fetched = await runRemoteImageLoad(peerId, async () => {
-          const info = await req('workspace.linkArtifact', ref, 120_000) as PreviewFileInfo
-          if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
-          if (info.size > maxInlineImageBytes) throw Error('图片超过 10 MiB，请点击打开查看')
-          const data = await readArtifactBytes(info, (key, offset) => req('workspace.readLinkArtifact', { id: peerId, key, offset }))
-          return { info, data }
-        })
-        file = fetched.info; bytes = fetched.data
-      } else if (spec.kind === 'summary') {
-        const ref = { projectId, taskId, kind: spec.itemKind, itemId: spec.itemId }
-        const fetched = await runLocalImageLoad(async () => {
-          const info = await req('project.summaryImagePreview', ref) as PreviewFileInfo
-          if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
-          if (info.size > maxInlineImageBytes) throw Error('图片超过 10 MiB 预览上限')
-          const data = await readArtifactBytes(info, (key, offset) => req('project.summaryImagePreview', { ...ref, key, offset }))
-          return { info, data }
-        })
-        file = fetched.info; bytes = fetched.data
-      } else {
-        const ref = { projectId, taskId, artifactId: spec.artifact.id }
-        const fetched = await runLocalImageLoad(async () => {
-          const info = await req('project.artifactPreview', ref) as PreviewFileInfo
-          if (!(previewableImageTypes as readonly string[]).includes(info.type)) throw Error('此图片格式暂不支持内联预览')
-          if (info.size > maxInlineImageBytes) throw Error('图片超过 10 MiB，请点击打开查看')
-          const data = await readArtifactBytes(info, (key, offset) => req('project.artifactPreview', { ...ref, key, offset }))
-          return { info, data }
-        })
-        file = fetched.info; bytes = fetched.data
-      }
+      const fetchTask = () => fetchInlineImageBytes(getFile, read, oversizeMessage)
+      const { info: file, data: bytes } = peerId ? await runRemoteImageLoad(peerId, fetchTask) : await runLocalImageLoad(fetchTask)
       if (!bytes) throw Error('图片读取未完成')
       const blob = new Blob([bytes], { type: file.type })
       const url = URL.createObjectURL(blob)
+      const fluid = file.type === 'image/svg+xml' && !svgHasIntrinsicWidth(bytes)
       inlineImageBytes += file.size
-      Object.assign(entry, { status: 'ready', url, blob, name: file.name, type: file.type, size: file.size, method: file.method, error: undefined, promise: undefined })
+      Object.assign(entry, { status: 'ready', url, blob, name: file.name, type: file.type, size: file.size, fluid, method: file.method, error: undefined, promise: undefined })
       touchInlineImage(cacheKey, entry)
       evictInlineImages()
     } catch (e) {
@@ -1415,66 +1473,24 @@ function observePendingPreviews() {
     previewObserver.observe(node)
   }
 }
-async function previewImageArtifact(projectId: string, taskId: string, artifact: Artifact) {
-  const cacheKey = inlineImageCacheKey(projectId, taskId, artifact)
-  let cached = inlineImages.get(cacheKey)
-  if (cached?.status === 'loading' && cached.promise) {
-    await cached.promise
-    cached = inlineImages.get(cacheKey)
-  }
-  const openAction = { label: '打开成果', run: () => { void openArtifact(projectId, taskId, artifact) } }
+function cachedPreviewOf(cacheKey: string) {
+  const cached = inlineImages.get(cacheKey)
   if (cached?.status === 'ready' && cached.blob && cached.name && cached.type) {
     touchInlineImage(cacheKey, cached)
-    const ref = isRemote(projectId) ? (() => {
-      const [id, sourceProject] = JSON.parse(projectId) as [string, string]
-      return { id, projectId: sourceProject, taskId, artifactId: artifact.id }
-    })() : undefined
-    return previewArtifact(artifactTitle(artifact), ref,
-      () => Promise.reject(Error('cached')), () => Promise.reject(Error('cached')),
-      { cached: { name: cached.name, type: cached.type, size: cached.size ?? cached.blob.size, blob: cached.blob, method: cached.method }, openAction })
+    return { name: cached.name, type: cached.type, size: cached.size ?? cached.blob.size, blob: cached.blob, method: cached.method }
   }
-  if (isRemote(projectId)) {
-    const [id, sourceProject] = JSON.parse(projectId) as [string, string]
-    const ref = { id, projectId: sourceProject, taskId, artifactId: artifact.id }
-    return previewArtifact(artifactTitle(artifact), ref,
-      () => req('workspace.linkArtifact', ref, 120_000),
-      (key, offset) => req('workspace.readLinkArtifact', { id, key, offset }), { openAction })
-  }
-  const ref = { projectId, taskId, artifactId: artifact.id }
-  return previewArtifact(artifactTitle(artifact), undefined,
-    () => req('project.artifactPreview', ref),
-    (key, offset) => req('project.artifactPreview', { ...ref, key, offset }), { openAction })
 }
-async function previewSummaryImage(cacheKey: string) {
-  const spec = inlineImageSpecs.get(cacheKey)
-  if (!spec || spec.kind !== 'summary') return
-  let cached = inlineImages.get(cacheKey)
-  if (cached?.status === 'loading' && cached.promise) {
-    await cached.promise
-    cached = inlineImages.get(cacheKey)
-  }
-  const { projectId, taskId, itemKind, itemId, title } = spec
-  if (cached?.status === 'ready' && cached.blob && cached.name && cached.type) {
-    touchInlineImage(cacheKey, cached)
-    const ref = isRemote(projectId) ? (() => {
-      const [id, sourceProject] = JSON.parse(projectId) as [string, string]
-      return { id, projectId: sourceProject, taskId, artifactId: summaryImageArtifactId(itemKind, itemId) }
-    })() : undefined
-    return previewArtifact(title, ref,
-      () => Promise.reject(Error('cached')), () => Promise.reject(Error('cached')),
-      { cached: { name: cached.name, type: cached.type, size: cached.size ?? cached.blob.size, blob: cached.blob, method: cached.method } })
-  }
-  if (isRemote(projectId)) {
-    const [id, sourceProject] = JSON.parse(projectId) as [string, string]
-    const ref = { id, projectId: sourceProject, taskId, artifactId: summaryImageArtifactId(itemKind, itemId) }
-    return previewArtifact(title, ref,
-      () => req('workspace.linkArtifact', ref, 120_000),
-      (key, offset) => req('workspace.readLinkArtifact', { id, key, offset }))
-  }
-  const ref = { projectId, taskId, kind: itemKind, itemId }
-  return previewArtifact(title, undefined,
-    () => req('project.summaryImagePreview', ref),
-    (key, offset) => req('project.summaryImagePreview', { ...ref, key, offset }))
+function previewInlineImage(cacheKey: string, label: string, fallbackSpec?: InlineImageSpec) {
+  if (document.querySelector('dialog.artifact-preview[open]')) return
+  const spec = fallbackSpec ?? inlineImageSpecs.get(cacheKey)
+  if (!spec) return
+  const { ref, getFile, read, openAction } = inlineImageTransport(spec)
+  const cached = cachedPreviewOf(cacheKey)
+  const currentEntry = inlineImages.get(cacheKey)
+  const pending = !cached && currentEntry?.status === 'loading' && currentEntry.promise
+    ? async () => { await currentEntry.promise; return cachedPreviewOf(cacheKey) }
+    : undefined
+  return previewArtifact(label, ref, getFile, read, { cached, pending, openAction })
 }
 function summaryImageBlock(
   projectId: string,
@@ -1487,16 +1503,33 @@ function summaryImageBlock(
   versionTag: string
 ) {
   if (summaryImage && /^https?:\/\//i.test(summaryImage)) {
+    const httpKey = summaryImageCacheKey(projectId, taskId, itemKind, itemId, versionTag, summaryImage)
+    if (httpSummaryImageErrors.has(httpKey)) {
+      return el('div', { class: 'summary-image-wrap is-error', 'data-key': `summary-img-${itemKind}-${itemId}` },
+        el('div', { class: 'summary-image-fallback' },
+          el('span', { class: 'xs muted any' }, `${title} · 结果图加载失败`),
+          row(button('重试预览', () => {
+            httpSummaryImageErrors.delete(httpKey)
+            httpSummaryImageRetries.set(httpKey, (httpSummaryImageRetries.get(httpKey) ?? 0) + 1)
+            render()
+          }, 'sm'))))
+    }
+    const retryCount = httpSummaryImageRetries.get(httpKey) ?? 0
     return el('div', { class: 'summary-image-wrap', 'data-key': `summary-img-${itemKind}-${itemId}` },
       el('button', {
         type: 'button', class: 'summary-image-btn', title, 'aria-label': `预览结果图 · ${title}`,
         onclick: () => { previewImageUrl(title, summaryImage) }
       }, el('span', { class: 'summary-image-media' },
-        el('img', { class: 'summary-image-img', 'data-key': 'img', src: summaryImage, alt: title, loading: 'lazy', decoding: 'async' }))))
+        el('img', {
+          class: 'summary-image-img', 'data-key': `img-${retryCount}`, src: summaryImage, alt: title, loading: 'lazy', decoding: 'async',
+          onload: ensureFluidSvgVisible,
+          onerror: () => { httpSummaryImageErrors.add(httpKey); schedulePreviewRender() }
+        }))))
   }
   const cacheKey = summaryImageCacheKey(projectId, taskId, itemKind, itemId, versionTag, hasSummaryImage ? 'peer' : summaryImage ?? '')
+  const spec: InlineImageSpec = { kind: 'summary', projectId, taskId, itemKind, itemId, title, summaryImage, hasSummaryImage }
   renderedInlineKeys.add(cacheKey)
-  inlineImageSpecs.set(cacheKey, { kind: 'summary', projectId, taskId, itemKind, itemId, title, summaryImage, hasSummaryImage })
+  inlineImageSpecs.set(cacheKey, spec)
   const entry = inlineImages.get(cacheKey)
   if (entry?.status === 'error') {
     return el('div', { class: 'summary-image-wrap is-error', 'data-key': `summary-img-${itemKind}-${itemId}` },
@@ -1506,16 +1539,9 @@ function summaryImageBlock(
   }
   const media = entry?.status === 'ready' && entry.url
     ? el('img', {
-        class: 'summary-image-img', 'data-key': 'img', src: entry.url, alt: title, decoding: 'async',
-        onerror: () => {
-          const currentEntry = inlineImages.get(cacheKey)
-          if (currentEntry && currentEntry.url && currentEntry.url === entry.url) {
-            URL.revokeObjectURL(currentEntry.url)
-            inlineImageBytes = Math.max(0, inlineImageBytes - (currentEntry.size ?? 0))
-            inlineImages.set(cacheKey, { status: 'error', error: '图片无法解码' })
-            schedulePreviewRender()
-          }
-        }
+        class: `summary-image-img${entry.fluid ? ' is-svg' : ''}`, 'data-key': 'img', src: entry.url, alt: title, decoding: 'async',
+        onload: ensureFluidSvgVisible,
+        onerror: () => markInlineImageDecodeError(cacheKey, entry.url!)
       })
     : el('span', { class: 'summary-image-sk', 'data-key': 'sk', role: 'status', 'aria-label': `正在加载结果图 · ${title}` })
   return el('div', {
@@ -1523,20 +1549,21 @@ function summaryImageBlock(
     'data-preview-key': entry ? undefined : cacheKey
   }, el('button', {
     type: 'button', class: 'summary-image-btn', title, 'aria-label': `预览结果图 · ${title}`,
-    onclick: () => { void previewSummaryImage(cacheKey) }
+    onclick: () => { void previewInlineImage(cacheKey, title, spec) }
   }, el('span', { class: 'summary-image-media' }, media)))
 }
 function plainTextDetails(detailKey: string, textValue: string, tagName: 'p' | 'h3' = 'p', cls = 'any') {
   if (!textValue.trim()) return null
-  const expanded = expandedDetails.has(detailKey)
+  const stateKey = 'plain:' + detailKey
+  const expanded = expandedDetails.has(stateKey)
   const bodyId = `${active.key}-plain-${shortHash(detailKey)}`
   return el('div', { class: 'card-details-wrap summary-plain-wrap', 'data-key': 'plain-' + detailKey },
     el('button', {
-      type: 'button', class: 'btn text sm details-toggle summary-plain-toggle',
+      type: 'button', class: 'btn text sm details-toggle',
       'aria-expanded': String(expanded), 'aria-controls': bodyId,
       onclick: () => {
-        if (expanded) expandedDetails.delete(detailKey)
-        else expandedDetails.add(detailKey)
+        if (expanded) expandedDetails.delete(stateKey)
+        else expandedDetails.add(stateKey)
         render()
       }
     }, expanded ? '收起纯文字版 ▴' : '查看纯文字版 ▾'),
@@ -1557,8 +1584,9 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
   const single = images.length === 1
   const thumbs = visible.map(ar => {
     const cacheKey = inlineImageCacheKey(projectId, t.id, ar)
+    const spec: InlineImageSpec = { kind: 'artifact', projectId, taskId: t.id, artifact: ar }
     renderedInlineKeys.add(cacheKey)
-    inlineImageSpecs.set(cacheKey, { kind: 'artifact', projectId, taskId: t.id, artifact: ar })
+    inlineImageSpecs.set(cacheKey, spec)
     const entry = inlineImages.get(cacheKey)
     const title = artifactTitle(ar)
     if (entry?.status === 'error') {
@@ -1572,21 +1600,14 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
     }
     const media = entry?.status === 'ready' && entry.url
       ? el('img', {
-          class: 'artifact-thumb-img', 'data-key': 'img', src: entry.url, alt: title, decoding: 'async',
-          onerror: () => {
-            const currentEntry = inlineImages.get(cacheKey)
-            if (currentEntry && currentEntry.url && currentEntry.url === entry.url) {
-              URL.revokeObjectURL(currentEntry.url)
-              inlineImageBytes = Math.max(0, inlineImageBytes - (currentEntry.size ?? 0))
-              inlineImages.set(cacheKey, { status: 'error', error: '图片无法解码' })
-              schedulePreviewRender()
-            }
-          }
+          class: `artifact-thumb-img${entry.fluid ? ' is-svg' : ''}`, 'data-key': 'img', src: entry.url, alt: title, decoding: 'async',
+          onload: ensureFluidSvgVisible,
+          onerror: () => markInlineImageDecodeError(cacheKey, entry.url!)
         })
       : el('span', { class: 'artifact-thumb-sk', 'data-key': 'sk', role: 'status', 'aria-label': `正在加载图片 · ${title}` })
     const trigger = el('button', {
       type: 'button', class: 'artifact-thumb-btn', title, 'aria-label': `预览图片 · ${title}`,
-      onclick: () => { void previewImageArtifact(projectId, t.id, ar) }
+      onclick: () => { void previewInlineImage(cacheKey, title, spec) }
     }, el('span', { class: 'artifact-thumb-media' }, media),
       el('span', { class: 'artifact-thumb-cap' }, el('span', { class: 'trunc' }, title)))
     attachArtifactMenu(trigger, projectId, t.id, ar, () => { void openArtifact(projectId, t.id, ar) })
@@ -1654,7 +1675,7 @@ async function addFeedbackFiles(projectId: string, k: string, draft: Draft, file
       ? !current.attachments?.length || current.presentationRevision === draft.presentationRevision : current.itemRevision === draft.itemRevision)
     const current = choices(projectId)[k]
     if (!same(current)) throw Error('草稿已更新，请重新附上文件')
-    const unavailable = remote && feedbackFileUnavailable(remoteFeedback(projectId), decision ? 'decision' : 'acceptance')
+    const unavailable = remote ? remoteUnavailable(projectId) : ''
     if (unavailable) throw Error(unavailable)
     let total = selectedChoices(projectId).flatMap(([, d]) => d.attachments ?? []).reduce((sum, f) => sum + f.size, 0)
     for (const f of files) if (f.size > feedbackFileBytes) throw Error(`「${f.name}」超过 25 MiB`)
@@ -1715,11 +1736,11 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
   }
   function fileFields(k: string, draft: Draft | undefined, ...fields: (HTMLElement | null)[]) {
     if (!draft || draft.kind === 'blocked') return fields
-    const unavailable = isRemote(projectId) && feedbackFileUnavailable(remoteFeedback(projectId), draft.kind)
+    const unavailable = isRemote(projectId) ? remoteUnavailable(projectId) : ''
     const add = (files: FileList) => void addFeedbackFiles(projectId, k, draft, Array.from(files))
     const files = draft.attachments ?? []
     return el('div', {
-      class: 'feedback-files', 'data-key': 'feedback-files',
+      'data-key': 'feedback-files',
       onpaste: (e: ClipboardEvent) => {
         if (!e.clipboardData?.files.length) return
         e.preventDefault(); add(e.clipboardData.files)
@@ -1733,7 +1754,7 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
         choose(projectId, { ...latest, attachments: next.length ? next : undefined }); render()
       }, 'text sm')
       remove.setAttribute('aria-label', `移除 ${file.name}`)
-      return el('div', { class: 'row g2 feedback-file', 'data-key': file.id }, el('span', { class: 'grow any' }, file.name), remove)
+      return el('div', { class: 'row g2', 'data-key': file.id }, el('span', { class: 'grow any' }, file.name), remove)
     }), small(unavailable || '拖入或粘贴附件'))
   }
   return tasks.map(t => {
@@ -1768,13 +1789,13 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       const summaryTitle = d.question.split(/\r?\n/)[0].slice(0, 60) || '待决定说明图'
       const decisionTime = submittedTimeEl(firstValidTime(d.presentedAt, taskTime), 'card-time', '提交于 ')
       return keyed(card(
-        decisionTime,
         hasSummary
           ? [
+              el('div', { class: 'card-head' }, el('h3', { class: 'h2 any grow' }, summaryTitle), decisionTime),
               summaryImageBlock(projectId, t.id, 'decision', d.id, summaryTitle, d.summaryImage, d.hasSummaryImage, String(d.presentationRevision ?? 1)),
               plainTextDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'p', 'any')
             ]
-          : collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any'),
+          : [decisionTime, collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any')],
         attentionArtifacts(projectId, t, `decision-${d.id}`, d.artifactIds),
         [...d.options, '其他'].map(option => check(option, option === '其他' ? draft?.answer !== undefined && !d.options.includes(draft.answer) : draft?.answer === option,
           () => answer(option === '其他' ? '' : option), { type: 'radio', name: group, value: option })),
@@ -1905,7 +1926,7 @@ function dock() {
       expansion(trayOpen && !!label, el('div', { class: 'tray-list' }, items.map(({ projectId, id, d, field }) => keyed(el('div', { class: 'tray-row' },
         tag(d.result ? feedbackActions[d.result] : d.kind === 'blocked' ? '受阻答复' : '决定'), el('span', { class: 'grow any' }, [d.title, field && `缺${field}`, inboxProjectName(projectId)].filter(Boolean).join(' · ')),
         button('', () => removeChoice(projectId, id), 'text icon sm', false, `移除 ${d.title}`, 'close')), projectId + id)), saved.map(({ projectId, id, d, attempt }) => {
-        const status = attempt && (!attempt.keys || attempt.keys.includes(id)) ? '待核对' : '待同步'
+        const status = attempt && attempt.keys.includes(id) ? '待核对' : '待同步'
         const title = [d.title, inboxProjectName(projectId)].filter(Boolean).join(' · ')
         return keyed(el('div', { class: 'row g2' }, el('details', { class: 'grow any' },
           el('summary', { class: 'any' }, `${status} · ${title}`), d.result ? tag(feedbackActions[d.result]) : null,
@@ -2661,7 +2682,7 @@ document.addEventListener('pointerdown', e => { if (artifactMenu && !artifactMen
 window.addEventListener('resize', () => closeArtifactMenu())
 window.addEventListener('scroll', () => closeArtifactMenu(), true)
 document.addEventListener('keydown', e => {
-  if (e.isComposing || e.keyCode === 229 || !(e.key === 'Escape' || e.altKey && e.key === 'ArrowLeft') || busy) return
+  if (e.isComposing || e.keyCode === 229 || !(e.key === 'Escape' || e.altKey && e.key === 'ArrowLeft') || busy || document.querySelector('dialog[open]')) return
   if (e.key === 'Escape' && artifactMenu) closeArtifactMenu(true)
   else if (trayOpen) { trayOpen = false; render() }
   else if (active !== homeFrame) back()
