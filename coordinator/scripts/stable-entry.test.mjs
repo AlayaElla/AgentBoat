@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { executable, pluginVersionLabel, pluginKey } from './orca-cli.mjs';
+import { executable, pluginVersionLabel, pluginKey, resolveOrcaUnpacked } from './orca-cli.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const client = 'coordinator/scripts/client.mjs';
@@ -222,8 +222,7 @@ test('feedback attachment notices run the active candidate client or the aligned
   symlinkSync(previous, stable, kind);
 
   const { build } = await import('esbuild');
-  const orca = realpathSync(path.isAbsolute(executable) ? executable : execFileSync('which', [executable], { encoding: 'utf8' }).trim());
-  const sdk = path.resolve(path.dirname(orca), '../app.asar.unpacked/resources/plugins/declarative');
+  const sdk = resolveOrcaUnpacked(executable, 'resources/plugins/declarative');
   const workerFile = path.join(candidate, 'worker.mjs');
   await build({ bundle: true, platform: 'node', format: 'esm', target: 'node22', outfile: workerFile,
     alias: { 'orca/testing': path.join(sdk, 'orca-testing.mjs'), orca: path.join(sdk, 'orca-runtime.mjs') },

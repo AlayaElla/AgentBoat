@@ -9,7 +9,8 @@ export const release: boolean;
 export function refreshReleaseSetup(codexHome?: string): Promise<string | undefined>;
 export function pluginVersionLabel(): string;
 export const pluginKey: string;
-export function activeUserDataPath(): string;
+export const activeUserDataPath: () => string;
+export function resolveOrcaUnpacked(cli: string, subpath: string, resourcesPath?: string): string;
 export function localOrcaClient(cli: string, timeout?: number): {
   call(method: string, params: object, options?: { timeoutMs: number }): Promise<{ ok: boolean; result?: unknown; error?: { message?: string } }>;
 };

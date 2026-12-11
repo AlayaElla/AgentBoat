@@ -4,9 +4,13 @@ import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, symlin
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
-const appCli = path.resolve(path.dirname(process.execPath), process.platform === 'win32' ? 'resources/bin/orca.exe' : '../Resources/bin/orca');
-export const executable = process.env.ORCA_CLI_COMMAND || (existsSync(appCli) ? appCli : process.platform === 'win32'
-  ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'orca', 'resources', 'bin', 'orca.exe') : 'orca');
+const appCli = [
+  ...(typeof process.resourcesPath === 'string' && process.resourcesPath
+    ? [path.resolve(process.resourcesPath, process.platform === 'win32' ? 'bin/orca.exe' : 'bin/orca')] : []),
+  path.resolve(path.dirname(process.execPath), process.platform === 'win32' ? 'resources/bin/orca.exe' : '../Resources/bin/orca')
+].find(existsSync);
+export const executable = process.env.ORCA_CLI_COMMAND || (appCli || (process.platform === 'win32'
+  ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'orca', 'resources', 'bin', 'orca.exe') : 'orca'));
 
 // Matches Orca CLI runtime/profile/metadata.ts, including custom profiles.
 export function userDataPath(platform = process.platform, env = process.env, home = os.homedir()) {
@@ -36,10 +40,42 @@ const pluginsDir = path.dirname(keyDir);
 const versionHash = /^(?:[0-9a-f]{32}|[0-9a-f]{64})$/;
 const installed = release && versionHash.test(path.basename(versionDir)) && path.basename(keyDir) === pluginKey && path.basename(pluginsDir) === 'plugins';
 export const activeUserDataPath = () => installed ? path.dirname(pluginsDir) : userDataPath();
+function findOnPath(command, env = process.env, platform = process.platform) {
+  if (!command || path.isAbsolute(command) || command.includes('/') || command.includes('\\')) return command;
+  const exts = platform === 'win32' ? (env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean) : [''];
+  for (const dir of (env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, ext && command.toLowerCase().endsWith(ext.toLowerCase()) ? command : command + ext);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return command;
+}
+export function resolveOrcaUnpacked(cli, subpath, resourcesPath = process.resourcesPath) {
+  const located = findOnPath(cli);
+  const resolved = (() => { try { return realpathSync(located); } catch { return ''; } })();
+  const dirs = new Set();
+  for (const target of [located, resolved]) if (target) dirs.add(path.dirname(path.resolve(target)));
+  const candidates = [];
+  for (const dir of dirs) {
+    candidates.push(
+      path.resolve(dir, '../app.asar.unpacked', subpath),
+      path.resolve(dir, '../Resources/app.asar.unpacked', subpath),
+      path.resolve(dir, 'resources/app.asar.unpacked', subpath),
+      path.resolve(dir, 'app.asar.unpacked', subpath)
+    );
+  }
+  if (typeof resourcesPath === 'string' && resourcesPath) {
+    candidates.push(path.resolve(resourcesPath, 'app.asar.unpacked', subpath));
+  }
+  const unique = [...new Set(candidates)];
+  return unique.find(existsSync) ?? unique[0];
+}
 export function localOrcaClient(cli, timeout = 5000) {
-  cli = realpathSync(cli);
-  const { RuntimeClient } = createRequire(import.meta.url)(path.resolve(path.dirname(cli), '../app.asar.unpacked/out/cli/runtime/client.js'));
-  return new RuntimeClient(activeUserDataPath(), timeout, null, null, cli);
+  const located = findOnPath(cli);
+  const resolved = (() => { try { return realpathSync(located); } catch { return located; } })();
+  const { RuntimeClient } = createRequire(import.meta.url)(resolveOrcaUnpacked(resolved, 'out/cli/runtime/client.js'));
+  return new RuntimeClient(activeUserDataPath(), timeout, null, null, resolved);
 }
 export function localOrcaRequest(cli, method, params, timeout = 5000) {
   return localOrcaClient(cli, timeout).call(method, params);
