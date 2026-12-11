@@ -60,7 +60,6 @@ test('short submit receipts retain original proof across progress, cleanup and r
     task: { id: 'work', phase: 'working', progress: '已核对 A', executions: [a] } }
   try {
     await bridge.start()
-    const full = await installedRequest('project.agent.read', { projectId: 'p1', full: true })
     const first = await installedRequest('project.agent.submit', input)
     assert.equal(first.ok, true)
     const saved = first.result.result, proof = saved.project.requests[0]
@@ -68,7 +67,6 @@ test('short submit receipts retain original proof across progress, cleanup and r
     assert.deepEqual(saved.submitted.executions.map((e: typeof a) => e.dispatchId), [a.dispatchId])
     assert.equal(saved.project.tasks, undefined)
     assert.ok(bytes(first) < 2500)
-    console.log('submit bridge bytes', JSON.stringify({ tasks: 10, before: bytes(full), after: bytes(first) }))
     const r = report('2020-01-01T00:01:00Z')
     const bReport = report(new Date(Date.parse(saved.submitted.submittedAt) + 1).toISOString(), b)
     const laterA = report(new Date(Date.parse(saved.submitted.submittedAt) + 1).toISOString())
@@ -89,7 +87,6 @@ test('short submit receipts retain original proof across progress, cleanup and r
     assert.deepEqual(answer.result.result.decision.orcaQuestions, decision.orcaQuestions)
     assert.equal(answer.result.result.project, undefined)
     assert.ok(bytes(answer) < 1000)
-    console.log('decision reply bridge bytes', JSON.stringify({ before: bytes(full), after: bytes(answer) }))
     await assert.rejects(() => worker.request('project.decisionReply', { ...replyInput, caller: 'orca_session_id:other' }), /当前绑定/)
     await assert.rejects(() => worker.request('project.decisionReply', { ...replyInput, runId: 'other' }), /当前绑定/)
     await c.store.mutate('p1', undefined, project => {
@@ -100,7 +97,6 @@ test('short submit receipts retain original proof across progress, cleanup and r
       }
     })
     const restarted = new ProjectStore(storage, directory), archived = await restarted.get('p1')
-    assert.equal(Object.hasOwn(archived, 'archive'), false)
     assert.ok(archived.tasks.some(t => t.id === 'work'))
     // Only the latest 1 completed task is retained alongside active tasks.
     assert.equal(archived.tasks.filter(t => t.id.startsWith('done')).length, 1)

@@ -2,7 +2,7 @@ import { fail, fingerprint, maxMessageLength, object, text } from './store'
 import { LinkFiles, maxLinkFiles, safeFiles, wireChunk, wireFiles, type FileChunk, type LinkFile, type ReceivedFile } from './link-files'
 
 const maxPending = 10
-export const linkMessageHistory = 16
+const linkMessageHistory = 16
 const maxPendingBytes = 150_000
 
 export interface WireMessage { requestId: string; text: string; files?: LinkFile[]; chunk?: FileChunk }
@@ -52,7 +52,6 @@ export class LinkMessages {
       if (count >= linkMessageHistory) return false
       delete m.text
       delete m.spool
-      Reflect.deleteProperty(m, 'preview')
       recent.set(m.peerId, count + 1)
       return true
     }).reverse()

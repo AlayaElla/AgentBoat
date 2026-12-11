@@ -104,7 +104,6 @@ export const expectedPhases: Record<LeadAction, BackupLead['phase'][]> = {
 export const awaitingLeadControl = (b: BackupLead | undefined, c: NonNullable<Delivery['control']>) =>
   b?.cycle === c.cycle && expectedPhases[c.action].includes(b.phase)
 export const backupInCharge = (b?: BackupLead) => !!b && ['active', 'handoff', 'returning'].includes(b.phase)
-export const workspaceBackupInFlight = (b?: BackupLead) => backupInCharge(b) || b?.phase === 'taking' && !!b.credential
 export interface AgentSession {
   handle: string; title: string; workspace: string; workspaceName: string; path: string; agent: string
   state?: string; stateStartedAt?: number

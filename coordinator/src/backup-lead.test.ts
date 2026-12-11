@@ -900,57 +900,6 @@ test('无绑定、隐藏和移除的项目跳过；启动失败记录一次；�
   } finally { await close() }
 })
 
-test('普通工作间不打开备用，旧探测保留且停止发出', async () => {
-  const p = fresh(refs[0]), { c, env, worker, close } = await fixture(p)
-  try {
-    env.sessions[0] = { ...primary, agent: 'codex' }
-    await worker.request('workspace.agent', { operation: 'bind', revision: 0, requestId: 'first', caller: primary.handle, runId: 'run_workspace', currentRunId: 'run_workspace' })
-    await c.checkBackups()
-    assert.equal((await c.store.workspace()).backup, undefined)
-    await c.store.mutateWorkspace(w => {
-      w.backup = { primary: primary.handle, handle: 'orca_session_id:spare', phase: 'probing', agent: 'claude', cycle: 'old', since: now }
-      w.retired = [{ id: 'old-probe', targetRunId: w.runId, subject: '旧探测', body: '未发出', state: 'pending', control: { action: 'ready', cycle: 'old', handle: primary.handle } }]
-    })
-    await c.checkBackups()
-    const binding = await worker.request('workspace.agent', { operation: 'read' })
-    assert.equal(binding.backup, undefined)
-    assert.equal((await c.store.workspace()).retired?.[0].state, 'pending')
-    assert.deepEqual(env.controls, [])
-    assert.deepEqual(env.launches, [])
-    await assert.rejects(() => worker.request('lead.retry', { revision: binding.revision, confirm: true }), /工作间/)
-  } finally { await close() }
-})
-
-test('升级时已发出的工作间接管保留原 Run 和消息，交回后不再启动备用', async () => {
-  const p = fresh(refs[0]), spare = { ...primary, handle: 'orca_session_id:codex_spare', agent: 'codex' }
-  const { c, env, worker, close } = await fixture(p, {
-    version: 1, revision: 0, requests: [], runId: 'run_workspace', session: primary,
-    backup: { primary: primary.handle, handle: spare.handle, phase: 'taking', agent: spare.agent, cycle: 'legacy', since: now, generation: 1, credential: fingerprint('take') },
-    retired: [{ id: 'matter', targetRunId: 'run_workspace', state: 'uncertain', subject: '原业务消息', body: '消息正文' }]
-  })
-  try {
-    env.sessions.push(spare)
-    const input = { action: 'take' as const, runId: 'run_workspace', caller: spare.handle, token: 'take' }
-    const read = () => worker.request('workspace.agent', { operation: 'read' })
-    assert.equal((await read()).backup?.phase, 'taking')
-    await assert.rejects(async () => worker.request('workspace.agent.switch', { mode: 'existing', revision: (await read()).revision, handle: spare.handle }), /接管结束/)
-    assert.deepEqual(await worker.request('lead.control', input), { useRun: input.runId })
-    env.owner = spare.handle; env.generation++
-    assert.deepEqual(await worker.request('lead.control', input), { done: true })
-    await new Promise(resolve => setImmediate(resolve))
-    assert.equal((await read()).backup?.phase, 'active')
-    await c.store.mutateWorkspace(w => { w.backup!.phase = 'returning'; w.backup!.credential = fingerprint('resume') })
-    env.owner = primary.handle; env.generation++
-    assert.deepEqual(await worker.request('lead.control', { ...input, action: 'resume', caller: primary.handle, token: 'resume' }), { done: true })
-    await c.checkBackups()
-    const w = await c.store.workspace()
-    assert.equal(w.runId, input.runId)
-    assert.equal(w.retired?.find(m => m.id === 'matter')?.body, '消息正文')
-    assert.equal((await read()).backup, undefined)
-    assert.deepEqual(env.launches, [])
-  } finally { await close() }
-})
-
 test('主用 Antigravity 健康在线且残留离线 Codex 备用时自动清除陈旧均停住告警且不误报', async () => {
   const agy: AgentSession = { ...primary, handle: 'orca_session_id:agy_lead', agent: 'antigravity', state: 'done', online: 'online' }
   const p: Project = {
@@ -1029,7 +978,7 @@ test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发�
     assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
     assert.equal(deliveries.length, 0)
 
-    // 2. Old unread status notification superseded by a later lead submit does not trigger false bothStopped.
+    // 2. Old unread status notification for the same task superseded by a later submit does not trigger false bothStopped.
     const submitAt = new Date(now - 10 * minute).toISOString()
     await c.store.mutate(p.ref.id, undefined, row => {
       submitTask(row, { id: 'prog', title: '推进中', goal: '目标', phase: 'working', progress: '已处理旧通知' })
@@ -1038,11 +987,59 @@ test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发�
     })
     inboxMessages = [
       { id: 'msg_old_status', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
-        subject: '【项目协作】用户反馈 · 1 条', body: '旧反馈', created_at: new Date(now - 20 * minute).toISOString(), read: false }
+        subject: '【项目协作】用户反馈 · 1 条', body: `[项目 ${p.ref.id} / 任务 prog]\n旧反馈`, created_at: new Date(now - 20 * minute).toISOString(), read: false }
     ]
     await poll()
     assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
     assert.equal(deliveries.length, 0)
+
+    // 2b. Unread status for Task A is NOT suppressed when unrelated Task B (prog) was submitted later.
+    inboxMessages = [
+      { id: 'msg_task_a_status', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        subject: '【项目协作】用户反馈 · 1 条', body: `[项目 ${p.ref.id} / 任务 task-a]\n任务 A 需修改`, created_at: new Date(now - 20 * minute).toISOString(), read: false }
+    ]
+    await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(deliveries.length, 1)
+
+    // Submitting Task A after the feedback clears it cleanly.
+    await c.store.mutate(p.ref.id, undefined, row => {
+      submitTask(row, { id: 'task-a', title: '任务A', goal: '目标', phase: 'working', progress: '已按反馈修改' })
+      const t = row.tasks.find(x => x.id === 'task-a')!
+      t.submittedAt = submitAt; t.updatedAt = submitAt
+    })
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+
+    // 2c. Generic unread status without task attribution is not suppressed by submit, but >24h status is bounded by questionMaxAge.
+    inboxMessages = [
+      { id: 'msg_old_generic_25h', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        subject: '25小时前通用通知', body: '陈旧通知', created_at: new Date(now - 25 * 60 * minute).toISOString(), read: false }
+    ]
+    assert.deepEqual((await realRuntime.mail(p.runId)).waiting, [])
+    inboxMessages = [
+      { id: 'msg_generic_status', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        subject: '普通通知', body: '无任务归属通知', created_at: new Date(now - 20 * minute).toISOString(), read: false }
+    ]
+    await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(deliveries.length, 2)
+    inboxMessages = []
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+
+    // 2d. Read failed worker_done and old-run submissions do not cross-suppress active/failed reports.
+    inboxMessages = [
+      { id: 'msg_failed_wd', run_id: p.runId, type: 'worker_done', from_handle: 'dispatch:ctx_fail', to_handle: 'run:' + p.runId,
+        subject: '执行失败', body: 'failed', created_at: new Date(now - 20 * minute).toISOString(), read: true,
+        payload: { taskId: 'orca_fail', dispatchId: 'ctx_fail', outcome: 'failed' } }
+    ]
+    await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(deliveries.length, 3)
+    inboxMessages = []
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
 
     // 3. Unread workspace-agent handoff still triggers detection even if earlier than lastSubmittedAt.
     inboxMessages = [
@@ -1051,14 +1048,14 @@ test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发�
     ]
     await poll()
     assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
-    assert.equal(deliveries.length, 1)
+    assert.equal(deliveries.length, 4)
 
     // Clear handoff -> recovers cleanly.
     inboxMessages = []
     await poll()
     assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
 
-    // 4. A genuinely newer unread status (after lastSubmittedAt and > 15 min old) still triggers detection.
+    // 4. A genuinely newer unread status (after task submittedAt and > 15 min old) still triggers detection.
     const earlierSubmitAt = new Date(now - 25 * minute).toISOString()
     await c.store.mutate(p.ref.id, undefined, row => {
       row.tasks[0].submittedAt = earlierSubmitAt
@@ -1066,11 +1063,11 @@ test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发�
     })
     inboxMessages = [
       { id: 'msg_new_status', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
-        subject: '【项目协作】用户反馈 · 1 条', body: '新反馈未处理', created_at: new Date(now - 18 * minute).toISOString(), read: false }
+        subject: '【项目协作】用户反馈 · 1 条', body: `[项目 ${p.ref.id} / 任务 prog]\n新反馈未处理`, created_at: new Date(now - 18 * minute).toISOString(), read: false }
     ]
     await poll()
     assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
-    assert.equal(deliveries.length, 2)
+    assert.equal(deliveries.length, 5)
   } finally { c.stop(); await worker.deactivate() }
 })
 
@@ -1125,6 +1122,63 @@ test('真实主用和备用均停住仅告警一次，主用 working/done 波动
     await c.refreshQuestions(); await poll()
     assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
     assert.equal(env.deliveries.length, 2)
+  } finally { await close() }
+})
+
+test('bothStoppedKey 优先标记 offline、对齐 stateStartedAt，且备用代管恢复再离线可重新告警', async () => {
+  const agy: AgentSession = { ...primary, handle: 'orca_session_id:agy_lead', agent: 'antigravity', state: 'done', online: 'online' }
+  const spare: AgentSession = { ...primary, handle: 'orca_session_id:codex_spare', agent: 'codex', state: 'done', online: 'online' }
+  const p: Project = {
+    ...fresh(refs[0]),
+    runId: 'run_project',
+    mainAgentHandle: agy.handle,
+    mainSession: agy,
+    leadAgents: { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } },
+    backup: { primary: agy.handle, handle: spare.handle, agent: 'codex', phase: 'standby', cycle: 'c-offline', since: now - 60 * minute }
+  }
+  const w: Workspace = { version: 1, revision: 0, runId: 'run_owner', requests: [] }
+  const { c, env, poll, close } = await fixture(p, w, undefined, agy)
+  try {
+    // 1. Both offline while >15m backlog exists -> key uses :p:offline:b:offline (not :p:<since>:).
+    env.sessions = []
+    env.reports.push({ at: now - 20 * minute, title: '主用离线积压' })
+    await c.refreshQuestions(); await poll()
+    const first = (await c.store.get(p.ref.id)).backup!
+    assert.match(first.problem ?? '', /均停住/)
+    assert.ok(first.notified?.some(k => k.endsWith(':p:offline:b:offline')), JSON.stringify(first.notified))
+    assert.equal(env.deliveries.length, 1)
+
+    // Primary returns online with recent stateStartedAt -> not overdue, clears :p:offline: notified key.
+    env.sessions = [{ ...agy, state: 'done', stateStartedAt: now - 2 * minute }]
+    await c.refreshQuestions(); await poll()
+    const recovered = (await c.store.get(p.ref.id)).backup!
+    assert.equal(recovered.problem, undefined)
+    assert.equal(recovered.notified, undefined)
+
+    // 2. Active standby takeover: both offline -> alerts once; standby recovers online -> clears :b:offline;
+    // standby crashes offline again -> alerts a second time.
+    env.reports.length = 0
+    await c.store.mutate(p.ref.id, undefined, row => {
+      row.backup = { primary: agy.handle, handle: spare.handle, agent: 'codex', phase: 'active', cycle: 'c-active', since: now - 5 * minute,
+        contact: { id: 'contact-active', projectId: p.ref.id, workspace: agy.workspace, primary: agy.handle } }
+    })
+    env.sessions = []
+    await c.refreshQuestions(); await poll()
+    const activeDown = (await c.store.get(p.ref.id)).backup!
+    assert.match(activeDown.problem ?? '', /均停住/)
+    assert.ok(activeDown.notified?.some(k => k.endsWith(':p:offline:b:offline')), JSON.stringify(activeDown.notified))
+    assert.equal(env.deliveries.length, 2)
+
+    env.sessions = [spare]
+    await c.refreshQuestions(); await poll()
+    const standbyBack = (await c.store.get(p.ref.id)).backup!
+    assert.equal(standbyBack.problem, undefined)
+    assert.equal(standbyBack.notified, undefined)
+
+    env.sessions = []
+    await c.refreshQuestions(); await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(env.deliveries.length, 3)
   } finally { await close() }
 })
 

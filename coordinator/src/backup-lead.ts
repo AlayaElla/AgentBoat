@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { botHomeHandle, BotStartRejected } from './bot-runtime'
 import { projectLeadAgents } from '../../workspace/agent-launch.mjs'
 import { promptClientPath } from '../scripts/orca-cli.mjs'
-import { awaitingLeadControl, expectedPhases, backupInCharge, workspaceBackupInFlight, type AgentSession, type BackupLead, type BotTarget, type ContactRoutes, type Delivery, type LeadAction, type Project, type Workspace } from './model'
+import { awaitingLeadControl, expectedPhases, backupInCharge, type AgentSession, type BackupLead, type BotTarget, type ContactRoutes, type Delivery, type LeadAction, type Project, type Workspace } from './model'
 import { targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
 import { fail, fingerprint, ProjectStore, takeoverActive, text, sourceDelivery } from './store'
 import { roleReminder } from './role-registry'
@@ -25,12 +25,15 @@ type LeadState = Pick<AgentSession, 'online' | 'state' | 'stateStartedAt'> & { a
 const bothStopped = '主用和备用均停住，请主人核对会话'
 const bothStoppedKeyPrefix = 'bothStopped:'
 const isBothStoppedKey = (k: string) => k.startsWith(bothStoppedKeyPrefix)
-const isOfflineBothStoppedKey = (k: string) => k.startsWith(bothStoppedKeyPrefix) && k.includes(':p:offline:')
-const hasClearableBothStoppedNotified = (b: BackupLead, all: boolean) =>
-  !!b.notified?.some(k => all ? isBothStoppedKey(k) : isOfflineBothStoppedKey(k))
-function clearBothStoppedNotified(b: BackupLead, all = true) {
+const isPrimaryOfflineBothStoppedKey = (k: string) => k.startsWith(bothStoppedKeyPrefix) && k.includes(':p:offline:')
+const isStandbyOfflineBothStoppedKey = (k: string) => k.startsWith(bothStoppedKeyPrefix) && k.endsWith(':b:offline')
+function clearableBothStoppedKey(k: string, clearAll: boolean, clearPrimaryOffline: boolean, clearStandbyOffline: boolean) {
+  return clearAll ? isBothStoppedKey(k)
+    : (clearPrimaryOffline && isPrimaryOfflineBothStoppedKey(k)) || (clearStandbyOffline && isStandbyOfflineBothStoppedKey(k))
+}
+function clearBothStoppedNotified(b: BackupLead, match: (k: string) => boolean = isBothStoppedKey) {
   if (!b.notified) return
-  const next = b.notified.filter(k => all ? !isBothStoppedKey(k) : !isOfflineBothStoppedKey(k))
+  const next = b.notified.filter(k => !match(k))
   if (next.length) b.notified = next
   else delete b.notified
 }
@@ -51,12 +54,17 @@ function leadState(inventory: TargetInventory | undefined, workspace: string, ha
     targetOnline(inventory, handle, workspace) === 'offline' ? 'offline' : 'unknown' }
 }
 
+function idleSince(session: LeadState, pendingSince: number | undefined) {
+  if (pendingSince === undefined) return undefined
+  return typeof session.stateStartedAt === 'number' && Number.isFinite(session.stateStartedAt)
+    ? Math.max(pendingSince, session.stateStartedAt) : pendingSince
+}
+
 export function stopped(session: LeadState, pendingSince: number | undefined, now: number) {
   if (session.online === 'offline') return 'Orca 中找不到在线会话'
-  if (session.online === 'online' && ['done', 'blocked', 'waiting'].includes(session.state ?? '') && pendingSince !== undefined) {
-    const idleSince = typeof session.stateStartedAt === 'number' && Number.isFinite(session.stateStartedAt)
-      ? Math.max(pendingSince, session.stateStartedAt) : pendingSince
-    if (now - idleSince > 15 * 60_000) return '待处理事项已超过 15 分钟'
+  if (session.online === 'online' && ['done', 'blocked', 'waiting'].includes(session.state ?? '')) {
+    const start = idleSince(session, pendingSince)
+    if (start !== undefined && now - start > 15 * 60_000) return '待处理事项已超过 15 分钟'
   }
 }
 
@@ -137,7 +145,7 @@ export class BackupLeads {
 
   canSend(r: Binding, d: Delivery) {
     if (!('ref' in r) && r.bot && this.inventoryUnavailable && !d.ownerAlert) return false
-    if (d.control && !('ref' in r) && (!workspaceBackupInFlight(r.backup) || !awaitingLeadControl(r.backup, d.control))) return false
+    if (d.control && !('ref' in r)) return false
     return !d.control || !takeoverActive(r.takeover) && !!this.controlTarget(r.backup, d.control)
   }
 
@@ -194,7 +202,7 @@ export class BackupLeads {
         return
       }
       if (w.botSwitch) {
-        if (!current || current.paused || !w.botSwitch.side && current.agent !== w.botSwitch.agent) await this.stopBot(w, 'bot 切换中再次停住')
+        if (!current || current.paused) await this.stopBot(w, 'bot 切换中再次停住')
         return
       }
       if (!bot.side && current && home && home !== session.handle) {
@@ -222,7 +230,7 @@ export class BackupLeads {
       if (w.originalBot && session.agent !== w.originalBot.agent && bot.recoveryAt && now >= bot.recoveryAt && live?.online === 'online' && live.state === 'done') return this.switchBot(w, current, now, w.originalBot.agent, true)
       return
     }
-    if (w && !workspaceBackupInFlight(b)) return
+    if (w) return
     let configured
     if ('ref' in r && (b?.phase === 'standby' || b?.phase === 'probing')) {
       try { configured = projectLeadAgents(r.leadAgents, session.agent).backup }
@@ -252,7 +260,6 @@ export class BackupLeads {
       const cycle = randomUUID()
       await this.updateBinding(r, row => {
         if ('ref' in row) { row.mainSession = session; row.mainAgentHandle = session.handle }
-        else row.session = session
         row.backup = { primary: session.handle, agent, cycle, phase: 'opening', since: now, ...(b?.notified ? { notified: b.notified } : {}), generation: run.generation }
       })
       let handle: string | undefined
@@ -346,14 +353,18 @@ export class BackupLeads {
         (backupReason || standby.online === 'unknown' || pendingUnknown && !primaryInCharge && waitingForStandby === undefined && standby.state !== 'working')
       const problem = holdingAlert ? bothStopped : route?.error ? '主用联络未就绪：' + route.error
         : reason && backupReason ? bothStopped : uncertain ? '接管通知送达待核对，请查看目标会话' : undefined
-      const primaryOverdue = since !== undefined && now - since > 15 * 60_000
-      const standbyOverdue = !primaryInCharge && waitingForStandby !== undefined && now - waitingForStandby > 15 * 60_000
+      const primaryIdle = idleSince(live, since)
+      const standbyIdle = primaryInCharge ? undefined : idleSince(standby, waitingForStandby)
+      const primaryOverdue = primaryIdle !== undefined && now - primaryIdle > 15 * 60_000
+      const standbyOverdue = standbyIdle !== undefined && now - standbyIdle > 15 * 60_000
       const bothStoppedKey = problem === bothStopped
-        ? `${bothStoppedKeyPrefix}${b.cycle}:${primaryOverdue ? `p:${since}` : live.online === 'offline' ? 'p:offline' : 'p:other'}:${standbyOverdue ? `b:${waitingForStandby}` : standby.online === 'offline' ? 'b:offline' : 'b:other'}`
+        ? `${bothStoppedKeyPrefix}${b.cycle}:${live.online === 'offline' ? 'p:offline' : primaryOverdue ? `p:${since}` : 'p:other'}:${standby.online === 'offline' ? 'b:offline' : standbyOverdue ? `b:${waitingForStandby}` : 'b:other'}`
         : undefined
-      const clearOfflineNotified = !problem && live.online === 'online' && !reason
-      const clearAllNotified = clearOfflineNotified && pending !== undefined && !primaryOverdue && !standbyOverdue
-      const shouldClearNotified = clearOfflineNotified && hasClearableBothStoppedNotified(b, clearAllNotified)
+      const clearPrimaryOffline = !problem && live.online === 'online' && !reason
+      const clearStandbyOffline = !problem && standby.online === 'online' && !backupReason
+      const clearAllNotified = clearPrimaryOffline && pending !== undefined && !primaryOverdue && !standbyOverdue
+      const clearMatch = (k: string) => clearableBothStoppedKey(k, clearAllNotified, clearPrimaryOffline, clearStandbyOffline)
+      const shouldClearNotified = (clearAllNotified || clearPrimaryOffline || clearStandbyOffline) && !!b.notified?.some(clearMatch)
       const missing = live.online === 'offline'
       if (b.phase === 'standby' && !missing && !quota && reason && standby.online === 'online') {
         await this.updateBinding(r, row => {
@@ -386,7 +397,7 @@ export class BackupLeads {
         await this.updateBinding(r, row => {
           const b = row.backup!
           b.phase = 'taking'; b.since = now; b.cycle = randomUUID(); delete b.problem; clearBothStoppedNotified(b)
-          control(row, 'take', `${cause}。${id ? '先读 $orca-project-coordinator，再' : '先读 $agentboat-workspace，再'}用 ${id ? 'read ' + id + (quota ? ' --full' : '') : 'overview --brief'} 读插件记录，接管后核对原 Run 收件箱。${recovery}待处理：${pending ? pending.slice(0, 12).map(p => p.title.slice(0, 120)).join('、') || '暂无' : '收件箱待核对'}。进行中的任务和执行者：${context || '暂无已登记任务'}。`)
+          control(row, 'take', `${cause}。先读 $orca-project-coordinator，再用 read ${id}${quota ? ' --full' : ''} 读插件记录，接管后核对原 Run 收件箱。${recovery}待处理：${pending ? pending.slice(0, 12).map(p => p.title.slice(0, 120)).join('、') || '暂无' : '收件箱待核对'}。进行中的任务和执行者：${context || '暂无已登记任务'}。`)
         })
       } else if (expired && live.online === 'online' && pending && !stillWaiting) {
         await this.updateBinding(r, row => { row.backup!.phase = 'standby'; delete row.backup!.credential })
@@ -406,7 +417,7 @@ export class BackupLeads {
             }
           } else {
             delete backup.problem
-            if (clearOfflineNotified) clearBothStoppedNotified(backup, clearAllNotified)
+            if (clearAllNotified || clearPrimaryOffline || clearStandbyOffline) clearBothStoppedNotified(backup, clearMatch)
           }
         }, { deliveryOnly: true })
       } else return
@@ -538,19 +549,19 @@ export class BackupLeads {
 
   // Tokens exist in the addressed session only. A queued prompt contains no reusable credential.
   async send(id: string, d: Delivery): Promise<{ requestId?: string }> {
-    if (id) await this.visible(id)
+    if (!id) return {}
+    await this.visible(id)
     const c = d.control!, token = randomBytes(32).toString('base64url')
     let body: string | undefined, probing = false, target = c.handle
     await this.mutate(id, r => {
       const b = r.backup
       if (!available(r) || !b || !awaitingLeadControl(b, c) || r.runId !== d.targetRunId) return
-      if (!id && !workspaceBackupInFlight(b)) return
       target = this.controlTarget(b, c) || fail('主用的联络 Dispatch 尚未就绪')
       b.credential = fingerprint(token)
       probing = b.phase === 'probing'
       if (c.action === 'ready' && !probing) b.lastProbe = Date.now()
       const command = `node ${JSON.stringify(promptClientPath())} lead-${c.action} ${r.runId} ${token}`
-      const reminder = c.action === 'take' || c.action === 'resume' ? '\n\n' + roleReminder[id ? 'project' : 'workspace'] + '\n' : ''
+      const reminder = c.action === 'take' || c.action === 'resume' ? '\n\n' + roleReminder.project + '\n' : ''
       body = d.body + reminder + '\n' + command + (c.action === 'handoff' ? ' "已做事项和剩余工作"' : '')
     })
     if (body) await this.runtime.requestTakeover(target, body, d.subject)
@@ -579,17 +590,16 @@ export class BackupLeads {
       if (!swap && action === 'take' && r.session?.handle === caller && r.botReceipt?.consumed === hash) return { done: true }
       if (!botTake) fail('调用会话与当前绑定不符')
     } else {
+      if (!id) fail('工作间备用已停用')
       if (!b || caller !== (action === 'take' || action === 'handoff' ? b.handle : b.primary)) fail('调用会话与当前绑定不符')
       if (b.consumed === hash) return { done: true }
-      if (!id && !workspaceBackupInFlight(b)) fail('工作间备用已停用')
       if (!expectedPhases[action].includes(b.phase) || hash !== b.credential) fail('凭据已失效')
     }
     let homeSession: AgentSession | undefined
     if (botTake) {
       const current = await this.runtime.bots!.find(workspace.bot!.id)
       const api = this.runtime.bots!
-      if (!current || current.paused || caller === swap!.oldHome || !(swap!.side ? await api.hasSideChat(current, caller)
-        : current.agent === swap!.agent && await api.home(current) === caller)) fail('收件地址不是新的 bot 对话')
+      if (!current || current.paused || caller === swap!.oldHome || !await api.hasSideChat(current, caller)) fail('收件地址不是新的 bot 对话')
       homeSession = (await this.runtime.targets()).sessions.find(s => s.handle === caller && s.agent === swap!.agent && s.workspace === workspace.session!.workspace && s.online === 'online')
       if (!homeSession) fail('新主对话尚未就绪')
     }

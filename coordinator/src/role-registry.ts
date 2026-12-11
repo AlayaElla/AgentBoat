@@ -2,7 +2,7 @@ import { botHomeHandle } from './bot-runtime'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { actingMain, backupInCharge, workspaceBackupInFlight, type Project, type Workspace } from './model'
+import { backupInCharge, type Project, type Workspace } from './model'
 
 export const roleReminder = {
   workspace: '你是工作间管理员。先读 $agentboat-workspace，核对绑定后用 client.mjs message 转达用户原话，由项目主会话组织执行。禁用 Computer Use 及其他真实桌面、窗口或键鼠操控工具；决定和验收沿用原项。',
@@ -30,13 +30,10 @@ export function projectRoleEntries(p: Project): RoleEntry[] {
 
 export function workspaceRoleEntries(w: Workspace): RoleEntry[] {
   const entries: RoleEntry[] = []
-  const spare = !w.bot && workspaceBackupInFlight(w.backup) && w.backup
-  if (spare && spare.handle && w.session && chat(spare.handle, spare.agent)) entries.push([spare.handle, { role: 'workspace-main', directory: w.session.path, standby: true }])
-  const main = actingMain(w)
-  const botHome = w.bot && botHomeHandle(w.session?.handle) ? w.session : undefined
-  if (w.runId && main && (chat(main.handle, main.agent) || botHome?.handle === main.handle)) {
-    if (!botHome && w.session && w.session.handle !== main.handle) entries.push([w.session.handle, { role: 'workspace-main', directory: main.path, standby: true }])
-    entries.push([main.handle, { role: 'workspace-main', directory: main.path, ...(botHome?.handle === main.handle ? { bot: true } : {}) }])
+  const main = w.session
+  const botHome = w.bot && botHomeHandle(main?.handle) ? main : undefined
+  if (w.runId && main && (chat(main.handle, main.agent) || botHome)) {
+    entries.push([main.handle, { role: 'workspace-main', directory: main.path, ...(botHome ? { bot: true } : {}) }])
   }
   return entries
 }

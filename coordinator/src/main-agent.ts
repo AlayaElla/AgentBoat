@@ -1,10 +1,10 @@
 import { botHomeHandle } from './bot-runtime'
-import { backupView, pendingBotSwitch, type BackupLeads } from './backup-lead'
+import { pendingBotSwitch, type BackupLeads } from './backup-lead'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { promptClientPath } from '../scripts/orca-cli.mjs'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
-import { defaultAgent, workspaceBackupInFlight, type AgentSession, type Delivery, type LeadSwitch, type MainTakeover, type Project, type StoredTakeover, type WorkspaceBinding } from './model'
+import { defaultAgent, type AgentSession, type Delivery, type LeadSwitch, type MainTakeover, type Project, type StoredTakeover, type WorkspaceBinding } from './model'
 import type { CoordinatorRuntime } from './runtime'
 import type { AgentLaunch } from '../../workspace/agent-launch.mjs'
 import type { SetupPreview } from './protocol'
@@ -165,7 +165,7 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
     const current = w.bot && await runtime.bots?.find(w.bot.id).catch(() => undefined)
     return { revision: w.revision, runId: w.runId, ...(w.bot ? { bot: { ...w.bot, ...current, ...(w.bot.side && s ? { agent: s.agent } : {}) } } : {}),
       ...(switching ? { switchingBotAgent: switching.agent } : {}), ...(w.botStopped ? { botStopped: true } : {}),
-      ...(workspaceBackupInFlight(w.backup) ? { backup: backupView(w.backup) } : {}), securityBoundary: mainSecurityBoundary,
+      securityBoundary: mainSecurityBoundary,
       ...(s ? { session: { ...s, online: switching ? 'unknown' : online } } : {}), ...(w.boundAt ? { boundAt: w.boundAt } : {}),
       ...(w.runId ? { projectNames: (list ?? await projects()).filter(p => !p.hidden && p.runId === w.runId).map(p => p.ref.name) } : {}),
       ...(takeover ? { takeover } : {}) }
@@ -232,8 +232,7 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
       if (pending) {
         if (!pending.soul) fail('此接管请求尚未写入职责说明，请在面板重新选择 bot')
         const current = await runtime.bots?.find(pending.id)
-        if (!current || current.paused || !(pending.side ? await runtime.bots!.hasSideChat(current, caller)
-          : current.agent === session.agent && await runtime.bots!.home(current) === caller)) fail('当前会话不属于所选 bot 的接管对话')
+        if (!current || current.paused || !await runtime.bots!.hasSideChat(current, caller)) fail('当前会话不属于所选 bot 的接管对话')
       }
       await store.bindWorkspace(revision(input.revision), runId, { id: text(input.requestId, '请求编号', 200), input }, session, input.token, input.checkOnly, runtime.bots)
       if (input.checkOnly) return { ...await read(), check: { canTakeOver: true, message: '可以接管；本次只核实，凭据和绑定均未改变', runId, session } }
@@ -286,7 +285,7 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
         if (preview.confirmation) fail('请刷新并确认首次设置路径')
       } : undefined,
       targets: () => runtime.targets(), mutate: (update, expected) => store.mutateWorkspace(row => {
-        if (input.mode !== 'cancel' && (pendingBotSwitch(row) || workspaceBackupInFlight(row.backup))) fail('请等当前工作间接管结束')
+        if (input.mode !== 'cancel' && pendingBotSwitch(row)) fail('请等当前工作间接管结束')
         return update(row)
       }, expected), changed,
       prompt: (token, expiresAt) => `开启工作间管理。主人已在项目协作面板发起切换，请由当前会话接管工作间主 agent。自己创建新的协调 Run。接管脚本绝对路径：${JSON.stringify(promptClientPath())}\n用 node 调用此路径的 main-read，再以最新 revision 和唯一 requestId 调用 main-bind --check；检查通过后重读 main-read，以最新 revision 和新的 requestId 正式 main-bind。main-bind 从标准输入接收 JSON；caller 由脚本从当前 Orca 环境取得，不要填写别人的会话或 Run。一次性接管凭据：${token}\n有效至：${expiresAt}\n仅用于本次接管，不保存到文件或记忆，不转发。绑定成功后先读取 overview 补齐之前的待办；已经送达原主 agent 的通知不会补发。`

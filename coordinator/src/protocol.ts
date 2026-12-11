@@ -7,7 +7,7 @@ export type SetupPreview = { paths: string[]; backupRoot: string; codexHooks: st
 export type WorkspaceSwitchChoice = Omit<LeadSwitch, 'revision'> & { setupConfirmation?: string }
 export type ProjectArtifactRef = import('./link-artifacts').ArtifactRef
 export type SummaryImageRef = { projectId: string; taskId: string; kind: 'acceptance' | 'decision'; itemId: string }
-export type ArtifactPreviewInfo = { name: string; type: string; size: number; key: string }
+type ArtifactPreviewInfo = { name: string; type: string; size: number; key: string }
 declare module 'orca' {
   interface PluginRequests {
     'panel.feedbackState': { input: { change?: import('./feedback-drafts').Delta }; output: import('./feedback-drafts').Sheets }

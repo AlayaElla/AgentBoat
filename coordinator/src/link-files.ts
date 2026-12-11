@@ -118,7 +118,7 @@ async function openContained(root: string, file: string, canonicalRoot = false, 
   if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) fail(reasonText('outside'))
   const info = await lstat(target)
   if (!info.isFile() || path.relative(actual, path.resolve(base, path.relative(anchor, target)))) fail(reasonText('special'))
-  if (info.size > maxBytes) fail(maxBytes === maxPreviewImageBytes ? '图片超过 10 MiB 预览上限' : reasonText('too_large'))
+  if (info.size > maxBytes) fail(maxBytes === maxPreviewImageBytes ? reasonText('preview_too_large') : reasonText('too_large'))
   const input = await open(actual, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
   try {
     const [pinned, current] = await Promise.all([input.stat(), lstat(target)])
@@ -128,21 +128,29 @@ async function openContained(root: string, file: string, canonicalRoot = false, 
   } catch (e) { await input.close(); throw e }
 }
 
-export async function readContainedImagePreview(root: string, file: string, offset?: number, expectedKey?: string):
-  Promise<{ name: string; type: string; size: number; key: string } | string> {
+async function openContainedChecked(root: string, file: string, options?: { maxBytes?: number; imageOnly?: boolean; missingMessage?: string }) {
   const declaredType = fileType(file)
-  if (!previewImageTypes.has(declaredType)) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
+  if (options?.imageOnly && !previewImageTypes.has(declaredType)) fail(reasonText('preview_type'))
+  const limit = options?.maxBytes ?? (options?.imageOnly ? maxPreviewImageBytes : maxLinkFileBytes)
   let opened: Awaited<ReturnType<typeof openContained>>
   try {
-    opened = await openContained(root, file, false, maxPreviewImageBytes)
+    opened = await openContained(root, file, false, limit)
   } catch (e) {
-    if ((e as { code?: string })?.code === 'invalid_request') throw e
-    fail('成果文件不存在或无法访问')
+    if (!options?.missingMessage || (e as { code?: string })?.code === 'invalid_request') throw e
+    fail(options.missingMessage)
   }
-  const { input, size, actual, stat: pinned } = opened
+  if (options?.imageOnly && fileType(opened.actual) !== declaredType) {
+    await opened.input.close()
+    fail(reasonText('type_mismatch'))
+  }
+  return { ...opened, declaredType, limit }
+}
+
+export async function readContainedImagePreview(root: string, file: string, offset?: number, expectedKey?: string):
+  Promise<{ name: string; type: string; size: number; key: string } | string> {
+  const { input, size, stat: pinned, declaredType } = await openContainedChecked(root, file,
+    { maxBytes: maxPreviewImageBytes, imageOnly: true, missingMessage: '成果文件不存在或无法访问' })
   try {
-    if (fileType(actual) !== declaredType) fail('成果实际文件类型与登记不符')
-    if (size > maxPreviewImageBytes) fail('图片超过 10 MiB 预览上限')
     const key = fingerprint([pinned.dev, pinned.ino, pinned.size, pinned.mtimeMs, pinned.ctimeMs])
     if (offset === undefined) {
       const [name] = safeNames([path.basename(file)])
@@ -176,12 +184,8 @@ async function artifactMetadata(input: Awaited<ReturnType<typeof open>>, file: s
 }
 
 export async function openArtifactStream(root: string, file: string, signal: AbortSignal, options?: { maxBytes?: number; imageOnly?: boolean }) {
-  const declaredType = fileType(file)
-  if (options?.imageOnly && !previewImageTypes.has(declaredType)) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
-  const limit = options?.maxBytes ?? (options?.imageOnly ? maxPreviewImageBytes : maxLinkFileBytes)
-  const { input, size, actual } = await openContained(root, file, false, limit)
+  const { input, size, declaredType, limit } = await openContainedChecked(root, file, options)
   try {
-    if (options?.imageOnly && fileType(actual) !== declaredType) fail('成果实际文件类型与登记不符')
     const before = await input.stat()
     const metadata = await artifactMetadata(input, file, size, signal)
     const verify = async () => {
@@ -197,12 +201,8 @@ export async function openArtifactStream(root: string, file: string, signal: Abo
 }
 
 export async function artifactPart(root: string, file: string, offset: number, options?: { maxBytes?: number; imageOnly?: boolean }) {
-  const declaredType = fileType(file)
-  if (options?.imageOnly && !previewImageTypes.has(declaredType)) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
-  const limit = options?.maxBytes ?? (options?.imageOnly ? maxPreviewImageBytes : maxLinkFileBytes)
-  const { input, size, actual } = await openContained(root, file, false, limit)
+  const { input, size } = await openContainedChecked(root, file, options)
   try {
-    if (options?.imageOnly && fileType(actual) !== declaredType) fail('成果实际文件类型与登记不符')
     if (offset === -1) {
       return { files: [await artifactMetadata(input, file, size)] }
     }

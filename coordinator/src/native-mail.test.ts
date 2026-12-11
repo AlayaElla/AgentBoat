@@ -72,7 +72,6 @@ test('unknown native mail is only inspected across restart and lead replacement,
       for (let i = 0; i < 30; i++) p.events.push({ ...ordinary, id: 'later-' + i, sourceId: 'later-' + i,
         receivedAt: new Date(Date.now() + i + 1000).toISOString() })
     })
-    assert.equal(Object.hasOwn(await c.store.get('p1'), 'archive'), false)
     assert.ok((await c.store.get('p1')).events.some(e => e.id === source.id && e.nativeMail))
     await c.store.mutate('p1', undefined, p => {
       p.runId = 'run_replacement'; p.mainAgentHandle = 'orca_session_id:new'

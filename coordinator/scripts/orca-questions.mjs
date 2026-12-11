@@ -1,4 +1,4 @@
-import { reportWait, workerReport } from './worker-reports.mjs';
+import { parseOrcaTime, reportWait, workerReport } from './worker-reports.mjs';
 
 export const inboxLimit = 2400;
 export const questionWait = 10 * 60_000;
@@ -6,7 +6,6 @@ export const questionMaxAge = 24 * 60 * 60_000;
 const settledWorker = new Set(['succeeded', 'failed', 'stopped', 'abandoned']);
 export const businessQuestion = /^\[业务决定\]\s*\S/;
 export const questionSourceId = (runId, id) => `orca-question:${runId}:${id}`;
-const mailTime = value => Date.parse(typeof value === 'string' ? value.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z') : '');
 
 function completedReport(task, mail) {
   if (!task) return false;
@@ -24,7 +23,7 @@ export async function openRunMail(messages, runId, readWork, now = Date.now(), q
   const replies = new Map();
   const key = (thread, subject, recipient) => JSON.stringify([thread, subject, recipient]);
   for (const m of messages) {
-    const at = mailTime(m.created_at);
+    const at = parseOrcaTime(m.created_at);
     if (m.type !== 'status' || m.run_id !== runId || !m.thread_id || typeof m.subject !== 'string' || !m.subject.startsWith('Re: ') ||
       !m.to_handle || !Number.isSafeInteger(m.sequence) || !(at <= now)) continue;
     const id = key(m.thread_id, m.subject, m.to_handle);
@@ -34,7 +33,7 @@ export async function openRunMail(messages, runId, readWork, now = Date.now(), q
   const answered = (thread, subject, recipient, sequence, at) =>
     replies.get(key(thread, 'Re: ' + subject, recipient))?.some(reply => reply.sequence > sequence && reply.at >= at);
   const candidates = messages.flatMap(m => {
-    const at = mailTime(m.created_at), age = now - at;
+    const at = parseOrcaTime(m.created_at), age = now - at;
     if (m.run_id !== runId || m.to_handle !== 'run:' + runId ||
       (questionId ? m.id !== questionId || m.type !== 'question' || !(age >= 0) :
         !(age > (m.type === 'worker_done' ? reportWait : questionWait) && age <= questionMaxAge)) ||

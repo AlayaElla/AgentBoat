@@ -23,14 +23,13 @@ export function projectRead({ ref, revision, runId, roles, leadAgents, tasks, ev
 }
 
 export function taskRead(project, task, full) {
-  const { artifactOrder: _order, ...base } = task;
   const next = {
-    ...base,
-    acceptance: task.acceptance.map(({ archivedHistory: _ah, ...item }) => ({
+    ...task,
+    acceptance: task.acceptance.map(item => ({
       ...item,
       ...(Array.isArray(item.history) && { history: item.history.slice(-1) })
     })),
-    decisions: task.decisions.map(({ archivedHistory: _ah, ...item }) => ({
+    decisions: task.decisions.map(item => ({
       ...item,
       ...(Array.isArray(item.history) && { history: item.history.slice(-1) }),
       ...(item.answer === undefined && { fingerprint: createHash('sha256').update(JSON.stringify([item.question, item.options])).digest('hex') })

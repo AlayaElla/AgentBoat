@@ -11,7 +11,7 @@ import { projectRoleEntries, workspaceRoleEntries } from './role-registry'
 import { questionSourceId } from '../scripts/orca-questions.mjs'
 import { projectSubmissions, reportSubmitted, type WorkerReport } from '../scripts/worker-reports.mjs'
 import type { FeedbackAttachment, FeedbackTarget } from './feedback-drafts'
-import { awaitingLeadControl, takeoverActive, blockedRevision, attention, projectSummary, taskState, workspaceBackupInFlight, type Acceptance, type Artifact, type Project, type ProjectRef, type SourceEvent, type Task, type Workspace, type Overview, type Messaging, type AgentSession, type StoredTakeover } from './model'
+import { awaitingLeadControl, takeoverActive, blockedRevision, attention, projectSummary, taskState, type Acceptance, type Artifact, type Project, type ProjectRef, type SourceEvent, type Task, type Workspace, type Overview, type Messaging, type AgentSession, type StoredTakeover } from './model'
 
 export function retainRecent<T>(rows: T[], finished: T[], limit = 100, pinned?: (row: T) => boolean) {
   const expired = new Set(finished.slice(0, -limit))
@@ -61,9 +61,6 @@ export function artifactUrl(value: unknown, root: string | string[], label = '�
     return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
   })) fail(`${label}路径不属于当前项目`)
   return path.resolve(url)
-}
-export function summaryImageUrl(value: unknown, root: string | string[]): string {
-  return artifactUrl(value, root, '摘要图')
 }
 
 
@@ -137,6 +134,7 @@ export function taskTimestamp(t: Task) {
   const u = Date.parse(t.updatedAt || ''), s = Date.parse(t.submittedAt || '')
   return Math.max(Number.isFinite(u) ? u : 0, Number.isFinite(s) ? s : 0)
 }
+export const compareTaskTime = (a: Task, b: Task) => taskTimestamp(a) - taskTimestamp(b) || (a.updatedAt || '').localeCompare(b.updatedAt || '')
 const hasUnsentFeedbackDelivery = (p: Project, taskId: string) => p.deliveries.some(d =>
   d.state !== 'sent' && !d.external && !d.control && !d.noticeKeys && d.body.includes(`[项目 ${p.ref.id} / 任务 ${taskId}]`))
 export function isCompletedTaskPinned(p: Project, t: Task) {
@@ -148,10 +146,8 @@ export function isCompletedTaskPinned(p: Project, t: Task) {
 function keepCurrentProject(p: Project) {
   const retired: SourceEvent[] = []
   const now = Date.now()
-  Reflect.deleteProperty(p, 'archive')
 
   for (const task of p.tasks) {
-    Reflect.deleteProperty(task, 'artifactOrder')
     const unsentFeedback = hasUnsentFeedbackDelivery(p, task.id)
     const submittedAt = Date.parse(task.submittedAt ?? '')
     const keepSettled = (hasAttachments: boolean, hasOrcaQuestions: boolean, feedbackAt: number, marks: SettledMarks) => {
@@ -172,7 +168,6 @@ function keepCurrentProject(p: Project) {
       return !Number.isFinite(submittedAt) || (Number.isFinite(feedbackAt) && submittedAt <= feedbackAt)
     }
     task.acceptance = task.acceptance.filter(item => {
-      Reflect.deleteProperty(item, 'archivedHistory')
       if (item.history.length > 1) item.history = item.history.slice(-1)
       if (item.status === 'discarded') return false
       if (item.status === 'passed') {
@@ -182,7 +177,6 @@ function keepCurrentProject(p: Project) {
       return true
     })
     task.decisions = task.decisions.filter(item => {
-      Reflect.deleteProperty(item, 'archivedHistory')
       if (item.history.length > 1) item.history = item.history.slice(-1)
       const hasQuestions = !!item.orcaQuestions?.length
       if (item.answer === null) {
@@ -201,7 +195,7 @@ function keepCurrentProject(p: Project) {
 
   const completed = p.tasks
     .filter(t => taskState(t) === 'completed')
-    .sort((a, b) => taskTimestamp(a) - taskTimestamp(b) || (a.updatedAt || '').localeCompare(b.updatedAt || ''))
+    .sort(compareTaskTime)
   const retainedTasks = retainRecent(p.tasks, completed, 1, t => isCompletedTaskPinned(p, t))
   const retainedTaskSet = new Set(retainedTasks)
   const evictedTasks = p.tasks.filter(t => !retainedTaskSet.has(t))
@@ -421,9 +415,6 @@ export class ProjectStore {
     if (value == null) return { version: 1, revision: 0, runId: '', requests: [] }
     const w = structuredClone(object(value)) as Workspace
     if (w.version !== 1 || !Number.isSafeInteger(w.revision) || w.revision < 0 || typeof w.runId !== 'string' || !Array.isArray(w.requests)) fail('工作间记录格式不兼容，请保留数据并检查插件版本')
-    if (w.backup) Reflect.deleteProperty(w.backup, 'history')
-    Reflect.deleteProperty(w, 'archive')
-    Reflect.deleteProperty(w, 'previousNotice')
     return w
   }
   async mutateWorkspace(fn: (w: Workspace) => void | Promise<void>, expected?: number): Promise<Workspace> {
@@ -447,7 +438,7 @@ export class ProjectStore {
       if ((await this.all()).some(p => p.runId === runId)) fail('该 Run 已绑定项目；请在当前会话创建独立的工作间主 agent Run')
       if (w.runId || w.takeover || token) {
         const t = verifyTakeover(w.takeover, token, session, w.runId, runId)
-        if (w.botSwitch || workspaceBackupInFlight(w.backup)) fail('请等当前工作间接管结束')
+        if (w.botSwitch) fail('请等当前工作间接管结束')
         if (checkOnly) return w
         if (w.bot && w.bot.id !== t.bot?.id) {
           try {
@@ -485,12 +476,6 @@ export class ProjectStore {
     if (!value) fail('项目尚未绑定，请先在项目列表选择项目')
     const project = structuredClone(object(value)) as Project
     if (project.version !== 1 || !Array.isArray(project.tasks) || project.ref?.id !== id) fail('项目记录格式不兼容，请保留数据并检查插件版本')
-    if (project.backup) Reflect.deleteProperty(project.backup, 'history')
-    Reflect.deleteProperty(project, 'archive')
-    for (const task of project.tasks) {
-      Reflect.deleteProperty(task, 'artifactOrder')
-      for (const item of [...task.acceptance ?? [], ...task.decisions ?? []]) Reflect.deleteProperty(item, 'archivedHistory')
-    }
     return project
   }
   async all(): Promise<Project[]> {
@@ -560,7 +545,11 @@ export class ProjectStore {
         if (size > limit && project.settledExecutions?.length) {
           const settled = project.settledExecutions
           while (settled.length && size > limit) {
-            settled.shift()
+            let estimated = size
+            while (settled.length && estimated > limit) {
+              const dropped = settled.shift()!
+              estimated -= Buffer.byteLength(JSON.stringify(dropped)) + 1
+            }
             if (!settled.length) delete project.settledExecutions
             size = Buffer.byteLength(JSON.stringify(project))
           }
@@ -646,6 +635,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   const expirations = new Map<string, string | undefined>()
   for (const a of artifacts) {
     const id = text(a.id, '成果编号', 200)
+    if (id.startsWith('summary:')) fail('成果编号不能以 summary: 开头')
     if (a.expired !== undefined && typeof a.expired !== 'boolean') fail('expired 必须是布尔值')
     if (a.expired) {
       if (artifacts.filter(x => text(x.id, '成果编号', 200) === id).length !== 1) fail('同一次提交不能重复标记或更新同一成果')
@@ -689,7 +679,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
   for (const a of submittedItems('acceptance', list(input.acceptance ?? [], '验收项', 50))) {
     const artifactIds = strings(a.artifactIds, '关联成果')
     if (!artifactIds.length || artifactIds.some(id => !task.artifacts.some(x => x.id === id))) fail('验收项必须关联本任务已交付的成果')
-    const summaryImage = a.summaryImage === undefined ? undefined : summaryImageUrl(a.summaryImage, artifactRoots)
+    const summaryImage = a.summaryImage === undefined ? undefined : artifactUrl(a.summaryImage, artifactRoots, '摘要图')
     let details = ''
     if (a.details !== undefined) {
       if (typeof a.details !== 'string' || a.details.length > 8000) fail('核对方式与预期不能为空，且不能超过 8000 字符')
@@ -719,7 +709,7 @@ export function submitTask(project: Project, raw: unknown, artifactRoots: string
     if (previous && d.artifactIds === undefined && d.summaryImage === undefined) continue
     const artifactIds = d.artifactIds === undefined ? previous?.artifactIds : strings(d.artifactIds, '关联成果')
     const changedArtifacts = d.artifactIds !== undefined && JSON.stringify(previous?.artifactIds ?? []) !== JSON.stringify(artifactIds)
-    const summaryImage = d.summaryImage === undefined ? previous?.summaryImage : summaryImageUrl(d.summaryImage, artifactRoots)
+    const summaryImage = d.summaryImage === undefined ? previous?.summaryImage : artifactUrl(d.summaryImage, artifactRoots, '摘要图')
     const changedSummaryImage = d.summaryImage !== undefined && previous?.summaryImage !== summaryImage
     if (previous?.orcaQuestions?.length && (changedArtifacts || changedSummaryImage))
       fail(changedArtifacts ? '原 Orca 问题的关联成果已固定，请先撤下原决定再登记新问题' : '原 Orca 问题的摘要图已固定，请先撤下原决定再登记新问题')

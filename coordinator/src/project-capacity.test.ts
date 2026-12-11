@@ -130,7 +130,6 @@ test('200KB-full legacy project auto-slims on both user feedback and workspace m
     const project = fresh(refs[0])
     project.runId = 'run_legacy_200k'
     project.mainAgentHandle = caller
-    ;(project as any).archive = { id: '00000000-0000-4000-8000-000000000001', start: 0, end: 123, taskCount: 9 }
     for (let i = 0; i < 160; i++) {
       submitTask(project, {
         id: `done-${i}`, title: `历史已完成任务 ${i}`, goal: '已完成的旧目标内容'.repeat(40),
@@ -155,7 +154,6 @@ test('200KB-full legacy project auto-slims on both user feedback and workspace m
 
   // 1) User feedback on 200KB-full legacy project succeeds and auto-slims well below 200KB.
   const feedbackProject = makeFullLegacy()
-  const beforeBytes = bytes(feedbackProject)
   const h1 = await harness(feedbackProject)
   try {
     const res = await h1.worker.request('project.feedback', feedbackInput(feedbackProject, 'deadlock-fb'))
@@ -165,8 +163,6 @@ test('200KB-full legacy project auto-slims on both user feedback and workspace m
     assert.deepEqual(saved.tasks.map(t => t.id), ['done-159', 'active-0'])
     assert.equal(saved.events.length, 0)
     assert.ok(saved.requests.length <= 64)
-    assert.equal(Object.hasOwn(saved, 'archive'), false)
-    console.log('200KB deadlock feedback slim', JSON.stringify({ beforeBytes, afterBytes: bytes(saved), tasksBefore: 161, tasksAfter: saved.tasks.length }))
   } finally { await h1.close() }
 
   // 2) Workspace message on 200KB-full legacy project succeeds and auto-slims without deadlocking.
@@ -184,13 +180,12 @@ test('200KB-full legacy project auto-slims on both user feedback and workspace m
     assert.equal(saved.events.length, 1)
     assert.equal(saved.events[0].text, '主人新需求：请继续优化')
     assert.ok(saved.requests.length <= 64)
-    console.log('200KB deadlock message slim', JSON.stringify({ beforeBytes: bytes(messageProject), afterBytes: bytes(saved), tasksAfter: saved.tasks.length }))
   } finally { await h2.close() }
 })
 
 test('oversized active sources evict legacy completed tasks, spill active bodies, and support feedback/submit/reads after restart', async () => {
   const fixture = capacityFixture(true, true)
-  const { project, old, sources } = fixture
+  const { project, sources } = fixture
   const h = await harness(project, '')
   const input = feedbackInput(project)
   const item = input.items[0]
@@ -208,9 +203,6 @@ test('oversized active sources evict legacy completed tasks, spill active bodies
     assert.deepEqual(state.p1.entries[key].attachments, [file])
   }
   try {
-    console.log('capacity fixture', JSON.stringify({ bytes: bytes(project), activeOnlyBytes: bytes({ ...project, tasks: fixture.active }),
-      taskBytes: bytes(project.tasks), activeTaskBytes: bytes(fixture.active), sourceRecordBytes: bytes(sources),
-      sourceTextBytes: sources.reduce((total, source) => total + Buffer.byteLength(source.text), 0), oldTasks: old.length, activeTasks: fixture.active.length, sources: sources.length }))
     await h.worker.request('panel.feedbackFile', { ...target, file, offset: 0, data: content.toString('base64') })
     await h.worker.request('panel.feedbackState', { change: { projectId: 'p1', items: [{ key, version: 0,
       value: { ...request.items[0], signature: item.fingerprint, title: 'Synthetic capacity review' } }] } })
@@ -290,7 +282,6 @@ test('oversized active sources evict legacy completed tasks, spill active bodies
     assert.deepEqual(finished.acceptance, [])
     assert.deepEqual(finished.decisions, fixture.active[0].decisions)
     const compact = await h.coordinator.store.get('p1')
-    console.log('capacity committed', JSON.stringify({ bytes: bytes(compact), sends: h.sent.length }))
     assert.ok(bytes(compact) <= 200_000)
   } finally { await h.close() }
 })
@@ -303,25 +294,16 @@ test('small record from the capacity fixture reports project storage I/O and loc
     // Warm only catalog and read paths; the measured request is the first content write.
     await h.worker.request('project.read', { projectId: 'p1' })
     h.resetIO()
-    const start = performance.now()
     await h.worker.request('project.feedback', input)
-    const requestMs = performance.now() - start
     const requestIO = { ...h.io }
     await h.coordinator.flush('p1')
-    const dispatchMs = performance.now() - start
-    const dispatchIO = { ...h.io }
     assert.equal(requestIO.sets, 1)
     assert.equal(h.sent.length, 1)
     const saved = await h.coordinator.store.get('p1')
-    assert.equal(Object.hasOwn(saved, 'archive'), false)
     assert.equal(saved.events[0].text, project.events[0].text)
     h.resetIO()
-    const replayStart = performance.now()
     await h.worker.request('project.feedback', input)
-    const replayMs = performance.now() - replayStart
     assert.equal(h.io.sets, 0)
-    console.log('small capacity baseline', JSON.stringify({ fixtureBytes: bytes(project), committedBytes: bytes(saved),
-      requestMs, requestIO, dispatchMs, dispatchIO, replayMs, replayIO: h.io }))
   } finally { await h.close() }
 })
 

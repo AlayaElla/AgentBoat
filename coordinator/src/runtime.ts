@@ -15,25 +15,25 @@ import type { Project } from './model'
 import type { HostApi } from 'orca/host'
 import { agentFlags, launchReceipt, validAgentId, type AgentLaunch } from '../../workspace/agent-launch.mjs'
 import { inboxLimit, openRunMail, questionMaxAge, type OrcaQuestion, type VerifiedOrcaQuestion, type OrcaWorkerRecord } from '../scripts/orca-questions.mjs'
-import { workerReport, type WorkerReport } from '../scripts/worker-reports.mjs'
+import { parseOrcaTime, workerReport, type WorkerReport } from '../scripts/worker-reports.mjs'
 import { activeUserDataPath, localOrcaClient, localOrcaRequest, ownerMessages, pluginKey, release } from '../scripts/orca-cli.mjs'
 
 export const readTimeout = 5000
-export async function projectArtifactLocation(host: HostApi<'worker'> | undefined, ref: ProjectRef, value: unknown) {
-  const url = text(value, '成果路径', 4096)
-  try { return { root: ref.path, url: artifactUrl(url, ref.path), workspace: ref.workspace } }
+export async function projectArtifactLocation(host: HostApi<'worker'> | undefined, ref: ProjectRef, value: unknown, label = '成果') {
+  const url = text(value, `${label}路径`, 4096)
+  try { return { root: ref.path, url: artifactUrl(url, ref.path, label), workspace: ref.workspace } }
   catch (error) {
     if (ref.hostId !== 'local' || !path.isAbsolute(url)) throw error
     // Preserve canonical filenames under an authoritative root alias (for example macOS /var).
     const canonical = await realpath(ref.path).catch(() => ref.path)
     if (path.relative(ref.path, canonical)) {
-      try { return { root: canonical, url: artifactUrl(url, canonical), workspace: ref.workspace } } catch {}
+      try { return { root: canonical, url: artifactUrl(url, canonical, label), workspace: ref.workspace } } catch {}
     }
     if (!host) throw error
     const list = await host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) })
     const candidates = list.workspaces.filter(w => {
       if (w.projectId !== ref.repoId || (w.hostId ?? 'local') !== 'local') return false
-      try { artifactUrl(url, w.path); return true } catch { return false }
+      try { artifactUrl(url, w.path, label); return true } catch { return false }
     })
     // Match the containing workspace, never an arbitrary workspace from this repository.
     const workspace = candidates.sort((a, b) => b.path.length - a.path.length)[0]
@@ -41,7 +41,7 @@ export async function projectArtifactLocation(host: HostApi<'worker'> | undefine
       if (list.truncated) fail('工作区列表未完整返回，请刷新后重试')
       throw error
     }
-    return { root: workspace.path, url: artifactUrl(url, workspace.path),
+    return { root: workspace.path, url: artifactUrl(url, workspace.path, label),
       workspace: /^(?:id:|identity:|folder:)/.test(workspace.id) ? workspace.id : `id:${workspace.id}` }
   }
 }
@@ -88,7 +88,7 @@ export interface CoordinatorRuntime {
   revealArtifact(file: string, directory: boolean): Promise<void>
   removeProject(ref: ProjectRef, host: HostApi<'worker'>): Promise<void>
   agents(projects: Project[], host: HostApi<'worker'>, main?: AgentSession, targets?: Promise<TargetInventory | undefined>): Promise<AgentsSnapshot>
-  mail(runId: string, submitted?: (reports: WorkerReport[]) => Promise<Set<string>>): Promise<{ questions: OrcaQuestion[]; reports: WorkerReport[]; waiting?: { at: number; title: string; read?: boolean; report?: WorkerReport; status?: boolean }[] }>
+  mail(runId: string, submitted?: (reports: WorkerReport[]) => Promise<Set<string>>): Promise<{ questions: OrcaQuestion[]; reports: WorkerReport[]; waiting?: { at: number; title: string; read?: boolean; report?: WorkerReport; status?: boolean; body?: string }[] }>
   question(runId: string, id: string): Promise<VerifiedOrcaQuestion | undefined>
   ownerMessage(caller: string, sourceId: string): Promise<{ text: string; receivedAt: string }>
   workerFeedback(caller: string, taskId: string, dispatchId: string, sourceId: string): Promise<{ runId: string; text: string; receivedAt: string }>
@@ -312,7 +312,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
     const actionable = await this.openMail(pending, runId)
     const now = Date.now()
     const waiting = pending.flatMap((m: any) => {
-      const at = Date.parse(typeof m.created_at === 'string' ? m.created_at.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z') : '')
+      const at = parseOrcaTime(m.created_at)
       if (m.to_handle !== 'run:' + runId || !Number.isFinite(at)) return []
       if (m.type === 'worker_done') {
         const report = workerReport(m)
@@ -324,9 +324,10 @@ export class OrcaRuntime implements CoordinatorRuntime {
         return [{ at, title: m.subject || '待处理通知' }]
       }
       if (m.type === 'status') {
+        if (now - at > questionMaxAge) return []
         const subject = typeof m.subject === 'string' ? m.subject : ''
         if (m.from_handle === `plugin:${pluginKey}` && (subject.includes('执行者回报待提交') || subject.includes('执行者问题待回复'))) return []
-        return [{ at, title: subject || '待处理通知', status: true as const }]
+        return [{ at, title: subject || '待处理通知', status: true as const, ...(typeof m.body === 'string' && m.body ? { body: m.body } : {}) }]
       }
       return []
     })
@@ -340,7 +341,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
       dispatch.processIncarnation !== `structured:${caller.slice('orca_session_id:'.length)}`)
       fail('当前会话不是这项在途派工的本机执行者')
     const origin = await this.ownerMessage(caller, sourceId)
-    const dispatchedAt = Date.parse(dispatch.dispatchedAt?.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z'))
+    const dispatchedAt = parseOrcaTime(dispatch.dispatchedAt)
     if (!(Date.parse(origin.receivedAt) >= dispatchedAt)) fail('用户消息早于当前派工，请核对来源')
     return { runId: dispatch.runId, ...origin }
   }

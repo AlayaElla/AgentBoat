@@ -488,27 +488,6 @@ test('手动换 bot 期间收到了旧地址额度回执，拒绝启动后仍保
   } finally { await worker.deactivate() }
 })
 
-test('旧版已经投递的 bot Home 接管请求可在升级后接回原 Run', async () => {
-  const { env, worker, store, backups, bind } = await setup()
-  try {
-    await bind()
-    env.current!.agent = 'codex'; env.home = second
-    env.sessions.push({ ...primary, handle: second, agent: 'codex' })
-    await store.mutateWorkspace(w => {
-      delete w.bot!.side
-      w.botSwitch = { cycle: 'old', oldHome: first, agent: 'codex', until: Date.now() - 1,
-        credential: fingerprint('issued'), generation: env.generation, recipient: second, returning: false }
-    })
-    env.owner = second; env.generation++
-    await backups.inventoryStatus(await store.workspace(), true)
-    assert.ok((await store.workspace()).botStopped)
-    assert.deepEqual(await backups.command({ action: 'take', caller: second, runId: 'run_bot', token: 'issued' }), { done: true })
-    assert.equal((await store.workspace()).session?.handle, second)
-    assert.equal((await store.workspace()).botStopped, undefined)
-    assert.deepEqual(env.starts, [])
-  } finally { await worker.deactivate() }
-})
-
 test('面板绑定、无需备用、切换宽限、凭据接回原 Run、到点空闲切回和飞书队列', async () => {
   const { env, worker, store, backups, main, poll, bind } = await setup()
   try {

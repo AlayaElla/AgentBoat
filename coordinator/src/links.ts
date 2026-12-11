@@ -7,13 +7,12 @@ import { networkInterfaces } from 'node:os'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { actingMain, blockedRevision, projectCounts, attention, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, mainStatus, mainAgentStates, taskState, type AgentActivity, type AgentsSnapshot, type MainAgentActivity, type Project, type Task, type WorkspaceBinding } from './model'
-import { fail, fingerprint, object, revision, strings, taskTimestamp, text, type FeedbackItem } from './store'
+import { compareTaskTime, fail, fingerprint, object, revision, strings, text, type FeedbackItem } from './store'
 import { LinkMessages, type IncomingMessage, type MessageExchange, type WireMessage } from './link-messages'
 import { LinkArtifacts, artifactRef, parseSummaryImageArtifactId, streamTimeout, type ArtifactExchange, type ArtifactRef } from './link-artifacts'
 import { ArtifactStream } from './artifact-stream'
 import { artifactKind, knownArtifactKind } from './artifact-kind'
 import { fileType, LinkFiles, maxPreviewImageBytes, previewImageTypes } from './link-files'
-import { feedbackFileUnavailable } from './feedback-drafts'
 import { setTimeout as delay } from 'node:timers/promises'
 import { validAgentId } from '../../workspace/agent-launch.mjs'
 import { projectArtifactLocation } from './runtime'
@@ -27,7 +26,7 @@ export type FeedbackTask = Pick<Task, 'id' | 'title' | 'phase' | 'blockedRevisio
   artifacts: Task['artifacts']
   goal?: string; progress?: string; updatedAt?: string; submittedAt?: string
 }
-type DelegatedProject = { revision: number; tasks: FeedbackTask[]; attachmentFeedback?: true; decisionAttachments?: true }
+type DelegatedProject = { revision: number; tasks: FeedbackTask[] }
 export interface DelegatedFeedback { projectId: string; revision: number; requestId: string; items: FeedbackItem[] }
 export type FeedbackReply = { requestId: string; state: 'submitted' | 'rejected' | 'uncertain'; fingerprint?: string; reason?: string }
 type AttachmentData = Record<string, string>
@@ -117,14 +116,14 @@ function delegatedProject(p: Project): DelegatedProject {
     if (/^https?:\/\//i.test(value)) return { summaryImage: value }
     return { hasSummaryImage: true as const }
   }
-  return { revision: p.revision, attachmentFeedback: true, decisionAttachments: true, tasks: p.tasks.flatMap(t => {
+  return { revision: p.revision, tasks: p.tasks.flatMap(t => {
     if (t.phase === 'paused') return []
     const decisions = t.decisions.filter(d => d.answer === undefined).map(({ id, question, summaryImage, options, artifactIds, presentationRevision, presentedAt }) =>
       ({ id, question, options, ...sharedSummaryImage(summaryImage), ...(presentationRevision !== undefined && { presentationRevision }),
         ...(presentedAt && { presentedAt }),
         ...(artifactIds && { artifactIds: artifactIds.filter(id => t.artifacts.some(a => a.id === id && !a.expired)) }) }))
     const acceptance = t.phase === 'ready' ? t.acceptance.filter(a => a.status === 'pending').map(({ id, title, details, summaryImage, artifactIds, revision, status, fingerprint, submittedAt }) =>
-      ({ id, title, details: details || (summaryImage ? '见摘要图' : details), ...sharedSummaryImage(summaryImage), ...(submittedAt && { submittedAt }), artifactIds, revision, status, fingerprint })) : []
+      ({ id, title, details, ...sharedSummaryImage(summaryImage), ...(submittedAt && { submittedAt }), artifactIds, revision, status, fingerprint })) : []
     const version = blockedRevision(t)
     if (!decisions.length && !acceptance.length && version === undefined) return []
     const ids = new Set([...acceptance, ...decisions].flatMap(a => a.artifactIds ?? []))
@@ -150,10 +149,7 @@ export function report(projects: Project[], peer: Sharing, workspaceId: string, 
         const states = p.tasks.map(t => taskState(t))
         let latestCompleted = -1
         for (let i = 0; i < p.tasks.length; i++) {
-          if (states[i] === 'completed' && (latestCompleted < 0 ||
-            taskTimestamp(p.tasks[i]) > taskTimestamp(p.tasks[latestCompleted]) ||
-            taskTimestamp(p.tasks[i]) === taskTimestamp(p.tasks[latestCompleted]) &&
-            (p.tasks[i].updatedAt || '').localeCompare(p.tasks[latestCompleted].updatedAt || '') >= 0))
+          if (states[i] === 'completed' && (latestCompleted < 0 || compareTaskTime(p.tasks[i], p.tasks[latestCompleted]) >= 0))
             latestCompleted = i
         }
         tasks = []
@@ -272,8 +268,16 @@ function receivedFeedback(raw: unknown): DelegatedProject {
     if (!Number.isFinite(Date.parse(s))) fail(`对端${label}不正确`)
     return s
   }
-  return { revision: revision(r.revision), ...(r.attachmentFeedback === true && { attachmentFeedback: true }),
-    ...(r.decisionAttachments === true && { decisionAttachments: true }), tasks: list(r.tasks, 1000).map(t => {
+  const optSummaryImage = (item: Record<string, any>) => {
+    if (item.hasSummaryImage !== undefined && typeof item.hasSummaryImage !== 'boolean') fail('对端摘要图标记格式不正确')
+    const summaryImage = item.summaryImage === undefined ? undefined : text(item.summaryImage, '摘要图链接', 4096)
+    if (summaryImage !== undefined) {
+      if (!/^https?:\/\//i.test(summaryImage)) fail('对端摘要图链接格式不正确')
+      try { new URL(summaryImage) } catch { fail('对端摘要图链接格式不正确') }
+    }
+    return { ...(item.hasSummaryImage === true && { hasSummaryImage: true as const }), ...(summaryImage && { summaryImage }) }
+  }
+  return { revision: revision(r.revision), tasks: list(r.tasks, 1000).map(t => {
     if (!['working', 'ready', 'completed', 'blocked'].includes(t.phase)) fail('对端待处理任务状态不正确')
     if (t.blockedRevision !== undefined && (t.phase !== 'blocked' || t.blockedStatus !== undefined && t.blockedStatus !== 'replied')) fail('对端受阻项格式不正确')
     const submittedAt = optTime(t.submittedAt, '任务提交时间')
@@ -282,34 +286,22 @@ function receivedFeedback(raw: unknown): DelegatedProject {
       ...(submittedAt && { submittedAt }), ...(updatedAt && { updatedAt }),
       ...(t.blockedRevision !== undefined && { blockedRevision: revision(t.blockedRevision), ...(t.blockedStatus && { blockedStatus: t.blockedStatus }), progress: text(t.progress, '受阻说明', 16000) }),
       decisions: list(t.decisions, 100).map(d => {
-        if (d.hasSummaryImage !== undefined && typeof d.hasSummaryImage !== 'boolean') fail('对端摘要图标记格式不正确')
-        const summaryImage = d.summaryImage === undefined ? undefined : text(d.summaryImage, '摘要图链接', 4096)
-        if (summaryImage !== undefined) {
-          if (!/^https?:\/\//i.test(summaryImage)) fail('对端摘要图链接格式不正确')
-          try { new URL(summaryImage) } catch { fail('对端摘要图链接格式不正确') }
-        }
+        const summary = optSummaryImage(d)
         const presentedAt = optTime(d.presentedAt, '决定提出时间')
         return { id: text(d.id, '决定编号', 200), question: text(d.question, '问题', 4000), options: strings(d.options, '选项', 10).map(x => text(x, '选项', 200)),
-          ...(d.hasSummaryImage === true && { hasSummaryImage: true as const }),
-          ...(summaryImage && { summaryImage }),
+          ...summary,
           ...(presentedAt && { presentedAt }),
           ...(d.presentationRevision !== undefined && { presentationRevision: revision(d.presentationRevision) }),
           ...(d.artifactIds !== undefined && { artifactIds: strings(d.artifactIds, '关联成果') }) }
       }),
       acceptance: list(t.acceptance, 100).map(a => {
         if (t.phase !== 'ready' || a.status !== 'pending' || typeof a.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(a.fingerprint)) fail('对端验收格式不正确')
-        if (a.hasSummaryImage !== undefined && typeof a.hasSummaryImage !== 'boolean') fail('对端摘要图标记格式不正确')
-        const summaryImage = a.summaryImage === undefined ? undefined : text(a.summaryImage, '摘要图链接', 4096)
-        if (summaryImage !== undefined) {
-          if (!/^https?:\/\//i.test(summaryImage)) fail('对端摘要图链接格式不正确')
-          try { new URL(summaryImage) } catch { fail('对端摘要图链接格式不正确') }
-        }
+        const summary = optSummaryImage(a)
         const submittedAt = optTime(a.submittedAt, '验收提交时间')
-        const hasSummary = a.hasSummaryImage === true || !!summaryImage
+        const hasSummary = !!summary.hasSummaryImage || !!summary.summaryImage
         const details = a.details === '' && hasSummary ? '' : text(a.details, '验收步骤', 8000)
         return { id: text(a.id, '验收编号', 200), title: text(a.title, '验收标题', 200), details,
-          ...(a.hasSummaryImage === true && { hasSummaryImage: true as const }),
-          ...(summaryImage && { summaryImage }),
+          ...summary,
           ...(submittedAt && { submittedAt }),
           artifactIds: strings(a.artifactIds, '成果编号'), revision: revision(a.revision), fingerprint: a.fingerprint, status: 'pending' }
       }),
@@ -735,9 +727,10 @@ export class WorkspaceLinks {
   private async artifactSource(peer: Peer, ref: ArtifactRef) {
     const project = (await this.projects()).find(p => p.ref.id === ref.projectId)
     if (!project || project.ref.hostId !== 'local' || !canDelegate(peer) || !isProjectShared(project, peer)) fail(reasonText('denied'))
-    const summaryTarget = parseSummaryImageArtifactId(ref.artifactId)
+    const task = project.tasks.find(t => t.id === ref.taskId)
+    const directArtifact = task?.artifacts.find(a => a.id === ref.artifactId)
+    const summaryTarget = directArtifact ? undefined : parseSummaryImageArtifactId(ref.artifactId)
     if (summaryTarget) {
-      const task = project.tasks.find(t => t.id === ref.taskId)
       const delegatedTask = delegatedProject(project).tasks.find(t => t.id === ref.taskId)
       if (!task || !delegatedTask) fail(reasonText('withdrawn'))
       let summaryImage: string | undefined
@@ -745,28 +738,32 @@ export class WorkspaceLinks {
       if (summaryTarget.kind === 'acceptance') {
         const item = task.acceptance.find(a => a.id === summaryTarget.itemId)
         if (!item?.summaryImage) fail(reasonText('unregistered'))
-        if (!delegatedTask.acceptance.some(a => a.id === summaryTarget.itemId && a.hasSummaryImage)) fail(reasonText('withdrawn'))
+        const delegatedItem = delegatedTask.acceptance.find(a => a.id === summaryTarget.itemId)
+        if (!delegatedItem) fail(reasonText('withdrawn'))
+        if (/^https?:/i.test(item.summaryImage)) fail(reasonText('web'))
+        if (!delegatedItem.hasSummaryImage) fail(reasonText('withdrawn'))
         summaryImage = item.summaryImage
         version = `summary:acceptance:${item.revision}:${item.fingerprint.slice(0, 16)}`
       } else {
         const item = task.decisions.find(d => d.id === summaryTarget.itemId)
         if (!item?.summaryImage) fail(reasonText('unregistered'))
-        if (!delegatedTask.decisions.some(d => d.id === summaryTarget.itemId && d.hasSummaryImage)) fail(reasonText('withdrawn'))
+        const delegatedItem = delegatedTask.decisions.find(d => d.id === summaryTarget.itemId)
+        if (!delegatedItem) fail(reasonText('withdrawn'))
+        if (/^https?:/i.test(item.summaryImage)) fail(reasonText('web'))
+        if (!delegatedItem.hasSummaryImage) fail(reasonText('withdrawn'))
         summaryImage = item.summaryImage
         version = `summary:decision:${item.presentationRevision ?? 1}:${fingerprint(summaryImage).slice(0, 16)}`
       }
-      if (/^https?:/i.test(summaryImage)) fail(reasonText('web'))
-      if (!previewImageTypes.has(fileType(summaryImage))) fail('仅支持预览 PNG、JPEG、GIF、WebP 或 SVG 图片成果')
+      if (!previewImageTypes.has(fileType(summaryImage))) fail(reasonText('preview_type'))
       const { root, url } = await projectArtifactLocation(this.orca.host, project.ref, summaryImage)
       return { root, file: url, version, maxBytes: maxPreviewImageBytes, imageOnly: true as const }
     }
-    const artifact = project.tasks.find(t => t.id === ref.taskId)?.artifacts.find(a => a.id === ref.artifactId)
-    if (!artifact) fail(reasonText('unregistered'))
-    if (artifact.expired) fail(reasonText('expired'))
+    if (!directArtifact) fail(reasonText('unregistered'))
+    if (directArtifact.expired) fail(reasonText('expired'))
     if (!delegatedProject(project).tasks.find(t => t.id === ref.taskId)?.artifacts.some(a => a.id === ref.artifactId)) fail(reasonText('withdrawn'))
-    if (/^https?:/i.test(artifact.url)) fail(reasonText('web'))
-    const { root, url } = await projectArtifactLocation(this.orca.host, project.ref, artifact.url)
-    return { root, file: url, version: artifact.version }
+    if (/^https?:/i.test(directArtifact.url)) fail(reasonText('web'))
+    const { root, url } = await projectArtifactLocation(this.orca.host, project.ref, directArtifact.url)
+    return { root, file: url, version: directArtifact.version }
   }
   async submitFeedback(connectionId: string, input: unknown, loadAttachments?: (request: DelegatedFeedback) => Promise<AttachmentData>): Promise<FeedbackReply> {
     const request = feedbackRequest(input)
@@ -782,10 +779,9 @@ export class WorkspaceLinks {
       let attachmentData: AttachmentData | undefined
       if (attached.length) {
         const visible = incoming.report.projects.find(pr => pr.id === request.projectId)?.feedback
+        if (!visible) return { result: Promise.resolve(reject('对方未开放此项目的反馈提交')) }
         for (const item of attached) {
           if (item.kind !== 'acceptance' && item.kind !== 'decision') return { result: Promise.resolve(reject('附件只能随决定或验收反馈提交')) }
-          const reason = feedbackFileUnavailable(visible, item.kind)
-          if (reason) return { result: Promise.resolve(reject(reason)) }
         }
         if (!loadAttachments) return { result: Promise.resolve(reject('请从工作间面板提交附件')) }
         try { attachmentData = await loadAttachments(request) }

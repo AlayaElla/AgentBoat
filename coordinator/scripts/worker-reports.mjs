@@ -1,5 +1,6 @@
 export const reportWait = 30 * 60_000;
 export const escalationWait = 2 * 60 * 60_000;
+export const parseOrcaTime = value => Date.parse(typeof value === 'string' ? value.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z') : '');
 
 export function workerReport(message) {
   if (message.type !== 'worker_done' || typeof message.id !== 'string' || !message.id) return;
@@ -10,7 +11,7 @@ export function workerReport(message) {
   if (payload?._orcaLifecycleRejection) return;
   const sender = message.from_handle ?? message.from;
   const from = typeof sender === 'string' ? sender : '';
-  const at = Date.parse(typeof message.created_at === 'string' ? message.created_at.replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2Z') : '');
+  const at = parseOrcaTime(message.created_at);
   return {
     id: message.id, from, body: message.body || message.subject || '', runId: message.run_id,
     outcome: typeof payload?.outcome === 'string' ? payload.outcome : undefined,

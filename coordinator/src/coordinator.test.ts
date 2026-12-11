@@ -949,32 +949,55 @@ test('local artifact actions validate registered paths and archived tasks before
   } finally { await rm(temp, { recursive: true, force: true }) }
 })
 
+async function createImagePreviewFixture(prefix: string) {
+  const temp = await mkdtemp(path.join(os.tmpdir(), prefix))
+  const dir = path.join(temp, 'project'), docs = path.join(dir, 'images'), outside = path.join(temp, 'outside')
+  const escapeLink = path.join(dir, 'escape-link')
+  await Promise.all([mkdir(docs, { recursive: true }), mkdir(outside, { recursive: true })])
+  await symlink(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir')
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=', 'base64')
+  const webpBytes = Buffer.alloc(previewImageChunkBytes + 1024, 0x5a)
+  const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00bb7f"/></svg>')
+  const hugeBytes = Buffer.alloc(maxPreviewImageBytes + 1, 0x42)
+  await Promise.all([
+    writeFile(path.join(docs, 'shot.png'), pngBytes),
+    writeFile(path.join(docs, 'large.webp'), webpBytes),
+    writeFile(path.join(docs, 'vector.svg'), svgBytes),
+    writeFile(path.join(docs, 'huge.png'), hugeBytes),
+    writeFile(path.join(docs, 'old.png'), pngBytes),
+    writeFile(path.join(docs, 'notes.md'), '# markdown'),
+    writeFile(path.join(docs, 'report.pdf'), '%PDF-1.4'),
+    writeFile(path.join(docs, 'raw.bmp'), 'BM'),
+    writeFile(path.join(outside, 'secret.png'), pngBytes),
+    mkdir(path.join(docs, 'folder.png'))
+  ])
+  return { temp, dir, docs, outside, escapeLink, pngBytes, webpBytes, svgBytes }
+}
+
+async function readPreviewAll(temp: string, dir: string, fetchPart: (extra?: { offset?: number; key?: string }) => Promise<unknown>) {
+  const meta = await fetchPart()
+  assert.equal(typeof meta, 'object')
+  const info = meta as { name: string; type: string; size: number; key: string }
+  assert.equal(JSON.stringify(info).includes(temp), false)
+  assert.equal(JSON.stringify(info).includes(dir), false)
+  const parts: Buffer[] = []
+  let offset = 0
+  while (offset < info.size) {
+    const chunk = await fetchPart({ offset, key: info.key })
+    assert.equal(typeof chunk, 'string')
+    const raw = Buffer.from(chunk as string, 'base64')
+    parts.push(raw)
+    offset += raw.length
+  }
+  return { info, bytes: Buffer.concat(parts) }
+}
+
 test('local artifactPreview streams whitelisted images and rejects unsafe, expired, unregistered or oversized files', async () => {
-  const temp = await mkdtemp(path.join(os.tmpdir(), 'agentboat-artifact-preview-'))
-  const dir = path.join(temp, 'project'), outside = path.join(temp, 'outside')
-  const docs = path.join(dir, 'images'), escapeLink = path.join(dir, 'escape-link')
+  const { temp, dir, docs, escapeLink, pngBytes, webpBytes, svgBytes } = await createImagePreviewFixture('agentboat-artifact-preview-')
   const ref = { ...refs[1], path: dir }, p = fresh(ref)
   const remote = { ...ref, id: 'remote', hostId: 'remote-host' }
   let c!: ReturnType<typeof createCoordinator>
   try {
-    await Promise.all([mkdir(docs, { recursive: true }), mkdir(outside, { recursive: true })])
-    await symlink(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir')
-    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=', 'base64')
-    const webpBytes = Buffer.alloc(previewImageChunkBytes + 1024, 0x5a)
-    const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#00bb7f"/></svg>')
-    const hugeBytes = Buffer.alloc(maxPreviewImageBytes + 1, 0x42)
-    await Promise.all([
-      writeFile(path.join(docs, 'shot.png'), pngBytes),
-      writeFile(path.join(docs, 'large.webp'), webpBytes),
-      writeFile(path.join(docs, 'vector.svg'), svgBytes),
-      writeFile(path.join(docs, 'huge.png'), hugeBytes),
-      writeFile(path.join(docs, 'old.png'), pngBytes),
-      writeFile(path.join(docs, 'notes.md'), '# markdown'),
-      writeFile(path.join(docs, 'report.pdf'), '%PDF-1.4'),
-      writeFile(path.join(docs, 'raw.bmp'), 'BM'),
-      writeFile(path.join(outside, 'secret.png'), pngBytes),
-      mkdir(path.join(docs, 'folder.png'))
-    ])
     const artifact = (id: string, url: string) => ({ id, label: id, version: 'v1', url })
     submitTask(p, { ...deliverable, artifacts: [
       artifact('png', path.join(docs, 'shot.png')),
@@ -998,23 +1021,7 @@ test('local artifactPreview streams whitelisted images and rejects unsafe, expir
       const preview = (artifactId: string, extra?: { offset?: number; key?: string; projectId?: string; taskId?: string }) =>
         worker.request('project.artifactPreview', { projectId: extra?.projectId ?? ref.id, taskId: extra?.taskId ?? deliverable.id, artifactId,
           ...(extra?.offset !== undefined ? { offset: extra.offset } : {}), ...(extra?.key !== undefined ? { key: extra.key } : {}) })
-      const readAll = async (artifactId: string) => {
-        const meta = await preview(artifactId)
-        assert.equal(typeof meta, 'object')
-        const info = meta as { name: string; type: string; size: number; key: string }
-        assert.equal(JSON.stringify(info).includes(temp), false)
-        assert.equal(JSON.stringify(info).includes(dir), false)
-        const parts: Buffer[] = []
-        let offset = 0
-        while (offset < info.size) {
-          const chunk = await preview(artifactId, { offset, key: info.key })
-          assert.equal(typeof chunk, 'string')
-          const raw = Buffer.from(chunk as string, 'base64')
-          parts.push(raw)
-          offset += raw.length
-        }
-        return { info, bytes: Buffer.concat(parts) }
-      }
+      const readAll = (artifactId: string) => readPreviewAll(temp, dir, extra => preview(artifactId, extra))
       const png = await readAll('png')
       assert.equal(png.info.name, 'shot.png')
       assert.equal(png.info.type, 'image/png')
@@ -1356,7 +1363,6 @@ test('writes discard settled notification copies and preserves actionable notifi
     assert.ok(Buffer.byteLength(JSON.stringify(saved)) < 200_000)
     assert.deepEqual(saved.tasks, project.tasks)
     assert.deepEqual(saved.deliveries, [...unfinished, quoted])
-    assert.equal(Object.hasOwn(saved, 'archive'), false)
     assert.equal(saved.requests.length, 64)
     const replay = await restart().mutate('p1', 0, () => { throw Error('duplicate write') }, { id: '131', input: 131 })
     assert.equal(replay.revision, saved.revision)
@@ -1365,14 +1371,12 @@ test('writes discard settled notification copies and preserves actionable notifi
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-test('keepCurrentProject strips legacy archive fields, evicts old completed tasks, clears 3 source blind spots and enforces minimal retention', async () => {
+test('keepCurrentProject evicts old completed tasks, clears 3 source blind spots and enforces minimal retention', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-slim-rules-'))
   try {
     const p = fresh(refs[0])
     p.runId = 'run_slim'
     p.mainAgentHandle = mainSession.handle
-    // Seed legacy fields on stored record to verify silent stripping on load & write.
-    ;(p as any).archive = { id: randomUUID(), start: 0, end: 10, taskCount: 5 }
     submitTask(p, { ...deliverable, id: 'done-old', phase: 'completed', artifacts: [], acceptance: [] })
     p.tasks.at(-1)!.updatedAt = '2020-01-01T00:00:00.000Z'
     submitTask(p, { ...deliverable, id: 'done-new', phase: 'completed', artifacts: [], acceptance: [] })
@@ -1385,9 +1389,6 @@ test('keepCurrentProject strips legacy archive fields, evicts old completed task
       acceptance: [{ id: 'a1', title: '验收1', details: '核对', artifactIds: ['keep-art'] }],
       decisions: [{ id: 'd1', question: '方向？', options: ['甲', '乙'], artifactIds: ['keep-art'] }] })
     const active = p.tasks.find(t => t.id === 'active')!
-    ;(active as any).artifactOrder = ['keep-art', 'exp-art']
-    ;(active.acceptance[0] as any).archivedHistory = 3
-    ;(active.decisions[0] as any).archivedHistory = 2
     active.artifacts.find(a => a.id === 'exp-art')!.expired = true
     // Seed all 3 previously-blind-spot SourceEvents linked to active task and already accounted for by submit.
     const oldTime = '2020-01-01T00:00:00.000Z'
@@ -1396,9 +1397,6 @@ test('keepCurrentProject strips legacy archive fields, evicts old completed task
       p.events.push({ id, source, sourceId: id, threadId: id, chatId: '', senderId: 'u', taskId: 'active', text: '旧正文'.repeat(50), receivedAt: oldTime })
     }
     const store = new ProjectStore(projectStorage(p), dir)
-    const loaded = await store.get('p1')
-    assert.equal(Object.hasOwn(loaded, 'archive'), false)
-    assert.equal(Object.hasOwn(loaded.tasks.find(t => t.id === 'active')!, 'artifactOrder'), false)
     const saved = await store.mutate('p1', 0, () => {})
     // Only active + latest 1 completed task remain; done-old is evicted.
     assert.deepEqual(saved.tasks.map(t => t.id), ['done-new', 'active'])
@@ -2483,8 +2481,6 @@ for (const native of [false, true]) test(`T62 capacity real submit and message r
     assert.deepEqual(await readdir(dir), [])
     const prior = await worker.request('project.agent.read', { projectId: 'p1', taskId: 'active-0', full: true })
     assert.equal('task' in prior && prior.task.artifacts.length, 1)
-    console.log('T62 receipt', JSON.stringify({ native, bytes: recordBytes(saved), sends: 1, replayWrites: writes - before,
-      receiptRecorded: !native || !!saved.events.find(e => e.id === eventId)?.nativeMail?.messageId }))
   } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -2498,7 +2494,7 @@ test('T62 capacity reserves native receipt space and a failed receipt commit onl
     set: async (key, value) => {
       if (key === 'project:p1') {
         writes++
-        if (writes === 1) { assert.ok(recordBytes(value) <= 198976); assert.equal((value as any).archive, undefined) }
+        if (writes === 1) assert.ok(recordBytes(value) <= 198976)
         if (writes === 2 && failReceipt) throw Error('native receipt storage offline')
       }
       await api.storage.set(key, value)
@@ -2521,7 +2517,6 @@ test('T62 capacity reserves native receipt space and a failed receipt commit onl
     assert.equal(recovered.revision, saved.revision)
     assert.equal(recovered.events.filter(e => e.id === source.id).length, 1)
     assert.equal(recovered.requests.filter(r => r.id === input.requestId).length, 1)
-    console.log('T62 native recovery', JSON.stringify({ claimBytes: recordBytes(saved), receiptBytes: recordBytes(recovered), sends, inspections }))
   } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -2540,9 +2535,8 @@ test('T62 capacity old unknown native mail does not lower the limit or add archi
       task: { id: 'active-14', phase: 'ready', progress: 'small' } })
     const saved = await c.store.get('p1')
     assert.ok(recordBytes(saved) > 198976 && recordBytes(saved) <= 200000)
-    assert.equal(Object.hasOwn(saved, 'archive'), false); assert.deepEqual(saved.events, original.events)
+    assert.deepEqual(saved.events, original.events)
     assert.deepEqual(saved.tasks.map(t => t.artifacts), original.tasks.map(t => t.artifacts))
-    console.log('T62 old unknown mail', JSON.stringify({ before: recordBytes(original), after: recordBytes(saved), archiveIO: 0 }))
   } finally { c.stop(); await worker.deactivate(); await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -2556,8 +2550,9 @@ test('summaryImage validates paths, allows empty details, bumps revisions and st
     artifacts: [{ id: 'doc-v1', label: '成果文档', url: path.join(root, 'README.md'), version: 'v1' }]
   }
   for (const bad of ['', '   ', 'relative/comic.png', 'data:image/png;base64,AAAA', path.join(path.dirname(root), 'outside.png'), 'https://' + 'a'.repeat(4096) + '.png']) {
-    assert.throws(() => submitTask(p, { ...baseTask, acceptance: [{ id: 'a1', title: '验收一', details: '说明', summaryImage: bad, artifactIds: ['doc-v1'] }] }))
+    assert.throws(() => submitTask(p, { ...baseTask, acceptance: [{ id: 'a1', title: '验收一', details: '说明', summaryImage: bad, artifactIds: ['doc-v1'] }] }), /摘要图/)
   }
+  assert.throws(() => submitTask(p, { ...baseTask, artifacts: [{ id: 'summary:acceptance:a1', label: '冲突', url: path.join(root, 'README.md'), version: 'v1' }] }), /summary:/)
   assert.throws(() => submitTask(p, { ...baseTask, acceptance: [{ id: 'a1', title: '验收一', details: '', artifactIds: ['doc-v1'] }] }), /核对方式与预期/)
 
   // Acceptance with summaryImage and empty details is accepted, without mixing summaryImage into artifacts.
@@ -2615,32 +2610,17 @@ test('summaryImage validates paths, allows empty details, bumps revisions and st
 })
 
 test('project.summaryImagePreview streams contained local comic images without registering artifacts and rejects unsafe targets', async () => {
-  const temp = await mkdtemp(path.join(os.tmpdir(), 'summary-image-preview-'))
+  const { temp, dir, docs: shots, escapeLink, pngBytes, webpBytes, svgBytes } = await createImagePreviewFixture('summary-image-preview-')
   try {
-    const dir = path.join(temp, 'project'), shots = path.join(dir, 'shots'), outside = path.join(temp, 'outside')
-    await mkdir(shots, { recursive: true }); await mkdir(outside, { recursive: true })
-    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
-    const webpBytes = Buffer.alloc(300_000, 0x42)
-    const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>')
-    await writeFile(path.join(shots, 'acc.png'), pngBytes)
-    await writeFile(path.join(shots, 'dec.webp'), webpBytes)
-    await writeFile(path.join(shots, 'card.svg'), svgBytes)
-    await writeFile(path.join(shots, 'notes.md'), '# not image')
-    await writeFile(path.join(shots, 'huge.png'), Buffer.alloc(10 * 1024 ** 2 + 1))
-    await writeFile(path.join(shots, 'real.md'), '# real deliverable')
-    await writeFile(path.join(outside, 'secret.png'), pngBytes)
-    const escapeLink = path.join(shots, 'escape')
-    await symlink(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir')
-
     const ref = { ...refs[0], id: 'p-sum', path: dir }
     const remote = { ...refs[1], id: 'p-rem', hostId: 'remote' }
     const p = fresh(ref)
     submitTask(p, {
       id: 't-sum', title: '漫画卡片', goal: '验证摘要图预览', phase: 'ready',
-      artifacts: [{ id: 'doc', label: '真实成果', url: path.join(shots, 'real.md'), version: 'v1' }],
+      artifacts: [{ id: 'doc', label: '真实成果', url: path.join(shots, 'notes.md'), version: 'v1' }],
       acceptance: [
-        { id: 'a-png', title: 'PNG 卡片', details: '', summaryImage: path.join(shots, 'acc.png'), artifactIds: ['doc'] },
-        { id: 'a-svg', title: 'SVG 卡片', details: '文字版', summaryImage: path.join(shots, 'card.svg'), artifactIds: ['doc'] },
+        { id: 'a-png', title: 'PNG 卡片', details: '', summaryImage: path.join(shots, 'shot.png'), artifactIds: ['doc'] },
+        { id: 'a-svg', title: 'SVG 卡片', details: '文字版', summaryImage: path.join(shots, 'vector.svg'), artifactIds: ['doc'] },
         { id: 'a-md', title: '非图卡片', details: '', summaryImage: path.join(shots, 'notes.md'), artifactIds: ['doc'] },
         { id: 'a-huge', title: '超限卡片', details: '', summaryImage: path.join(shots, 'huge.png'), artifactIds: ['doc'] },
         { id: 'a-link', title: '逃逸卡片', details: '', summaryImage: path.join(escapeLink, 'secret.png'), artifactIds: ['doc'] },
@@ -2648,7 +2628,7 @@ test('project.summaryImagePreview streams contained local comic images without r
         { id: 'a-miss', title: '缺失卡片', details: '', summaryImage: path.join(shots, 'missing.png'), artifactIds: ['doc'] }
       ],
       decisions: [
-        { id: 'd-webp', question: '选方案', summaryImage: path.join(shots, 'dec.webp'), options: ['A', 'B'] }
+        { id: 'd-webp', question: '选方案', summaryImage: path.join(shots, 'large.webp'), options: ['A', 'B'] }
       ]
     })
     // Confirm none of the summary images entered task.artifacts.
@@ -2661,28 +2641,26 @@ test('project.summaryImagePreview streams contained local comic images without r
     let c!: ReturnType<typeof createCoordinator>
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [ref, remote] }, undefined, path.join(temp, 'exports')) } }, { host })
     try {
+      // RPC submit reports summaryImage path errors with the '摘要图' label rather than '成果'.
+      await assert.rejects(() => worker.request('project.agent.submit', {
+        operation: 'submit', projectId: ref.id, revision: p.revision, requestId: 'bad-summary-rpc',
+        task: { id: 't-sum', phase: 'ready', acceptance: [{ id: 'a-bad', title: '越界摘要图', details: '', summaryImage: path.join(path.dirname(dir), 'outside', 'secret.png'), artifactIds: ['doc'] }] }
+      }), /摘要图路径不属于当前项目/)
+      await assert.rejects(() => worker.request('project.agent.submit', {
+        operation: 'submit', projectId: ref.id, revision: p.revision, requestId: 'rel-summary-rpc',
+        task: { id: 't-sum', phase: 'ready', acceptance: [{ id: 'a-rel', title: '相对摘要图', details: '', summaryImage: 'images/shot.png', artifactIds: ['doc'] }] }
+      }), /摘要图应为项目内绝对路径/)
+
       const preview = (kind: 'acceptance' | 'decision', itemId: string, extra?: { offset?: number; key?: string; projectId?: string; taskId?: string }) =>
         worker.request('project.summaryImagePreview', {
           projectId: extra?.projectId ?? ref.id, taskId: extra?.taskId ?? 't-sum', kind, itemId,
           ...(extra?.offset !== undefined ? { offset: extra.offset } : {}), ...(extra?.key !== undefined ? { key: extra.key } : {})
         })
-      const readAll = async (kind: 'acceptance' | 'decision', itemId: string) => {
-        const info = await preview(kind, itemId) as { name: string; type: string; size: number; key: string }
-        assert.equal(JSON.stringify(info).includes(temp), false)
-        const parts: Buffer[] = []
-        let offset = 0
-        while (offset < info.size) {
-          const chunk = await preview(kind, itemId, { offset, key: info.key }) as string
-          const raw = Buffer.from(chunk, 'base64')
-          parts.push(raw)
-          offset += raw.length
-        }
-        return { info, bytes: Buffer.concat(parts) }
-      }
+      const readAll = (kind: 'acceptance' | 'decision', itemId: string) => readPreviewAll(temp, dir, extra => preview(kind, itemId, extra))
       const acc = await readAll('acceptance', 'a-png')
-      assert.equal(acc.info.name, 'acc.png'); assert.equal(acc.info.type, 'image/png'); assert.deepEqual(acc.bytes, pngBytes)
+      assert.equal(acc.info.name, 'shot.png'); assert.equal(acc.info.type, 'image/png'); assert.deepEqual(acc.bytes, pngBytes)
       const dec = await readAll('decision', 'd-webp')
-      assert.equal(dec.info.name, 'dec.webp'); assert.equal(dec.info.type, 'image/webp'); assert.deepEqual(dec.bytes, webpBytes)
+      assert.equal(dec.info.name, 'large.webp'); assert.equal(dec.info.type, 'image/webp'); assert.deepEqual(dec.bytes, webpBytes)
       const svg = await readAll('acceptance', 'a-svg')
       assert.equal(svg.info.type, 'image/svg+xml'); assert.deepEqual(svg.bytes, svgBytes)
 
@@ -2692,7 +2670,7 @@ test('project.summaryImagePreview streams contained local comic images without r
       await assert.rejects(() => preview('acceptance', 'a-web'), /仅支持预览本机摘要图/)
       await assert.rejects(() => preview('acceptance', 'a-png', { projectId: remote.id }), /本机摘要图/)
       await assert.rejects(() => preview('acceptance', 'missing-id'), /本机摘要图/)
-      for (const [id, pattern] of [['a-outside', /不属于当前项目/], ['a-link', /不属于当前项目/], ['a-miss', /不存在或无法访问/]] as const) {
+      for (const [id, pattern] of [['a-outside', /摘要图路径不属于当前项目/], ['a-link', /不属于当前项目/], ['a-miss', /不存在或无法访问/]] as const) {
         await assert.rejects(() => preview('acceptance', id), (err: unknown) => {
           assert.ok(err instanceof Error)
           assert.match(err.message, pattern)

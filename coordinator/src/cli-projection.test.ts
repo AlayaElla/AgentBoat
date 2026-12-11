@@ -10,7 +10,6 @@ import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
-const bridgeBytes = (name: string, result: unknown) => bytes({ ok: true, result: { pluginKey: 'alayaella.agentboat', name, result } })
 
 test('compact worker reads cross the real bridge for live tasks and trim redundant fields', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'agentboat-compact-')), original = process.env.ORCA_USER_DATA_PATH
@@ -64,7 +63,6 @@ test('compact worker reads cross the real bridge for live tasks and trim redunda
     assert.equal('hint' in summary.result.result, false)
     assert.equal('lead' in summary.result.result, false)
     assert.ok(bytes(summary) < 15000)
-    console.log('project summary bridge bytes', JSON.stringify({ after: bytes(summary) }))
     assert.match((await installedRequest('project.agent.read', { projectId: 'p1', full: true })).error.message, /回执超过 1 MiB/)
     const overview = await installedRequest('workspace.overview', null)
     assert.equal(overview.ok, true)
@@ -76,7 +74,6 @@ test('compact worker reads cross the real bridge for live tasks and trim redunda
     assert.deepEqual(short.result.result, briefOverview(legacy))
     assert.equal(Object.values(short.result.result.projects[0].counts).every((v: any) => v > 0), true)
     assert.equal(short.result.result.attention.some((a: any) => 'signature' in a || 'fingerprint' in a), false)
-    console.log('overview bridge bytes', JSON.stringify({ before: bridgeBytes('workspace.overview', legacy), after: bytes(short) }))
     assert.deepEqual(await c.store.get('p1'), before)
     await assert.rejects(() => worker.request('project.agent.read', { projectId: 'p1', taskId: 'absent' }), /项目 p1 中找不到任务 absent。/)
     await assert.rejects(() => worker.request('project.agent.read', { projectId: 'removed', taskId: target.id }), /项目已从 Orca 移除/)
@@ -195,7 +192,7 @@ test('CLI write handlers return slim receipts directly over the bridge without f
     assert.equal(replied.result.result.eventId, 'feishu:1')
     assert.equal(replied.result.result.state, 'sent')
     assert.equal('inbox' in replied.result.result, false)
-    assert.equal(replied.result.result.deliveries.length, 1)
+    assert.equal('deliveries' in replied.result.result, false)
   } finally {
     c.stop(); bridge.stop(); await worker.deactivate()
     if (original === undefined) delete process.env.ORCA_USER_DATA_PATH

@@ -115,21 +115,12 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     const remoteTarget = { projectId: JSON.stringify([id, 'p1']), taskId: review.id, itemId: check.id, itemRevision: check.revision, fingerprint: check.fingerprint }
     const decisionTarget = { ...remoteTarget, kind: 'decision' as const, taskId: decision.id, itemId: d.id, itemRevision: 1,
       presentationRevision: d.presentationRevision, fingerprint: items[1].fingerprint! }
-    assert.equal(shared[0].feedback!.attachmentFeedback, true)
-    assert.equal(shared[0].feedback!.decisionAttachments, true)
     assert.equal(shared[0].feedback!.tasks[1].decisions[0].presentationRevision, d.presentationRevision)
     await b.worker.request('panel.feedbackFile', { ...remoteTarget, file, offset: 0, data: contents.toString('base64') })
     await b.worker.request('panel.feedbackFile', { ...decisionTarget, file: decisionFile, offset: 0, data: contents.toString('base64') })
     const attached = { ...request, items: [{ ...items[0], attachments: [file] },
       { ...items[1], itemRevision: 1, presentationRevision: d.presentationRevision, attachments: [decisionFile] }, items[2]] }
-    assert.match((await send(b, { ...attached, projectId: 'p2' })).reason!, /不支持验收附件/)
-    const currentRemote = (b.c.links as any).incoming.get(id).report.projects.find((pr: { id: string }) => pr.id === 'p1').feedback
-    delete currentRemote.attachmentFeedback
-    assert.match((await send(b, attached)).reason!, /不支持验收附件/)
-    currentRemote.attachmentFeedback = true
-    delete currentRemote.decisionAttachments
-    assert.match((await send(b, attached)).reason!, /不支持决定附件/)
-    currentRemote.decisionAttachments = true
+    assert.match((await send(b, { ...attached, projectId: 'p2' })).reason!, /未开放/)
     assert.match((await send(b, { ...attached, items: [{ ...items[0], attachments: [{ ...file, size: 96 * 1024 + 1 }] }] })).reason!, /96 KiB/)
     assert.equal((await a.c.store.get('p1')).tasks[0].acceptance[0].status, 'pending')
     const receiver = a.c.links as any, receive = receiver.receiveFeedback.bind(receiver)
@@ -838,13 +829,13 @@ test('details sync shares current main and scoped live agents without local iden
     assert.equal(updated.projects[0].activity?.agents[0].title, '等你回复')
     assert.equal(updated.projects[0].activity?.truncated, true)
 
-    await coordinator.store.mutateWorkspace(w => { w.backup = { agent: 'gemini', primary: session.handle, handle: 'private-spare', phase: 'active', since: now, cycle: 'test' } })
+    await coordinator.store.mutateWorkspace(w => { w.session = { ...session, agent: 'gemini', title: '切换后主会话', handle: 'private-next' } })
     online = true
     live = [{ ...visible, title: '保存项目后更新' }]
     await worker.request('project.settings', { projectId: p.ref.id, revision: p.revision, roles: p.roles })
     const active = (await b.links.refresh()).peers[0].report!
     assert.equal(active.projects[0].activity?.agents[0].title, '保存项目后更新')
-    assert.deepEqual(active.mainAgent, { agent: 'gemini', title: '备用主会话', online: 'online', activity: { state: 'work', since: now } })
+    assert.deepEqual(active.mainAgent, { agent: 'gemini', title: '切换后主会话', online: 'online', activity: { state: 'work', since: now } })
   } finally { coordinator.stop(); b.links.stop(); await worker.deactivate() }
 })
 
@@ -1213,32 +1204,16 @@ timedTest('catalog polling backs off on an idle reverse link and resumes faster 
   } finally { links.stop() }
 })
 
-test('report filters old completed tasks to latest 1 while keeping v0.1.56 wire compatibility', async () => {
-  const a = await instance('A'), b = await instance('B')
-  try {
-    const p = structuredClone(sample().project!)
-    p.tasks.push(
-      { id: 'done-1', title: '旧已完成 1', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-10-01T00:00:00.000Z' },
-      { id: 'done-2', title: '最新已完成', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-11-01T00:00:00.000Z' },
-      { id: 'done-3', title: '旧已完成 2', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-10-15T00:00:00.000Z' }
-    )
-    const wire = report([p], { scope: 'details', allProjects: true, projectIds: [] }, 'ws-a', 'A')
-    assert.equal(wire.projects[0].counts.completed, 3)
-    assert.deepEqual(wire.projects[0].tasks?.map(t => t.title), [p.tasks[0].title, p.tasks[1].title, '最新已完成'])
-    const invitation = await a.links.invite()
-    const { id } = (await b.links.join(invitation.invitation!.code)).peers[0]
-    const peer = (await a.links.snapshot()).peers[0]
-    const token = a.secrets.get(`workspace-link:${id}`)!
-    // v0.1.56 peer sending all completed tasks and slimmed peer sending only latest 1 are both accepted.
-    const legacy = { ...wire, workspaceId: peer.workspaceId, projects: [{ ...wire.projects[0], tasks: [
-      ...wire.projects[0].tasks!,
-      { title: 'v0.1.56 旧完成', phase: 'completed', state: 'completed', decisions: [], acceptance: [] }
-    ] }] }
-    assert.equal(await post(invitation.listening, '/sync', { id, report: legacy, exchange: { messages: [], received: [] } }, token), 200)
-    assert.equal((await a.links.snapshot()).peers[0].report?.projects[0].tasks?.length, 4)
-    assert.equal(await post(invitation.listening, '/sync', { id, report: { ...wire, workspaceId: peer.workspaceId }, exchange: { messages: [], received: [] } }, token), 200)
-    assert.equal((await a.links.snapshot()).peers[0].report?.projects[0].tasks?.length, 3)
-  } finally { a.links.stop(); b.links.stop() }
+test('report filters old completed tasks to latest 1', () => {
+  const p = structuredClone(sample().project!)
+  p.tasks.push(
+    { id: 'done-1', title: '旧已完成 1', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-10-01T00:00:00.000Z' },
+    { id: 'done-2', title: '最新已完成', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-11-01T00:00:00.000Z' },
+    { id: 'done-3', title: '旧已完成 2', goal: 'g', progress: '', phase: 'completed', executions: [], artifacts: [], acceptance: [], decisions: [], sourceIds: [], updatedAt: '2026-10-15T00:00:00.000Z' }
+  )
+  const wire = report([p], { scope: 'details', allProjects: true, projectIds: [] }, 'ws-a', 'A')
+  assert.equal(wire.projects[0].counts.completed, 3)
+  assert.deepEqual(wire.projects[0].tasks?.map(t => t.title), [p.tasks[0].title, p.tasks[1].title, '最新已完成'])
 })
 
 test('localChanged skips unchanged reportHash pushes and wakes, and syncs on real shared changes', async () => {
@@ -1374,7 +1349,7 @@ test('scheduleCatalog serializes with peer changes (no TOCTOU hasPeers=false) an
   } finally { releaseSync?.(); a.links.stop(); b.links.stop(); proxy.closeAllConnections(); proxy.close() }
 })
 
-test('peer links share hasSummaryImage without leaking local paths, keep v0.1.56 compatibility, and stream summary comics', async () => {
+test('peer links share hasSummaryImage without leaking local paths, preserve empty details, and reject invalid summary images directly without fallback', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'link-summary-image-'))
   const root = path.join(temp, 'project'), shots = path.join(root, 'shots')
   await mkdir(shots, { recursive: true })
@@ -1382,8 +1357,10 @@ test('peer links share hasSummaryImage without leaking local paths, keep v0.1.56
   const decBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"></svg>')
   const accPath = path.join(shots, 'comic-acc.png'), decPath = path.join(shots, 'comic-dec.svg')
   const mdPath = path.join(shots, 'not-image.md'), realPath = path.join(shots, 'report.md')
+  const hugePath = path.join(shots, 'huge-comic.png')
   await writeFile(accPath, accBytes); await writeFile(decPath, decBytes)
   await writeFile(mdPath, '# nope'); await writeFile(realPath, '# real deliverable')
+  await writeFile(hugePath, Buffer.alloc(10 * 1024 ** 2 + 1, 0x42))
 
   const a = await instance('listener'), b = await instance('dialer')
   try {
@@ -1393,16 +1370,21 @@ test('peer links share hasSummaryImage without leaking local paths, keep v0.1.56
       artifacts: [{ id: 'doc', label: '说明文档', url: realPath, version: 'v1' }],
       acceptance: [
         { id: 'acc-1', title: '图卡一', details: '', summaryImage: accPath, artifactIds: ['doc'] },
-        { id: 'acc-md', title: '非法图', details: '文本', summaryImage: mdPath, artifactIds: ['doc'] }
+        { id: 'acc-md', title: '非法图', details: '文本', summaryImage: mdPath, artifactIds: ['doc'] },
+        { id: 'acc-huge', title: '超大图', details: '文本', summaryImage: hugePath, artifactIds: ['doc'] },
+        { id: 'acc-web', title: '外链图', details: '文本', summaryImage: 'https://example.com/comic.png', artifactIds: ['doc'] }
       ],
       decisions: [
         { id: 'dec-1', question: '选方案', summaryImage: decPath, options: ['甲', '乙'] }
       ]
     })
     a.projects.splice(0, a.projects.length, p)
+    b.projects.splice(0, b.projects.length, p)
+    await a.links.start(); await b.links.start()
     const invite = await a.links.invite()
     const peerId = (await b.links.join(invite.invitation!.code)).peers[0].id
     await a.links.share({ id: peerId, revision: (await a.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
+    await b.links.share({ id: peerId, revision: (await b.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
     await b.links.refresh()
 
     const reportObj = (await b.links.snapshot()).peers[0].report!
@@ -1415,25 +1397,40 @@ test('peer links share hasSummaryImage without leaking local paths, keep v0.1.56
     assert.deepEqual(remoteTask.artifacts.map(x => x.id), ['doc'])
     assert.equal(remoteTask.acceptance[0].hasSummaryImage, true)
     assert.equal(remoteTask.acceptance[0].summaryImage, undefined)
-    // Non-empty fallback keeps older v0.1.56 peers (requiring non-empty details) 100% compatible.
-    assert.ok(remoteTask.acceptance[0].details.trim().length > 0)
+    assert.equal(remoteTask.acceptance[0].details, '')
     assert.equal(remoteTask.decisions[0].hasSummaryImage, true)
     assert.equal(remoteTask.decisions[0].summaryImage, undefined)
 
     // Stream both acceptance and decision summary images over workspace.linkArtifact.
     const accFile = await b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-1' })
     assert.equal(accFile.type, 'image/png')
+    assert.equal(accFile.method, 'direct')
     const accChunk = await b.links.readArtifact(peerId, accFile.key, 0)
     assert.deepEqual(Buffer.from(accChunk, 'base64'), accBytes)
 
     const decFile = await b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:decision:dec-1' })
     assert.equal(decFile.type, 'image/svg+xml')
+    assert.equal(decFile.method, 'direct')
     const decChunk = await b.links.readArtifact(peerId, decFile.key, 0)
     assert.deepEqual(Buffer.from(decChunk, 'base64'), decBytes)
 
-    // Non-image summaryImage and unknown/withdrawn items are rejected.
-    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-md' }))
-    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:unknown' }))
+    // Pull-mode direct failures return exact preview reasons without falling back to chunks.
+    const logs: string[] = []
+    const origRecord = (b.links as any).artifacts.record.bind((b.links as any).artifacts)
+    ;(b.links as any).artifacts.record = (dir: string, state: string, ...rest: unknown[]) => {
+      logs.push(`${dir}:${state}`)
+      return origRecord(dir, state, ...rest)
+    }
+    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-md' }), /仅支持预览 PNG、JPEG、GIF、WebP 或 SVG/)
+    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-huge' }), /图片超过 10 MiB 预览上限/)
+    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-web' }), /此成果是网页链接/)
+    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:unknown' }), /没有登记此成果/)
+    assert.equal(logs.includes('receive:fallback'), false)
+
+    // Push-mode (listener A requesting from dialer B) rejects immediately without hitting the 5s fallback timeout.
+    const started = Date.now()
+    await assert.rejects(() => a.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-md' }), /仅支持预览 PNG、JPEG、GIF、WebP 或 SVG/)
+    assert.ok(Date.now() - started < 3000, 'push-mode rejection must not wait for 5s fallback timeout')
   } finally { a.links.stop(); b.links.stop(); await rm(temp, { recursive: true, force: true }) }
 })
 
