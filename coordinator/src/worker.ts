@@ -1601,10 +1601,18 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if (monitorPending && mail && pending) {
         const reports = mail.flatMap(m => m.report ? [m.report] : [])
         const submitted = project && submittedReports(project, reports)
-        pending.push(...mail.filter(m => !m.report || (submitted ? !submitted.has(m.report.id) : !m.read)))
+        const lastSubmittedAt = project ? Math.max(
+          0,
+          ...project.tasks.flatMap(t => [Date.parse(t.submittedAt ?? '') || 0, ...t.executions.map(e => Date.parse(e.submittedAt ?? '') || 0)]),
+          ...(project.settledExecutions ?? []).filter(e => !project.runId || e.runId === project.runId).map(e => Date.parse(e.submittedAt) || 0),
+          ...project.requests.flatMap(req => req.submission && (!project.runId || req.submission.runId === project.runId) ? [Date.parse(req.submission.submittedAt ?? '') || 0] : [])
+        ) : 0
+        pending.push(...mail.filter(m => m.report
+          ? (submitted ? !submitted.has(m.report.id) : !m.read)
+          : !(project && m.status && lastSubmittedAt > 0 && m.at <= lastSubmittedAt)))
         const sourceTimes = new Map<string, number>()
         if (project) {
-          pending.push(...questions.filter(q => q.runId === r.runId))
+          pending.push(...unsubmitted(questions.filter(q => q.runId === r.runId), [project]))
           const submitted = new Map(project.tasks.map(t => [t.id, Date.parse(t.submittedAt ?? t.updatedAt)]))
           for (const e of project.events) {
             const at = Date.parse(e.receivedAt)

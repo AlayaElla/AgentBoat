@@ -23,6 +23,25 @@ const chat = (handle?: string) => !!handle?.startsWith('orca_session_id:')
 const unopened = (b?: BackupLead) => !b || b.phase === 'unavailable' || b.phase === 'single'
 type LeadState = Pick<AgentSession, 'online' | 'state'> & { agent?: string }
 const bothStopped = '主用和备用均停住，请主人核对会话'
+const bothStoppedKeyPrefix = 'bothStopped:'
+const isBothStoppedKey = (k: string) => k.startsWith(bothStoppedKeyPrefix)
+const isOfflineBothStoppedKey = (k: string) => k.startsWith(bothStoppedKeyPrefix) && k.includes(':p:offline:')
+const hasClearableBothStoppedNotified = (b: BackupLead, all: boolean) =>
+  !!b.notified?.some(k => all ? isBothStoppedKey(k) : isOfflineBothStoppedKey(k))
+function clearBothStoppedNotified(b: BackupLead, all = true) {
+  if (!b.notified) return
+  const next = b.notified.filter(k => all ? !isBothStoppedKey(k) : !isOfflineBothStoppedKey(k))
+  if (next.length) b.notified = next
+  else delete b.notified
+}
+function recordBothStoppedNotified(b: BackupLead, entry: string) {
+  const existing = b.notified ?? []
+  if (existing.includes(entry)) return false
+  const other = existing.filter(k => !isBothStoppedKey(k))
+  const recent = existing.filter(isBothStoppedKey).slice(-7)
+  b.notified = [...other, ...recent, entry]
+  return true
+}
 
 function leadState(inventory: TargetInventory | undefined, workspace: string, handle?: string, previous?: TargetInventory): LeadState {
   const session = inventory?.sessions.find(s => s.handle === handle && s.workspace === workspace)
@@ -324,11 +343,19 @@ export class BackupLeads {
         (backupReason || standby.online === 'unknown' || pendingUnknown && !primaryInCharge && waitingForStandby === undefined && standby.state !== 'working')
       const problem = holdingAlert ? bothStopped : route?.error ? '主用联络未就绪：' + route.error
         : reason && backupReason ? bothStopped : uncertain ? '接管通知送达待核对，请查看目标会话' : undefined
+      const primaryOverdue = since !== undefined && now - since > 15 * 60_000
+      const standbyOverdue = !primaryInCharge && waitingForStandby !== undefined && now - waitingForStandby > 15 * 60_000
+      const bothStoppedKey = problem === bothStopped
+        ? `${bothStoppedKeyPrefix}${b.cycle}:${primaryOverdue ? `p:${since}` : live.online === 'offline' ? 'p:offline' : 'p:other'}:${standbyOverdue ? `b:${waitingForStandby}` : standby.online === 'offline' ? 'b:offline' : 'b:other'}`
+        : undefined
+      const clearOfflineNotified = !problem && live.online === 'online' && !reason
+      const clearAllNotified = clearOfflineNotified && pending !== undefined && !primaryOverdue && !standbyOverdue
+      const shouldClearNotified = clearOfflineNotified && hasClearableBothStoppedNotified(b, clearAllNotified)
       const missing = live.online === 'offline'
       if (b.phase === 'standby' && !missing && !quota && reason && standby.online === 'online') {
         await this.updateBinding(r, row => {
           const b = row.backup!
-          b.phase = 'probing'; b.cycle = randomUUID(); delete b.lastProbe; delete b.problem
+          b.phase = 'probing'; b.cycle = randomUUID(); delete b.lastProbe; delete b.problem; clearBothStoppedNotified(b)
           control(row, 'ready', '如能继续处理，请在 10 分钟内确认。')
         })
       } else if (primaryInCharge && reason && standby.online === 'online' &&
@@ -355,7 +382,7 @@ export class BackupLeads {
         const recovery = sources.length ? `本轮未登记来源：${sources.join('、')}。在完整项目记录中核对原文和已有任务，登记时沿用来源编号。` : ''
         await this.updateBinding(r, row => {
           const b = row.backup!
-          b.phase = 'taking'; b.since = now; b.cycle = randomUUID(); delete b.problem
+          b.phase = 'taking'; b.since = now; b.cycle = randomUUID(); delete b.problem; clearBothStoppedNotified(b)
           control(row, 'take', `${cause}。${id ? '先读 $orca-project-coordinator，再' : '先读 $agentboat-workspace，再'}用 ${id ? 'read ' + id + (quota ? ' --full' : '') : 'overview --brief'} 读插件记录，接管后核对原 Run 收件箱。${recovery}待处理：${pending ? pending.slice(0, 12).map(p => p.title.slice(0, 120)).join('、') || '暂无' : '收件箱待核对'}。进行中的任务和执行者：${context || '暂无已登记任务'}。`)
         })
       } else if (expired && live.online === 'online' && pending && !stillWaiting) {
@@ -363,12 +390,21 @@ export class BackupLeads {
       } else if (b.phase === 'active' && (!b.contact || route?.dispatch) && now - (b.lastProbe ?? b.since) >= hour && live?.online === 'online' &&
         !queue(r).some(d => d.control?.cycle === b.cycle && d.control.action === 'ready' && (d.state === 'pending' || d.state === 'sending'))) {
         await this.updateBinding(r, row => { row.backup!.lastProbe = now; control(row, 'ready', '额度已恢复请确认。') })
-      } else if (problem !== b.problem) {
+      } else if (problem !== b.problem || shouldClearNotified) {
         await this.updateBinding(r, row => {
           const backup = row.backup
           if (!backup || backup.problem !== b.problem) return
-          if (problem) { backup.problem = problem; notifyOwner(row, problem, ownerRun) }
-          else delete backup.problem
+          if (problem) {
+            backup.problem = problem
+            if (problem === bothStopped && bothStoppedKey) {
+              if (ownerRun && recordBothStoppedNotified(backup, bothStoppedKey)) notifyOwner(row, problem, ownerRun)
+            } else {
+              notifyOwner(row, problem, ownerRun)
+            }
+          } else {
+            delete backup.problem
+            if (clearOfflineNotified) clearBothStoppedNotified(backup, clearAllNotified)
+          }
         }, { deliveryOnly: true })
       } else return
     }
@@ -477,7 +513,7 @@ export class BackupLeads {
 
   private finishTransfer(row: Binding, ownerRun: string, generation: number) {
     const b = row.backup!, took = b.phase === 'taking'
-    b.consumed = b.credential; delete b.credential; delete b.problem; delete b.lastProbe
+    b.consumed = b.credential; delete b.credential; delete b.problem; delete b.lastProbe; clearBothStoppedNotified(b)
     if (took) {
       const workspace = 'ref' in row ? row.mainSession?.workspace ?? row.ref.workspace : row.session?.workspace
       if (workspace) b.contact = { id: randomUUID(), projectId: key(row), workspace, primary: b.primary }
@@ -596,7 +632,7 @@ export class BackupLeads {
         return
       }
       if (transferGeneration !== undefined) return this.finishTransfer(row, workspace.runId, transferGeneration)
-      delete b.credential; b.consumed = hash; b.since = Date.now(); delete b.problem
+      delete b.credential; b.consumed = hash; b.since = Date.now(); delete b.problem; clearBothStoppedNotified(b)
       if (action === 'ready') {
         b.confirmedAt = b.since
         if (b.phase === 'probing') { b.phase = 'standby'; delete b.lastProbe; return }

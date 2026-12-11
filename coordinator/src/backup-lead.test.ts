@@ -7,7 +7,7 @@ import { fingerprint, fresh, receiveEvent, sourceDelivery, submitTask } from './
 import { refs } from './fixtures'
 import type { AgentSession, ContactRoutes, Delivery, LeadAction, Project, Workspace } from './model'
 import { stopped } from './backup-lead'
-import { mainTargets, projectLeadQuotaReceipt, type TargetInventory } from './runtime'
+import { mainTargets, OrcaRuntime, projectLeadQuotaReceipt, type TargetInventory } from './runtime'
 
 const now = Date.now(), minute = 60_000
 const primary: AgentSession = { handle: 'orca_session_id:claude_lead', workspace: refs[0].workspace, workspaceName: '项目', path: refs[0].path, title: '主用', online: 'online', agent: 'claude', state: 'done' }
@@ -948,5 +948,182 @@ test('升级时已发出的工作间接管保留原 Run 和消息，交回后不
     assert.equal(w.retired?.find(m => m.id === 'matter')?.body, '消息正文')
     assert.equal((await read()).backup, undefined)
     assert.deepEqual(env.launches, [])
+  } finally { await close() }
+})
+
+test('主用 Antigravity 健康在线且残留离线 Codex 备用时自动清除陈旧均停住告警且不误报', async () => {
+  const agy: AgentSession = { ...primary, handle: 'orca_session_id:agy_lead', agent: 'antigravity', state: 'done', online: 'online' }
+  const p: Project = {
+    ...fresh(refs[0]),
+    runId: 'run_project',
+    mainAgentHandle: agy.handle,
+    mainSession: agy,
+    leadAgents: { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } },
+    backup: {
+      primary: agy.handle, handle: 'orca_session_id:codex_disabled', agent: 'codex', phase: 'standby',
+      cycle: 'stale-cycle', since: now - 60 * minute, problem: '主用和备用均停住，请主人核对会话'
+    }
+  }
+  const w: Workspace = { version: 1, revision: 0, runId: 'run_owner', requests: [] }
+  const { c, env, poll, close } = await fixture(p, w, undefined, agy)
+  // Standby codex is absent/offline; primary Antigravity is online & done with no overdue backlog.
+  env.sessions = [agy]
+  try {
+    await c.refreshQuestions()
+    await poll()
+    const cleared = await c.store.get(p.ref.id)
+    assert.equal(cleared.backup?.problem, undefined)
+    assert.equal(env.deliveries.length, 0)
+    assert.equal(env.controls.length, 0)
+    await c.refreshQuestions()
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    assert.equal(env.deliveries.length, 0)
+  } finally { await close() }
+})
+
+test('巡检自催办与已被主用 submit 覆盖的旧 status 通知不触发停住误报，真实新通知/handoff/未提交回报仍有效检测', async () => {
+  const agy: AgentSession = { ...primary, handle: 'orca_session_id:agy_lead', agent: 'antigravity', state: 'done', online: 'online' }
+  const p: Project = {
+    ...fresh(refs[0]),
+    runId: 'run_project',
+    mainAgentHandle: agy.handle,
+    mainSession: agy,
+    leadAgents: { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } },
+    backup: { primary: agy.handle, handle: 'orca_session_id:codex_dead', agent: 'codex', phase: 'standby', cycle: 'c-status', since: now - 60 * minute }
+  }
+  const w: Workspace = { version: 1, revision: 0, runId: 'run_owner', requests: [] }
+  const host = mockHost({
+    storage: { ['project:' + p.ref.id]: p as any, workspace: w as any },
+    results: { 'workspace.list': { workspaces: [{ id: p.ref.workspace.replace(/^id:/, ''), projectId: p.ref.repoId, hostId: 'local', path: p.ref.path, kind: 'worktree', name: '项目', branch: 'main' }], truncated: false } }
+  })
+  const realRuntime = new OrcaRuntime(async () => 'orca')
+  let inboxMessages: Record<string, unknown>[] = []
+  ;(realRuntime as any).call = async (args: string[]) => {
+    if (args[1] === 'inbox') return { messages: inboxMessages }
+    if (args[1] === 'task-list') return { runId: p.runId, tasks: [] }
+    if (args[1] === 'worker-list') return { workers: [], page: { hasMore: false } }
+    throw Error('unexpected Orca call: ' + args.join(' '))
+  }
+  const deliveries: Delivery[] = []
+  let c!: ReturnType<typeof testCoordinator>
+  const worker = await mountWorker({ default: api => {
+    c = testCoordinator(api, {
+      projects: async () => [p.ref],
+      targets: async () => ({ sessions: [agy], workspaces: [{ workspace: agy.workspace, name: '项目', path: agy.path }] }),
+      mail: (runId, submitted) => realRuntime.mail(runId, submitted),
+      send: async (_run, d) => { deliveries.push(d); return {} }
+    })
+  } }, { host })
+  const poll = async () => { await c.refreshQuestions(); await c.checkBackups(); await c.flush(p.ref.id) }
+  try {
+    // 1. AgentBoat self-nag status mails (执行者回报待提交 / 执行者问题待回复) are filtered even before any submit.
+    inboxMessages = [
+      { id: 'msg_nag_1', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        subject: '【项目协作】项目 · 执行者回报待提交', body: '请登记', created_at: new Date(now - 30 * minute).toISOString(), read: false },
+      { id: 'msg_nag_2', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        subject: '【项目协作】项目 · 执行者问题待回复', body: '请回复', created_at: new Date(now - 25 * minute).toISOString(), read: false }
+    ]
+    assert.deepEqual((await realRuntime.mail(p.runId)).waiting, [])
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    assert.equal(deliveries.length, 0)
+
+    // 2. Old unread status notification superseded by a later lead submit does not trigger false bothStopped.
+    const submitAt = new Date(now - 10 * minute).toISOString()
+    await c.store.mutate(p.ref.id, undefined, row => {
+      submitTask(row, { id: 'prog', title: '推进中', goal: '目标', phase: 'working', progress: '已处理旧通知' })
+      row.tasks[0].submittedAt = submitAt
+      row.tasks[0].updatedAt = submitAt
+    })
+    inboxMessages = [
+      { id: 'msg_old_status', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        subject: '【项目协作】用户反馈 · 1 条', body: '旧反馈', created_at: new Date(now - 20 * minute).toISOString(), read: false }
+    ]
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    assert.equal(deliveries.length, 0)
+
+    // 3. Unread workspace-agent handoff still triggers detection even if earlier than lastSubmittedAt.
+    inboxMessages = [
+      { id: 'msg_handoff', run_id: p.runId, type: 'handoff', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        thread_id: 'workspace-agent:req-1', subject: '【项目协作】主 agent项目消息', body: '新需求', created_at: new Date(now - 20 * minute).toISOString(), read: false }
+    ]
+    await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(deliveries.length, 1)
+
+    // Clear handoff -> recovers cleanly.
+    inboxMessages = []
+    await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+
+    // 4. A genuinely newer unread status (after lastSubmittedAt and > 15 min old) still triggers detection.
+    const earlierSubmitAt = new Date(now - 25 * minute).toISOString()
+    await c.store.mutate(p.ref.id, undefined, row => {
+      row.tasks[0].submittedAt = earlierSubmitAt
+      row.tasks[0].updatedAt = earlierSubmitAt
+    })
+    inboxMessages = [
+      { id: 'msg_new_status', run_id: p.runId, type: 'status', from_handle: 'plugin:alayaella.agentboat', to_handle: 'run:' + p.runId,
+        subject: '【项目协作】用户反馈 · 1 条', body: '新反馈未处理', created_at: new Date(now - 18 * minute).toISOString(), read: false }
+    ]
+    await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(deliveries.length, 2)
+  } finally { c.stop(); await worker.deactivate() }
+})
+
+test('真实主用和备用均停住仅告警一次，主用 working/done 波动不刷屏，彻底恢复后新故障才再次告警', async () => {
+  const agy: AgentSession = { ...primary, handle: 'orca_session_id:agy_lead', agent: 'antigravity', state: 'done', online: 'online' }
+  const p: Project = {
+    ...fresh(refs[0]),
+    runId: 'run_project',
+    mainAgentHandle: agy.handle,
+    mainSession: agy,
+    leadAgents: { primary: { agent: 'antigravity' }, backup: { agent: 'codex' } },
+    backup: { primary: agy.handle, handle: 'orca_session_id:codex_dead', agent: 'codex', phase: 'standby', cycle: 'c-dedupe', since: now - 60 * minute }
+  }
+  const w: Workspace = { version: 1, revision: 0, runId: 'run_owner', requests: [] }
+  const { c, env, poll, close } = await fixture(p, w, undefined, agy)
+  env.sessions = [agy]
+  try {
+    // Real overdue backlog with standby offline -> alerts once.
+    env.reports.push({ at: now - 20 * minute, title: '真实超时积压' })
+    await c.refreshQuestions(); await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(env.deliveries.length, 1)
+
+    // Repeated polls and primary working/done flapping on the same overdue backlog must NOT re-notify.
+    await c.refreshQuestions(); await poll()
+    assert.equal(env.deliveries.length, 1)
+
+    for (let i = 0; i < 3; i++) {
+      env.sessions = [{ ...agy, state: 'working' }]
+      await c.refreshQuestions(); await poll()
+      assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+      assert.equal(env.deliveries.length, 1)
+
+      env.sessions = [{ ...agy, state: 'done' }]
+      await c.refreshQuestions(); await poll()
+      assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+      assert.equal(env.deliveries.length, 1)
+    }
+
+    // Genuine recovery: primary clears the overdue backlog while working, then returns to done.
+    env.sessions = [{ ...agy, state: 'working' }]
+    await c.refreshQuestions(); await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    env.reports.length = 0
+    await c.refreshQuestions(); await poll()
+    assert.equal((await c.store.get(p.ref.id)).backup?.problem, undefined)
+    assert.equal((await c.store.get(p.ref.id)).backup?.notified, undefined)
+
+    // A brand new overdue incident after genuine recovery alerts once again.
+    env.sessions = [{ ...agy, state: 'done' }]
+    env.reports.push({ at: now - 16 * minute, title: '全新超时积压' })
+    await c.refreshQuestions(); await poll()
+    assert.match((await c.store.get(p.ref.id)).backup?.problem ?? '', /均停住/)
+    assert.equal(env.deliveries.length, 2)
   } finally { await close() }
 })
