@@ -25,7 +25,7 @@ export type FeedbackTask = Pick<Task, 'id' | 'title' | 'phase' | 'blockedRevisio
   decisions: (Omit<Task['decisions'][number], 'history'> & { hasSummaryImage?: true })[]
   acceptance: (Omit<Task['acceptance'][number], 'history'> & { hasSummaryImage?: true })[]
   artifacts: Task['artifacts']
-  goal?: string; progress?: string
+  goal?: string; progress?: string; updatedAt?: string; submittedAt?: string
 }
 type DelegatedProject = { revision: number; tasks: FeedbackTask[]; attachmentFeedback?: true; decisionAttachments?: true }
 export interface DelegatedFeedback { projectId: string; revision: number; requestId: string; items: FeedbackItem[] }
@@ -119,11 +119,12 @@ function delegatedProject(p: Project): DelegatedProject {
   }
   return { revision: p.revision, attachmentFeedback: true, decisionAttachments: true, tasks: p.tasks.flatMap(t => {
     if (t.phase === 'paused') return []
-    const decisions = t.decisions.filter(d => d.answer === undefined).map(({ id, question, summaryImage, options, artifactIds, presentationRevision }) =>
+    const decisions = t.decisions.filter(d => d.answer === undefined).map(({ id, question, summaryImage, options, artifactIds, presentationRevision, presentedAt }) =>
       ({ id, question, options, ...sharedSummaryImage(summaryImage), ...(presentationRevision !== undefined && { presentationRevision }),
+        ...(presentedAt && { presentedAt }),
         ...(artifactIds && { artifactIds: artifactIds.filter(id => t.artifacts.some(a => a.id === id && !a.expired)) }) }))
-    const acceptance = t.phase === 'ready' ? t.acceptance.filter(a => a.status === 'pending').map(({ id, title, details, summaryImage, artifactIds, revision, status, fingerprint }) =>
-      ({ id, title, details: details || (summaryImage ? '见摘要图' : details), ...sharedSummaryImage(summaryImage), artifactIds, revision, status, fingerprint })) : []
+    const acceptance = t.phase === 'ready' ? t.acceptance.filter(a => a.status === 'pending').map(({ id, title, details, summaryImage, artifactIds, revision, status, fingerprint, submittedAt }) =>
+      ({ id, title, details: details || (summaryImage ? '见摘要图' : details), ...sharedSummaryImage(summaryImage), ...(submittedAt && { submittedAt }), artifactIds, revision, status, fingerprint })) : []
     const version = blockedRevision(t)
     if (!decisions.length && !acceptance.length && version === undefined) return []
     const ids = new Set([...acceptance, ...decisions].flatMap(a => a.artifactIds ?? []))
@@ -133,6 +134,8 @@ function delegatedProject(p: Project): DelegatedProject {
       return { id, label, version, url, ...(kind !== artifactKind({ label, url }) && { kind }), ...(registeredAt && { registeredAt }) }
     })
     return [{ id: t.id, title: t.title, phase: t.phase, decisions, acceptance, artifacts,
+      ...(t.submittedAt && { submittedAt: t.submittedAt }),
+      ...(t.updatedAt && { updatedAt: t.updatedAt }),
       ...(version !== undefined && { blockedRevision: version, ...(t.blockedStatus && { blockedStatus: t.blockedStatus }), progress: t.progress.trim() || t.goal }) }]
   }) }
 }
@@ -263,11 +266,20 @@ function received(raw: unknown, peer: Peer): SharedReport {
 function receivedFeedback(raw: unknown): DelegatedProject {
   const r = object(raw)
   const list = (value: unknown, max: number) => Array.isArray(value) && value.length <= max ? value.map(object) : fail('对端待处理列表格式不正确')
+  const optTime = (value: unknown, label: string) => {
+    if (value === undefined) return undefined
+    const s = text(value, label, 100)
+    if (!Number.isFinite(Date.parse(s))) fail(`对端${label}不正确`)
+    return s
+  }
   return { revision: revision(r.revision), ...(r.attachmentFeedback === true && { attachmentFeedback: true }),
     ...(r.decisionAttachments === true && { decisionAttachments: true }), tasks: list(r.tasks, 1000).map(t => {
     if (!['working', 'ready', 'completed', 'blocked'].includes(t.phase)) fail('对端待处理任务状态不正确')
     if (t.blockedRevision !== undefined && (t.phase !== 'blocked' || t.blockedStatus !== undefined && t.blockedStatus !== 'replied')) fail('对端受阻项格式不正确')
+    const submittedAt = optTime(t.submittedAt, '任务提交时间')
+    const updatedAt = optTime(t.updatedAt, '任务更新时间')
     return { id: text(t.id, '任务编号', 200), title: text(t.title, '任务名称', 200), phase: t.phase,
+      ...(submittedAt && { submittedAt }), ...(updatedAt && { updatedAt }),
       ...(t.blockedRevision !== undefined && { blockedRevision: revision(t.blockedRevision), ...(t.blockedStatus && { blockedStatus: t.blockedStatus }), progress: text(t.progress, '受阻说明', 16000) }),
       decisions: list(t.decisions, 100).map(d => {
         if (d.hasSummaryImage !== undefined && typeof d.hasSummaryImage !== 'boolean') fail('对端摘要图标记格式不正确')
@@ -276,9 +288,11 @@ function receivedFeedback(raw: unknown): DelegatedProject {
           if (!/^https?:\/\//i.test(summaryImage)) fail('对端摘要图链接格式不正确')
           try { new URL(summaryImage) } catch { fail('对端摘要图链接格式不正确') }
         }
+        const presentedAt = optTime(d.presentedAt, '决定提出时间')
         return { id: text(d.id, '决定编号', 200), question: text(d.question, '问题', 4000), options: strings(d.options, '选项', 10).map(x => text(x, '选项', 200)),
           ...(d.hasSummaryImage === true && { hasSummaryImage: true as const }),
           ...(summaryImage && { summaryImage }),
+          ...(presentedAt && { presentedAt }),
           ...(d.presentationRevision !== undefined && { presentationRevision: revision(d.presentationRevision) }),
           ...(d.artifactIds !== undefined && { artifactIds: strings(d.artifactIds, '关联成果') }) }
       }),
@@ -290,19 +304,20 @@ function receivedFeedback(raw: unknown): DelegatedProject {
           if (!/^https?:\/\//i.test(summaryImage)) fail('对端摘要图链接格式不正确')
           try { new URL(summaryImage) } catch { fail('对端摘要图链接格式不正确') }
         }
+        const submittedAt = optTime(a.submittedAt, '验收提交时间')
         const hasSummary = a.hasSummaryImage === true || !!summaryImage
         const details = a.details === '' && hasSummary ? '' : text(a.details, '验收步骤', 8000)
         return { id: text(a.id, '验收编号', 200), title: text(a.title, '验收标题', 200), details,
           ...(a.hasSummaryImage === true && { hasSummaryImage: true as const }),
           ...(summaryImage && { summaryImage }),
+          ...(submittedAt && { submittedAt }),
           artifactIds: strings(a.artifactIds, '成果编号'), revision: revision(a.revision), fingerprint: a.fingerprint, status: 'pending' }
       }),
       artifacts: list(t.artifacts, 1000).map(a => {
         const url = a.url === '' ? '' : text(a.url, '成果链接', 4096)
         if (url && !/^https?:\/\//i.test(url)) fail('对端成果链接格式不正确')
         if (url) new URL(url)
-        const registeredAt = a.registeredAt === undefined ? undefined : text(a.registeredAt, '成果登记时间', 100)
-        if (registeredAt && !Number.isFinite(Date.parse(registeredAt))) fail('对端成果登记时间不正确')
+        const registeredAt = optTime(a.registeredAt, '成果登记时间')
         const kind = knownArtifactKind(a.kind)
         return { id: text(a.id, '成果编号', 200), label: text(a.label, '成果名称', 200), version: text(a.version, '成果版本', 200), url, ...(kind && { kind }), ...(registeredAt && { registeredAt }) }
       }) }

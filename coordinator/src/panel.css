@@ -383,3 +383,8 @@ html.dark .tabs>.ind{background:color-mix(in oklab,var(--orca-input) 60%,transpa
 .summary-image-fallback{display:flex;flex-direction:column;gap:6px;padding:10px;min-width:0}
 .summary-plain-wrap{gap:6px}
 .summary-plain-text{padding:8px 10px;border-radius:var(--r-md);background:color-mix(in oklab,var(--orca-foreground) 4%,transparent);font-size:12px;line-height:18px}
+.irow-meta{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
+.irow-summary{flex:1 1 auto;min-width:0}
+.item-time,.card-time{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
+.card-head{display:flex;align-items:baseline;justify-content:space-between;gap:4px 8px;flex-wrap:wrap;min-width:0}
+.card-head>.any{white-space:pre-wrap}

@@ -264,6 +264,42 @@ const relative = (at?: number | string) => {
   const n = Date.now() - (typeof at === 'number' ? at : Date.parse(at))
   return !Number.isFinite(n) ? '未知' : n < 60000 ? '刚刚' : n < 3600000 ? `${Math.floor(n / 60000)} 分钟前` : n < 86400000 ? `${Math.floor(n / 3600000)} 小时前` : new Date(at).toLocaleString()
 }
+const pad2 = (n: number) => String(n).padStart(2, '0')
+const firstValidTime = (...values: (string | undefined)[]) => values.find(v => !!v && Number.isFinite(Date.parse(v)))
+function latestTime(values: (string | undefined)[]): string | undefined {
+  let best: string | undefined, bestMs = -Infinity
+  for (const v of values) {
+    if (!v) continue
+    const ms = Date.parse(v)
+    if (Number.isFinite(ms) && ms > bestMs) { best = v; bestMs = ms }
+  }
+  return best
+}
+function formatCompactTime(at?: string): { text: string; full: string; iso: string; ms: number } | undefined {
+  if (!at) return undefined
+  const ms = Date.parse(at)
+  if (!Number.isFinite(ms)) return undefined
+  const d = new Date(ms), now = new Date()
+  const mm = pad2(d.getMonth() + 1), dd = pad2(d.getDate()), hh = pad2(d.getHours()), min = pad2(d.getMinutes())
+  const text = d.getFullYear() === now.getFullYear() ? `${mm}-${dd} ${hh}:${min}` : `${d.getFullYear()}-${mm}-${dd} ${hh}:${min}`
+  const full = `${d.getFullYear()}-${mm}-${dd} ${hh}:${min}:${pad2(d.getSeconds())}`
+  return { text, full, iso: d.toISOString(), ms }
+}
+function relativeHint(ms: number): string {
+  const diff = Date.now() - ms
+  if (!Number.isFinite(diff) || diff < 0) return ''
+  if (diff < 60_000) return '刚刚'
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
+  return `${Math.floor(diff / 86_400_000)} 天前`
+}
+function submittedTimeEl(at: string | undefined, cls: string, prefix = '') {
+  const formatted = formatCompactTime(at)
+  if (!formatted) return null
+  const rel = relativeHint(formatted.ms)
+  const tip = rel ? `提交于 ${formatted.full}（${rel}）` : `提交于 ${formatted.full}`
+  return el('time', { class: `xs muted ${cls}`, datetime: formatted.iso, title: tip }, prefix ? `${prefix}${formatted.text}` : formatted.text)
+}
 function el(tag: string, attrs: Record<string, any> = {}, ...children: any[]): HTMLElement {
   const e = document.createElement(tag)
   for (const [k, v] of Object.entries(attrs)) {
@@ -383,7 +419,7 @@ function button(text: string, action: () => any, cls = '', disabled = false, tit
     'aria-label': !text || cls.includes('icon') || waiting ? label : undefined, onclick: () => { clickedAction = id; void action() } },
   waiting ? [el('span', { class: 'spinner', 'aria-hidden': 'true' }), action === submitFeedback ? text : '处理中…'] : [glyph ? icon(glyph) : null, text ? el('span', { class: 't trunc' }, text) : null])
 }
-const item = (title: string, summary: string, action?: () => any, extra?: any) => el(action ? 'button' : 'div', { type: action ? 'button' : undefined, class: 'item', 'aria-label': title, 'aria-description': summary, onclick: action, title }, extra?.classList?.contains('dot') ? extra : null, el('span', { class: 'body' }, el('span', { class: 'trunc' }, title), small(summary)), !extra?.classList?.contains('dot') ? extra : null, action ? icon('chevron') : null)
+const item = (title: string, summary: string, action?: () => any, extra?: any, subtitle?: HTMLElement, description = summary) => el(action ? 'button' : 'div', { type: action ? 'button' : undefined, class: 'item', 'aria-label': title, 'aria-description': description, onclick: action, title }, extra?.classList?.contains('dot') ? extra : null, el('span', { class: 'body' }, el('span', { class: 'trunc' }, title), subtitle ?? small(summary)), !extra?.classList?.contains('dot') ? extra : null, action ? icon('chevron') : null)
 function input(label: string, initial: any = '', type = 'text', change?: (value: string) => void, placeholder?: string, fields = form, feedback = false, blur?: () => void) {
   const name = label
   if (!feedback && !(name in fields)) fields[name] = initial
@@ -899,9 +935,19 @@ function computeInboxRows(projectId?: string): InboxRow[] {
       .map(a => ({ id: agentInboxKey(a.id), kind: 'agent' as const, title: a.title, agent: a, projectId: a.projectId })),
     ...pending(projectId).map(a => ({ ...a, id: inboxKey(a.projectId, a.taskId, a.kind) }))
   ]
-  for (const p of remoteProjects().filter(p => !projectId || p.key === projectId)) for (const t of p.feedback.tasks) for (const [kind, count] of [
-    ['decision', t.decisions.length], ['review', t.acceptance.length], ['blocked', Number(t.blockedRevision !== undefined)]
-  ] as const) if (count) entries.push({ id: inboxKey(p.key, t.id, kind), title: t.title, projectId: p.key, taskId: t.id, kind, count, replied: kind === 'blocked' && t.blockedStatus === 'replied' })
+  for (const p of remoteProjects().filter(p => !projectId || p.key === projectId)) {
+    const projectUpdatedAt = 'updatedAt' in p && typeof p.updatedAt === 'string' && p.updatedAt ? p.updatedAt : undefined
+    for (const t of p.feedback.tasks) for (const [kind, count] of [
+      ['decision', t.decisions.length], ['review', t.acceptance.length], ['blocked', Number(t.blockedRevision !== undefined)]
+    ] as const) if (count) {
+      const submittedAt = firstValidTime(
+        kind === 'decision' ? latestTime(t.decisions.map(d => d.presentedAt))
+          : kind === 'review' ? latestTime(t.acceptance.map(a => a.submittedAt)) : undefined,
+        t.submittedAt, t.updatedAt, projectUpdatedAt
+      )
+      entries.push({ id: inboxKey(p.key, t.id, kind), title: t.title, projectId: p.key, taskId: t.id, kind, count, replied: kind === 'blocked' && t.blockedStatus === 'replied', ...(submittedAt ? { submittedAt } : {}) })
+    }
+  }
   for (const [id, receipt] of Object.entries(feedbackRequests)) if (!receipt.rejected && (!projectId || id === projectId)) for (const row of receipt.rows ?? []) {
     if (!entries.some(r => r.id === row.id) && Object.values(choices(id)).some(d => matchesRow(d, row))) entries.push(row)
   }
@@ -993,12 +1039,16 @@ function renderInboxRow(r: DisplayRow, scope: string) {
     !!awaiting && statusDrafts.filter(d => d.result === 'passed').length === r.count
   const summary = r.kind === 'agent' && r.details ? 'Agent · 需要你' : r.agent ? `${agentName(r.agent.agent)} · ${relative(r.agent.since)}开始等待`
     : `${review ? `${r.count} 项成果` : r.kind === 'decision' ? '待决定' : r.replied ? '已答复，等项目处理' : '受阻'} · ${inboxProjectName(r.projectId!, scope !== homeFrame.key)}${unavailable && scope === homeFrame.key ? ' · 暂不可提交' : ''}`
+  const compactTime = !r.agent ? formatCompactTime(r.submittedAt)?.text : undefined
+  const timeEl = !r.agent ? submittedTimeEl(r.submittedAt, 'item-time') : null
+  const subtitle = timeEl ? el('span', { class: 'irow-meta xs muted' }, el('span', { class: 'irow-summary trunc' }, summary), timeEl) : undefined
+  const description = compactTime ? `${summary} · ${compactTime}` : summary
   const action = item(r.title, summary, () => {
     if (!r.details) return openInbox(r, scope)
     if (open) expandedRows.delete(k)
     else expandedRows.add(k)
     render()
-  }, review ? null : dot(r.kind === 'blocked' ? 'bad' : 'need'))
+  }, review ? null : dot(r.kind === 'blocked' ? 'bad' : 'need'), subtitle, description)
   action.dataset.inboxRow = r.id
   action.setAttribute('aria-expanded', String(open || picked))
   action.setAttribute('aria-controls', inRail ? 'detail-pane' : `detail-${k}`)
@@ -1642,6 +1692,8 @@ async function addFeedbackFiles(projectId: string, k: string, draft: Draft, file
 }
 function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你处理', only?: Attention['kind']) {
   const entries = Object.entries(choices(projectId)), remote = isRemote(projectId)
+  const remoteProject = remote ? remoteSource(projectId).project : undefined
+  const remoteProjectUpdatedAt = remoteProject && 'updatedAt' in remoteProject && typeof remoteProject.updatedAt === 'string' && remoteProject.updatedAt ? remoteProject.updatedAt : undefined
   function resultButton(k: string, base: Draft, draft: Draft | undefined, result: string) {
     const b = button(feedbackActions[result], () => {
       const latest = choices(projectId)[k] ?? draft
@@ -1693,6 +1745,8 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
     const base: Draft = { taskId: t.id, kind: 'blocked', itemId: t.id, itemRevision: version, title: t.title, signature: String(version) }
     const currentChoice = (base: Draft) => matchingChoice(entries, base, saved => validDraft(t, saved, remote))
     const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
+    const taskTime = firstValidTime(t.submittedAt, t.updatedAt, remoteProjectUpdatedAt)
+    const blockedTime = submittedTimeEl(taskTime, 'card-time', '提交于 ')
     const cards = section(title, acceptance.length > 1 ? button(`这 ${acceptance.length} 项全部通过`, () => {
       choosePasses(projectId, acceptance.map(a => ({ ...acceptanceDraft(t.id, a), result: 'passed', reviewTotal: acceptance.length }))); render()
     }, 'sm') : null, decisions.map(d => {
@@ -1712,7 +1766,9 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       const group = `${active.key}-${projectId}-${k}-${only ?? 'full'}`
       const hasSummary = hasCardSummaryImage(projectId, d)
       const summaryTitle = d.question.split(/\r?\n/)[0].slice(0, 60) || '待决定说明图'
+      const decisionTime = submittedTimeEl(firstValidTime(d.presentedAt, taskTime), 'card-time', '提交于 ')
       return keyed(card(
+        decisionTime,
         hasSummary
           ? [
               summaryImageBlock(projectId, t.id, 'decision', d.id, summaryTitle, d.summaryImage, d.hasSummaryImage, String(d.presentationRevision ?? 1)),
@@ -1729,7 +1785,8 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       const base = acceptanceDraft(t.id, a)
       const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
       const hasSummary = hasCardSummaryImage(projectId, a)
-      return keyed(card(el('h3', { class: 'h2 any' }, a.title),
+      const acceptanceTime = submittedTimeEl(firstValidTime(a.submittedAt, taskTime), 'card-time', '提交于 ')
+      return keyed(card(el('div', { class: 'card-head' }, el('h3', { class: 'h2 any grow' }, a.title), acceptanceTime),
         hasSummary
           ? [
               summaryImageBlock(projectId, t.id, 'acceptance', a.id, a.title, a.summaryImage, a.hasSummaryImage, `${a.revision}:${a.fingerprint}`),
@@ -1739,7 +1796,7 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
         attentionArtifacts(projectId, t, `acceptance-${a.id}`, a.artifactIds),
         row(...Object.keys(feedbackActions).map(result => resultButton(k, base, draft, result)),
           draft ? button('撤销', () => removeChoice(projectId, k), 'text sm') : null), fileFields(k, draft, noteField(k, draft))), k)
-    }), blocked ? keyed(card((() => {
+    }), blocked ? keyed(card(blockedTime, (() => {
       const blockedText = t.progress || t.goal || '任务受阻'
       return isLongDetails(blockedText)
         ? el('div', { class: 'callout danger', role: 'alert' }, collapsibleDetails(JSON.stringify([projectId, t.id, 'blocked', t.id]), blockedText, 'p', 'any'))

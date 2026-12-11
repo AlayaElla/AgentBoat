@@ -14,7 +14,7 @@ import { WorkspaceLinks, endpoint, invitationHost, report } from './links'
 import { roleReminder } from './role-registry'
 import { refs, sample } from './fixtures'
 import { fingerprint, fresh, submitTask, type FeedbackItem } from './store'
-import type { LiveAgent } from './model'
+import { groupedAttention, taskAttention, type LiveAgent } from './model'
 import { testCoordinator as createCoordinator, testFiles } from './test-runtime'
 
 async function instance(name: string, configured = true, chooseHost = () => '127.0.0.1', files = testFiles()) {
@@ -1435,4 +1435,113 @@ test('peer links share hasSummaryImage without leaking local paths, keep v0.1.56
     await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-md' }))
     await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:unknown' }))
   } finally { a.links.stop(); b.links.stop(); await rm(temp, { recursive: true, force: true }) }
+})
+
+test('taskAttention and groupedAttention propagate submittedAt and retain the latest valid timestamp per group', () => {
+  const project = structuredClone(sample().project!)
+  const reviewTask = project.tasks[0]
+  reviewTask.phase = 'ready'
+  reviewTask.updatedAt = '2026-12-01T08:00:00.000Z'
+  reviewTask.submittedAt = '2026-12-05T09:00:00.000Z'
+  reviewTask.decisions = [
+    { id: 'd-old', question: '旧决定', options: ['甲'], presentedAt: '2026-12-06T10:00:00.000Z', history: [] },
+    { id: 'd-new', question: '新决定', options: ['乙'], presentedAt: '2026-12-10T11:30:00.000Z', history: [] },
+    { id: 'd-fallback', question: '兜底决定', options: ['丙'], history: [] }
+  ]
+  reviewTask.acceptance = [
+    { id: 'a-old', title: '旧验收', details: '旧', artifactIds: [], revision: 1, status: 'pending', history: [], fingerprint: 'a'.repeat(64), submittedAt: '2026-12-07T08:00:00.000Z' },
+    { id: 'a-new', title: '新验收', details: '新', artifactIds: [], revision: 2, status: 'pending', history: [], fingerprint: 'b'.repeat(64), submittedAt: '2026-12-10T14:20:00.000Z' },
+    { id: 'a-rework', title: '返修项', details: '改', artifactIds: [], revision: 1, status: 'changes_requested', history: [{ at: '2026-12-09T18:00:00.000Z', revision: 1, result: 'changes_requested', note: '重做' }], fingerprint: 'c'.repeat(64), submittedAt: '2026-12-04T00:00:00.000Z' }
+  ]
+  const blockedTask = structuredClone(project.tasks[1])
+  blockedTask.id = 't-blocked'
+  blockedTask.phase = 'blocked'
+  blockedTask.blockedRevision = 1
+  blockedTask.decisions = []
+  blockedTask.acceptance = []
+  blockedTask.submittedAt = '2026-12-08T16:45:00.000Z'
+  blockedTask.updatedAt = '2026-12-02T00:00:00.000Z'
+
+  const items = [...taskAttention('p1', reviewTask), ...taskAttention('p1', blockedTask)]
+  assert.equal(items.find(i => i.itemId === 'd-old')?.submittedAt, '2026-12-06T10:00:00.000Z')
+  assert.equal(items.find(i => i.itemId === 'd-fallback')?.submittedAt, '2026-12-05T09:00:00.000Z')
+  assert.equal(items.find(i => i.itemId === 'a-old')?.submittedAt, '2026-12-07T08:00:00.000Z')
+  assert.equal(items.find(i => i.itemId === 'a-rework')?.submittedAt, '2026-12-09T18:00:00.000Z')
+  assert.equal(items.find(i => i.kind === 'blocked')?.submittedAt, '2026-12-08T16:45:00.000Z')
+
+  const grouped = groupedAttention([
+    { projectId: 'p1', taskId: reviewTask.id, itemId: 'r-bad', title: '坏时间', summary: '坏', kind: 'review', itemRevision: 1, fingerprint: '0'.repeat(64), submittedAt: 'not-a-date' },
+    ...items
+  ])
+  assert.deepEqual(grouped.map(g => g.kind), ['decision', 'blocked', 'review'])
+  assert.equal(grouped.find(g => g.kind === 'decision')?.submittedAt, '2026-12-10T11:30:00.000Z')
+  assert.equal(grouped.find(g => g.kind === 'blocked')?.submittedAt, '2026-12-08T16:45:00.000Z')
+  assert.equal(grouped.find(g => g.kind === 'review')?.submittedAt, '2026-12-10T14:20:00.000Z')
+})
+
+test('peer links pass through delegated submittedAt/presentedAt/updatedAt, accept legacy peers, and reject invalid timestamps', async () => {
+  const a = await instance('listener'), b = await instance('dialer')
+  try {
+    const p = fresh({ ...refs[0], id: 'p1' })
+    submitTask(p, {
+      id: 't-review', title: '跨工作间验收', goal: '验证提交时间', phase: 'ready',
+      artifacts: [{ id: 'doc', label: '核对说明', url: 'https://example.com/doc', version: 'v1' }],
+      acceptance: [{ id: 'acc-1', title: '检查时间', details: '核对时间展示', artifactIds: ['doc'] }],
+      decisions: [{ id: 'dec-1', question: '选择方向', options: ['甲', '乙'] }]
+    })
+    submitTask(p, { id: 't-blocked', title: '跨工作间受阻', goal: '等待操作', progress: '请确认权限', phase: 'blocked' })
+    p.tasks[0].submittedAt = '2026-12-10T09:10:00.000Z'
+    p.tasks[0].updatedAt = '2026-12-10T09:12:00.000Z'
+    p.tasks[0].acceptance[0].submittedAt = '2026-12-10T09:15:00.000Z'
+    p.tasks[0].decisions[0].presentedAt = '2026-12-10T09:20:00.000Z'
+    p.tasks[1].submittedAt = '2026-12-10T08:05:00.000Z'
+    p.tasks[1].updatedAt = '2026-12-10T08:06:00.000Z'
+    a.projects.splice(0, a.projects.length, p)
+
+    const invite = await a.links.invite()
+    const peerId = (await b.links.join(invite.invitation!.code)).peers[0].id
+    await a.links.share({ id: peerId, revision: (await a.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
+    await b.links.refresh()
+
+    const receivedTasks = (await b.links.snapshot()).peers[0].report!.projects[0].feedback!.tasks
+    const remoteReview = receivedTasks.find(t => t.id === 't-review')!
+    const remoteBlocked = receivedTasks.find(t => t.id === 't-blocked')!
+    assert.equal(remoteReview.submittedAt, '2026-12-10T09:10:00.000Z')
+    assert.equal(remoteReview.updatedAt, '2026-12-10T09:12:00.000Z')
+    assert.equal(remoteReview.acceptance[0].submittedAt, '2026-12-10T09:15:00.000Z')
+    assert.equal(remoteReview.decisions[0].presentedAt, '2026-12-10T09:20:00.000Z')
+    assert.equal(remoteBlocked.submittedAt, '2026-12-10T08:05:00.000Z')
+    assert.equal(remoteBlocked.updatedAt, '2026-12-10T08:06:00.000Z')
+
+    // Legacy peer omitting all optional timestamp fields on delegated tasks/items is 100% accepted.
+    const aPeer = (await a.links.snapshot()).peers[0]
+    const token = a.secrets.get(`workspace-link:${peerId}`)!
+    const baseReport = report([p], { scope: 'details', allProjects: true, projectIds: [], delegateFeedback: true }, aPeer.workspaceId, 'B')
+    const legacyReport = structuredClone(baseReport)
+    for (const task of legacyReport.projects[0].feedback!.tasks) {
+      delete task.submittedAt
+      delete task.updatedAt
+      for (const acc of task.acceptance) delete acc.submittedAt
+      for (const dec of task.decisions) delete dec.presentedAt
+    }
+    assert.equal(await post(invite.listening, '/sync', { id: peerId, report: legacyReport, exchange: { messages: [], received: [] } }, token), 200)
+    const legacyReceived = (await a.links.snapshot()).peers[0].report!.projects[0].feedback!.tasks[0]
+    assert.equal(legacyReceived.submittedAt, undefined)
+    assert.equal(legacyReceived.updatedAt, undefined)
+    assert.equal(legacyReceived.acceptance[0].submittedAt, undefined)
+    assert.equal(legacyReceived.decisions[0].presentedAt, undefined)
+
+    // Invalid timestamp strings are rejected with 400.
+    const invalidPayloads = [
+      (r: typeof baseReport) => { r.projects[0].feedback!.tasks[0].submittedAt = 'not-a-timestamp' },
+      (r: typeof baseReport) => { r.projects[0].feedback!.tasks[0].updatedAt = '' },
+      (r: typeof baseReport) => { r.projects[0].feedback!.tasks[0].decisions[0].presentedAt = '2026-13-99T99:99:99Z' },
+      (r: typeof baseReport) => { r.projects[0].feedback!.tasks[0].acceptance[0].submittedAt = 'x'.repeat(101) }
+    ]
+    for (const mutate of invalidPayloads) {
+      const bad = structuredClone(baseReport)
+      mutate(bad)
+      assert.equal(await post(invite.listening, '/sync', { id: peerId, report: bad, exchange: { messages: [], received: [] } }, token), 400)
+    }
+  } finally { a.links.stop(); b.links.stop() }
 })

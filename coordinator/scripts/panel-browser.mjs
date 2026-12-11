@@ -146,11 +146,12 @@ async function setup(options = {}, hub) {
     const registered = () => projects.filter(p => !window.fixture.removedProjects?.includes(p.ref.id));
     const attention = () => registered().flatMap(p => p.tasks.flatMap(t => {
       const base = { projectId: p.ref.id, taskId: t.id, title: t.title };
+      const withTime = at => (at ? { submittedAt: at } : {});
       return [
-        ...t.decisions.filter(d => t.phase !== 'paused' && d.answer === undefined).map(d => ({ ...base, kind: 'decision', itemId: d.id, summary: d.question, signature: JSON.stringify([d.question, d.options]), presentationRevision: d.presentationRevision })),
-        ...t.acceptance.filter(a => t.phase === 'ready' && a.status === 'pending').map(a => ({ ...base, kind: 'review', itemId: a.id, summary: a.title, itemRevision: a.revision, fingerprint: a.fingerprint })),
-        ...t.acceptance.filter(a => a.status === 'changes_requested').map(a => ({ ...base, kind: 'rework', itemId: a.id, summary: a.history.at(-1)?.note || a.title })),
-        ...(t.phase === 'blocked' && t.blockedStatus !== 'discarded' ? [{ ...base, kind:'blocked', itemId:t.id, summary:t.progress, itemRevision: t.blockedRevision ?? 0, replied:t.blockedStatus === 'replied' }] : []),
+        ...t.decisions.filter(d => t.phase !== 'paused' && d.answer === undefined).map(d => ({ ...base, kind: 'decision', itemId: d.id, summary: d.question, signature: JSON.stringify([d.question, d.options]), ...withTime(d.presentedAt || t.submittedAt || t.updatedAt || undefined), presentationRevision: d.presentationRevision })),
+        ...t.acceptance.filter(a => t.phase === 'ready' && a.status === 'pending').map(a => ({ ...base, kind: 'review', itemId: a.id, summary: a.title, itemRevision: a.revision, fingerprint: a.fingerprint, ...withTime(a.submittedAt || t.submittedAt || t.updatedAt || undefined) })),
+        ...t.acceptance.filter(a => a.status === 'changes_requested').map(a => ({ ...base, kind: 'rework', itemId: a.id, summary: a.history.at(-1)?.note || a.title, ...withTime(a.history.at(-1)?.at || a.submittedAt || t.updatedAt || undefined) })),
+        ...(t.phase === 'blocked' && t.blockedStatus !== 'discarded' ? [{ ...base, kind:'blocked', itemId:t.id, summary:t.progress, itemRevision: t.blockedRevision ?? 0, replied:t.blockedStatus === 'replied', ...withTime(t.submittedAt || t.updatedAt || undefined) }] : []),
       ];
     }));
     if (options.longInbox) {
@@ -3242,6 +3243,136 @@ try {
 
       const scrollTarget = width >= 620 ? currentLayer() : page.locator('.home-layer');
       assert.equal(await scrollTarget.evaluate(e => e.scrollWidth <= e.clientWidth), true);
+    });
+    await setup({ width, delegatedFeedback: true, feedbackDecisions: true, blocked: true });
+    await test(`attention list rows and detail cards display compact submittedAt with tooltip, no overflow, and legacy peer fallback at ${width}px`, async () => {
+      const year = new Date().getFullYear();
+      const pad = n => String(n).padStart(2, '0');
+      const localIso = (y, m, d, hh, mm) => new Date(y, m - 1, d, hh, mm, 0).toISOString();
+      const expectedSameYear = (m, d, hh, mm) => `${pad(m)}-${pad(d)} ${pad(hh)}:${pad(mm)}`;
+      const expectedCrossYear = (y, m, d, hh, mm) => `${y}-${pad(m)}-${pad(d)} ${pad(hh)}:${pad(mm)}`;
+      const tAccOld = localIso(year, 1, 15, 8, 5);
+      const tAccNew = localIso(year, 1, 16, 14, 30);
+      const tDecPlain = localIso(year - 1, 11, 2, 9, 45);
+      const tDecComic = localIso(year, 1, 17, 16, 20);
+      const tBlocked = localIso(year, 1, 18, 11, 15);
+      const tRemoteAcc = localIso(year, 1, 19, 13, 40);
+      const tRemoteDec = localIso(year, 1, 19, 15, 50);
+      const tRemoteBlocked = localIso(year, 1, 20, 7, 25);
+      await page.evaluate(({ tAccOld, tAccNew, tDecPlain, tDecComic, tBlocked, tRemoteAcc, tRemoteDec, tRemoteBlocked }) => {
+        const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII=';
+        fixture.live.agents = [];
+        fixture.emitAgents();
+        fixture.project.ref.name = '超长项目名称用于验证窄栏提交时间不被截断且无横向溢出';
+        const rev = fixture.project.tasks[0];
+        rev.updatedAt = tAccOld;
+        rev.acceptance[0].submittedAt = tAccOld;
+        rev.acceptance[1].submittedAt = tAccNew;
+        const decPlain = fixture.project.tasks.find(t => t.id === 'd1');
+        decPlain.decisions[0].presentedAt = tDecPlain;
+        fixture.project.tasks.push({
+          ...structuredClone(decPlain), id: 'd-comic', title: '漫画决定',
+          decisions: [{ id: 'dc-1', question: '带图决定问题', summaryImage: '/example/comics/dc.png', options: ['图甲', '图乙'], presentationRevision: 1, presentedAt: tDecComic, history: [] }]
+        });
+        fixture.previewFiles = { 'summary:decision:dc-1': { name: 'dc.png', type: 'image/png', data: png } };
+        const blk = fixture.project.tasks.find(t => t.id === 'blocked');
+        blk.submittedAt = tBlocked;
+
+        const peerUpProject = fixture.links.peers[0].report.projects[0];
+        peerUpProject.feedback.tasks[0].acceptance[0].submittedAt = tRemoteAcc;
+        peerUpProject.feedback.tasks[0].updatedAt = tAccOld;
+        peerUpProject.feedback.tasks[1].decisions[0].presentedAt = tRemoteDec;
+        peerUpProject.feedback.tasks.push({
+          id: 'remote-blk', title: '对方受阻任务', phase: 'blocked', blockedRevision: 1, progress: '等待对端授权',
+          submittedAt: tRemoteBlocked, decisions: [], acceptance: [], artifacts: []
+        });
+
+        // Legacy peer omitting all timestamp fields and project.updatedAt.
+        const peerDown = fixture.links.peers[1];
+        peerDown.name = '旧版工作间';
+        peerDown.report.projects = [{
+          id: 'legacy-p', name: '旧版项目', updatedAt: '', pending: 1, counts: { review: 1 }, activity: null,
+          tasks: [{ title: '旧版页面交付', phase: 'ready', state: 'review', decisions: [], acceptance: ['旧版成果'] }],
+          feedback: {
+            revision: 1,
+            tasks: [{
+              id: 'legacy-t', title: '旧版页面交付', phase: 'ready', decisions: [], artifacts: [],
+              acceptance: [{ id: 'legacy-a', title: '旧版成果', details: '旧版对端不含提交时间字段', artifactIds: [], revision: 1, status: 'pending', fingerprint: 'f'.repeat(64) }]
+            }]
+          }
+        }];
+        fixture.project.revision++;
+        fixture.emit();
+      }, { tAccOld, tAccNew, tDecPlain, tDecComic, tBlocked, tRemoteAcc, tRemoteDec, tRemoteBlocked });
+
+      if (width < 620) {
+        const moreBtn = rail().getByRole('button', { name: /^再看 / });
+        if (await moreBtn.count()) await moreBtn.click();
+      }
+      const assertRowTime = async (title, expectedText) => {
+        const btn = row(title);
+        await btn.waitFor();
+        assert.equal(await btn.getAttribute('aria-label'), title);
+        assert.equal((await btn.getAttribute('aria-description')).includes(expectedText), true);
+        const time = btn.locator('time.item-time');
+        assert.equal(await time.innerText(), expectedText);
+        assert.match(await time.getAttribute('title'), /^提交于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+        assert.equal(await time.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().height < 24), true);
+      };
+      await assertRowTime('页面交付', expectedSameYear(1, 16, 14, 30));
+      await assertRowTime('设计决定', expectedCrossYear(year - 1, 11, 2, 9, 45));
+      await assertRowTime('漫画决定', expectedSameYear(1, 17, 16, 20));
+      await assertRowTime('等待补建', expectedSameYear(1, 18, 11, 15));
+      await assertRowTime('对方页面交付', expectedSameYear(1, 19, 13, 40));
+      await assertRowTime('对方设计决定', expectedSameYear(1, 19, 15, 50));
+      await assertRowTime('对方受阻任务', expectedSameYear(1, 20, 7, 25));
+
+      // Legacy peer row has no time element and never shows "未知" or "Invalid Date".
+      const legacyBtn = row('旧版页面交付');
+      await legacyBtn.waitFor();
+      assert.equal(await legacyBtn.locator('time.item-time').count(), 0);
+      assert.doesNotMatch(await legacyBtn.innerText(), /未知|Invalid Date/);
+
+      // Check detail cards for local acceptance (individual times), plain decision, comic decision, blocked, remote, and legacy.
+      const detailArea = async () => (await page.locator('.wide-pane').count() ? currentLayer() : rail());
+      const revBody = await openReview('页面交付');
+      const revCard1 = revBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
+      const revCard2 = revBody.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a2', exact: true }) });
+      assert.equal(await revCard1.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 15, 8, 5)}`);
+      assert.equal(await revCard2.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 16, 14, 30)}`);
+      assert.match(await revCard2.locator('time.card-time').getAttribute('title'), /^提交于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+
+      await row('设计决定').click();
+      const decBody = await detailArea();
+      const decPlainCard = decBody.locator('.card').filter({ has: page.getByRole('heading', { name: '采用哪个方案？' }) });
+      await decPlainCard.waitFor();
+      assert.equal(await decPlainCard.locator('time.card-time').innerText(), `提交于 ${expectedCrossYear(year - 1, 11, 2, 9, 45)}`);
+
+      await row('漫画决定').click();
+      const decComicBody = await detailArea();
+      const decComicCard = decComicBody.locator('.card').filter({ has: page.getByRole('radio', { name: '图甲', exact: true }) });
+      await decComicCard.locator('.summary-image-wrap img.summary-image-img').waitFor();
+      assert.equal(await decComicCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 17, 16, 20)}`);
+
+      await row('等待补建').click();
+      const blkBody = await detailArea();
+      const blkCard = blkBody.locator('.card').filter({ has: page.getByRole('textbox', { name: '受阻备注' }) });
+      await blkCard.waitFor();
+      assert.equal(await blkCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 18, 11, 15)}`);
+
+      await row('对方受阻任务').click();
+      const remoteBlkBody = await detailArea();
+      const remoteBlkCard = remoteBlkBody.locator('.card').filter({ hasText: '等待对端授权' });
+      await remoteBlkCard.waitFor();
+      assert.equal(await remoteBlkCard.locator('time.card-time').innerText(), `提交于 ${expectedSameYear(1, 20, 7, 25)}`);
+
+      const legacyBody = await openReview('旧版页面交付');
+      const legacyCard = legacyBody.locator('.card').filter({ has: page.getByRole('heading', { name: '旧版成果', exact: true }) });
+      assert.equal(await legacyCard.locator('time.card-time').count(), 0);
+      assert.doesNotMatch(await legacyCard.innerText(), /未知|Invalid Date/);
+
+      assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+      if (width >= 620) assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
     });
   }
   }

@@ -12,7 +12,7 @@ export function feedbackFileUnavailable(report: { attachmentFeedback?: true; dec
 }
 
 export type Draft = FeedbackItem & { signature: string; title: string; superseded?: true }
-export type InboxRow = { id: string; title: string; projectId?: string; taskId?: string; kind: Attention['kind'] | 'agent'; count?: number; replied?: boolean; agent?: LiveAgent }
+export type InboxRow = { id: string; title: string; projectId?: string; taskId?: string; kind: Attention['kind'] | 'agent'; count?: number; replied?: boolean; submittedAt?: string; agent?: LiveAgent }
 export type Attempt = { signature: string; input?: DelegatedFeedback; keys?: string[]; rows?: InboxRow[]; reason?: string; rejected?: boolean; checkingUntil?: number; autoChecked?: boolean }
 export const feedbackFailure = (a?: Attempt) => a?.reason && JSON.stringify([a.input?.requestId ?? a.signature, !!a.rejected, a.rejected ? a.reason : ''])
 type Sheet = { entries: Record<string, Draft>; attempt?: Attempt; dismissed?: string; versions: Record<string, number>; floor: number }

@@ -164,7 +164,7 @@ export interface Workspace extends WorkspaceBinding {
 type TaskState = ReturnType<typeof taskState>
 export type Attention = {
   projectId: string; taskId: string
-  itemId: string; title: string; summary: string
+  itemId: string; title: string; summary: string; submittedAt?: string
 } & ({ kind: 'review'; itemRevision: number; fingerprint: string } |
   { kind: 'decision'; signature: string; presentationRevision?: number } |
   { kind: 'blocked'; itemRevision: number; replied?: boolean } | { kind: 'rework' })
@@ -196,13 +196,15 @@ export function attention(project: Project): Attention[] {
 }
 export function taskAttention(projectId: string, task: Task): Attention[] {
   const base = { projectId, taskId: task.id, title: task.title }
+  const withTime = (at?: string) => (at ? { submittedAt: at } : {})
   const items: Attention[] = task.decisions.filter(d => task.phase !== 'paused' && d.answer === undefined).map(d => ({ ...base, kind: 'decision',
     itemId: d.id, summary: d.question, signature: JSON.stringify([d.question, d.options]),
+    ...withTime(d.presentedAt || task.submittedAt || task.updatedAt || undefined),
     ...(d.presentationRevision !== undefined && { presentationRevision: d.presentationRevision }) }))
-  items.push(...task.acceptance.filter(a => a.status === 'pending' && task.phase === 'ready').map(a => ({ ...base, kind: 'review' as const, itemId: a.id, summary: a.title, itemRevision: a.revision, fingerprint: a.fingerprint })))
-  items.push(...task.acceptance.filter(a => a.status === 'changes_requested').map(a => ({ ...base, kind: 'rework' as const, itemId: a.id, summary: a.history.at(-1)?.note || a.title })))
+  items.push(...task.acceptance.filter(a => a.status === 'pending' && task.phase === 'ready').map(a => ({ ...base, kind: 'review' as const, itemId: a.id, summary: a.title, itemRevision: a.revision, fingerprint: a.fingerprint, ...withTime(a.submittedAt || task.submittedAt || task.updatedAt || undefined) })))
+  items.push(...task.acceptance.filter(a => a.status === 'changes_requested').map(a => ({ ...base, kind: 'rework' as const, itemId: a.id, summary: a.history.at(-1)?.note || a.title, ...withTime(a.history.at(-1)?.at || a.submittedAt || task.updatedAt || undefined) })))
   const version = blockedRevision(task)
-  if (version !== undefined) items.push({ ...base, kind: 'blocked', itemRevision: version, replied: task.blockedStatus === 'replied', itemId: task.id, summary: task.progress || task.goal })
+  if (version !== undefined) items.push({ ...base, kind: 'blocked', itemRevision: version, replied: task.blockedStatus === 'replied', itemId: task.id, summary: task.progress || task.goal, ...withTime(task.submittedAt || task.updatedAt || undefined) })
   return items.map(item => ({ ...item, summary: item.summary.replace(/\s+/g, ' ').slice(0, 300) }))
 }
 export function projectCounts(p: Project) {
@@ -219,7 +221,12 @@ export function groupedAttention(items: Attention[]) {
   const groups = new Map<string, Attention & { count: number }>()
   for (const item of items.filter(i => i.kind !== 'rework')) {
     const key = JSON.stringify([item.projectId, item.taskId, item.kind]), prior = groups.get(key)
-    if (prior) prior.count++
+    if (prior) {
+      prior.count++
+      const next = item.submittedAt ? Date.parse(item.submittedAt) : NaN
+      const prev = prior.submittedAt ? Date.parse(prior.submittedAt) : NaN
+      if (Number.isFinite(next) && (!Number.isFinite(prev) || next > prev)) prior.submittedAt = item.submittedAt
+    }
     else groups.set(key, { ...item, count: 1 })
   }
   const order = { decision: 0, blocked: 1, review: 3, rework: 4 }
