@@ -106,7 +106,7 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     const browserRef = { projectId: 'p1', taskId: review.id, artifactId: review.artifacts[0].id }
     assert.equal(await b.c.links.browserArtifact(id, browserRef), 'https://example.com/preview')
     assert.deepEqual(await b.worker.request('project.openArtifact', { connectionId: id, ...browserRef }), { opened: true })
-    assert.deepEqual(b.browsed.splice(0), [['id:bot-chat', 'https://example.com/preview'], ['id:local-wt', 'https://example.com/preview']])
+    assert.deepEqual(b.browsed.splice(0), [['id:bot-chat', 'https://example.com/preview'], ['folder:bot-chat', 'https://example.com/preview']])
     await assert.rejects(() => b.c.links.browserArtifact(id, { ...browserRef, projectId: 'p2' }), /未开放/)
     a.c.links.stop()
     const offline = (await b.c.links.refresh()).peers[0]
@@ -442,7 +442,7 @@ test('peer artifacts use authenticated loopback in both directions, retain owned
     const source = stream.source.bind(stream)
     let checks = 0
     stream.source = (...args: any[]) => {
-      if (++checks === 3) local.expired = true
+      if (++checks === 2) local.expired = true
       return source(...args)
     }
     local.version = 'expire-before-final-bytes'
@@ -553,10 +553,10 @@ test('cross-workspace project.openArtifact opens markdown, html, svg, json, pdf 
 
     const open = (artifactId: string) => localWorker.request('project.openArtifact', { connectionId: id, projectId: 'p1', taskId: task.id, artifactId })
 
-    // 1. Markdown renders safely to markdown-previews/*.html and opens in Orca browser tab (with Bot-chat fallback).
+    // 1. Markdown renders safely to markdown-previews/*.html and opens directly in current Bot chat folder window.
     assert.deepEqual(await open('doc'), { opened: true })
     const mdCalls = browsed.splice(0)
-    assert.deepEqual(mdCalls.map(([w]) => w), ['id:bot-chat', 'id:local-wt'])
+    assert.deepEqual(mdCalls.map(([w]) => w), ['id:bot-chat', 'folder:bot-chat'])
     const mdPreview = mdCalls[1][1]
     assert.equal(path.dirname(mdPreview), path.join(exportsDir, 'markdown-previews'))
     const renderedMd = await readFile(mdPreview, 'utf8')
@@ -571,7 +571,7 @@ test('cross-workspace project.openArtifact opens markdown, html, svg, json, pdf 
     ] as const) {
       assert.deepEqual(await open(artifactId), { opened: true })
       const opened = browsed.splice(0).at(-1)!
-      assert.equal(opened[0], 'id:local-wt')
+      assert.equal(opened[0], 'folder:bot-chat')
       assert.equal(path.extname(opened[1]).toLowerCase(), expectedExt)
       assert.ok((await readFile(opened[1], 'utf8')).includes(expectedContent))
     }
@@ -585,6 +585,130 @@ test('cross-workspace project.openArtifact opens markdown, html, svg, json, pdf 
   } finally {
     peerC.stop(); localC.stop()
     await peerWorker.deactivate(); await localWorker.deactivate()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('cross-workspace feedback and artifact pull read only the target project, never hold links.serial during applyFeedback, and retry dropped feedback without 20s stall', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agentboat-remote-perf-'))
+  const dir = path.join(root, 'peer-project')
+  await mkdir(dir, { recursive: true })
+  const mdFile = path.join(dir, 'fast.md')
+  await writeFile(mdFile, '# Fast\n')
+
+  const peerProject = sample().project!
+  peerProject.ref = { ...peerProject.ref, path: dir }
+  const task = peerProject.tasks[0], check = task.acceptance[0]
+  task.artifacts = [{ id: 'doc', label: '文档', version: 'v1', url: mdFile }]
+  check.artifactIds = ['doc']
+
+  // Seed 20 unrelated projects on the listener to verify single-project lookup never scans them.
+  const noiseRefs = Array.from({ length: 20 }, (_, i) => ({ ...refs[1], id: `noise-${i}`, repoId: `repo-noise-${i}`, path: path.join(root, `noise-${i}`) }))
+  const storage: Record<string, any> = { 'project:p1': peerProject as any }
+  for (const r of noiseRefs) storage[`project:${r.id}`] = fresh(r) as any
+
+  let noiseReads = 0, targetReads = 0
+  const peerHost = mockHost({ storage })
+  const dialerAHost = mockHost({}), dialerBHost = mockHost({})
+  let peerC!: ReturnType<typeof createCoordinator>, dialerA!: ReturnType<typeof createCoordinator>, dialerB!: ReturnType<typeof createCoordinator>
+  let dialerAStorage!: OrcaWorkerApi['storage']
+  const peerWorker = await mountWorker({ default: api => {
+    const origGet = api.storage.get.bind(api.storage)
+    const wrapped = { ...api, storage: { ...api.storage, get: async (k: string) => {
+      if (k.startsWith('project:noise-')) noiseReads++
+      if (k === 'project:p1') targetReads++
+      return origGet(k)
+    } } }
+    peerC = createCoordinator(wrapped, { projects: async () => [peerProject.ref, ...noiseRefs] }, undefined, path.join(root, 'peer-exports'), testFiles())
+  } }, { host: peerHost })
+  const workerA = await mountWorker({ default: api => { dialerAStorage = api.storage; dialerA = createCoordinator(api, { projects: async () => [] }, undefined, path.join(root, 'a-exports'), testFiles()) } }, { host: dialerAHost })
+  const workerB = await mountWorker({ default: api => { dialerB = createCoordinator(api, { projects: async () => [] }, undefined, path.join(root, 'b-exports'), testFiles()) } }, { host: dialerBHost })
+  try {
+    await peerC.links.rename({ revision: (await peerC.links.snapshot()).revision, name: 'Listener' })
+    await dialerA.links.rename({ revision: (await dialerA.links.snapshot()).revision, name: 'DialerA' })
+    await dialerB.links.rename({ revision: (await dialerB.links.snapshot()).revision, name: 'DialerB' })
+    await peerC.links.start(); await dialerA.links.start(); await dialerB.links.start()
+
+    const invA = await peerC.links.invite()
+    const idA = (await dialerA.links.join(invA.invitation!.code)).peers[0].id
+    await peerC.links.share({ id: idA, revision: (await peerC.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
+    const invB = await peerC.links.invite()
+    const idB = (await dialerB.links.join(invB.invitation!.code)).peers[0].id
+    await peerC.links.share({ id: idB, revision: (await peerC.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
+    await Promise.all([dialerA.links.refresh(), dialerB.links.refresh()])
+
+    // 1. Artifact pull reads zero unrelated projects and hits warm ProjectStore cache.
+    noiseReads = 0; targetReads = 0
+    const opened = await dialerA.links.openArtifact(idA, { projectId: 'p1', taskId: task.id, artifactId: 'doc' })
+    assert.equal(opened.method, 'direct')
+    assert.equal(noiseReads, 0)
+    assert.ok(targetReads <= 2, `expected <=2 target reads for 1KB direct pull, got ${targetReads}`)
+
+    // 2. While applyFeedback is blocked in-flight for DialerA, DialerB's snapshot/sync and listener snapshot are NOT blocked by links.serial().
+    let releaseApply!: () => void
+    const enteredApply = new Promise<void>(resolve => {
+      const origApply = (peerC.links as any).applyFeedback
+      ;(peerC.links as any).applyFeedback = async (...args: any[]) => {
+        resolve()
+        await new Promise<void>(r => { releaseApply = r })
+        ;(peerC.links as any).applyFeedback = origApply
+        return origApply(...args)
+      }
+    })
+    noiseReads = 0; targetReads = 0
+    const feedbackInput = { projectId: 'p1', revision: peerProject.revision, requestId: 'fast-fb-1',
+      items: [{ taskId: task.id, kind: 'acceptance' as const, itemId: check.id, itemRevision: check.revision, fingerprint: check.fingerprint, result: 'passed' as const }] }
+    const submitting = dialerA.links.submitFeedback(idA, feedbackInput)
+    await enteredApply
+    const snapDone = await Promise.race([
+      peerC.links.snapshot().then(() => true),
+      delay(500).then(() => false)
+    ])
+    assert.equal(snapDone, true, 'links.snapshot() must not block while applyFeedback is running')
+    releaseApply()
+    const reply = await submitting
+    assert.equal(reply.state, 'submitted')
+    assert.equal(noiseReads, 0, 'applyFeedback must not scan unrelated projects')
+
+    // 3. Dropped first feedbackOnly /sync retries idempotently instead of hanging 20s; double drop resolves uncertain fast.
+    const targetUrl = (await dialerA.links.snapshot()).peers[0].endpoint
+    let dropNext = 1, seenDrops = 0
+    const proxy = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', c => chunks.push(c))
+      req.on('end', () => {
+        const body = Buffer.concat(chunks)
+        if (req.url === '/sync' && body.includes('"feedbackOnly":true') && dropNext > 0) {
+          dropNext--; seenDrops++; req.socket?.destroy(); res.destroy(); return
+        }
+        const hop = http.request(targetUrl + req.url, { method: req.method, headers: req.headers }, up => {
+          res.writeHead(up.statusCode!, up.headers); up.pipe(res)
+        })
+        hop.on('error', () => res.destroy()); hop.end(body)
+      })
+    })
+    await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+    try {
+      const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`
+      const savedLinks = await dialerAStorage.get('workspace.links') as any
+      savedLinks.peers[0].endpoint = proxyUrl
+      await dialerAStorage.set('workspace.links', savedLinks)
+
+      const t0 = performance.now()
+      const recovered = await dialerA.links.submitFeedback(idA, feedbackInput)
+      assert.equal(recovered.state, 'submitted')
+      assert.equal(seenDrops, 1)
+      assert.ok(performance.now() - t0 < 2000, 'single dropped feedback sync should retry and recover immediately')
+
+      dropNext = 2
+      const t1 = performance.now()
+      const failed = await dialerA.links.submitFeedback(idA, { ...feedbackInput, requestId: 'double-drop' })
+      assert.equal(failed.state, 'uncertain')
+      assert.ok(performance.now() - t1 < 2000, 'double dropped feedback sync should fail fast instead of stalling 20s')
+    } finally { proxy.closeAllConnections(); proxy.close() }
+  } finally {
+    peerC.stop(); dialerA.stop(); dialerB.stop()
+    await peerWorker.deactivate(); await workerA.deactivate(); await workerB.deactivate()
     await rm(root, { recursive: true, force: true })
   }
 })

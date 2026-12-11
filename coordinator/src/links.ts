@@ -368,7 +368,7 @@ function connect(url: string, route: string, headers: http.OutgoingHttpHeaders, 
   return (u.protocol === 'https:' ? https : http).request(u, { method: 'POST', rejectUnauthorized: true, signal,
     ...(u.protocol === 'http:' && { agent: false, lookup: lookupHttpHost }), headers })
 }
-async function call(url: string, route: string, body: unknown, token = '', signal?: AbortSignal): Promise<any> {
+async function call(url: string, route: string, body: unknown, token = '', signal?: AbortSignal, timeoutMs = 5000): Promise<any> {
   const data = typeof body === 'string' ? body : JSON.stringify(body), bytes = Buffer.byteLength(data)
   if (bytes > LIMIT) fail('工作间上报过大，请减少开放的项目')
   return new Promise((resolve, reject) => {
@@ -378,7 +378,7 @@ async function call(url: string, route: string, body: unknown, token = '', signa
       if (res.statusCode !== 200) { res.resume(); reject(Object.assign(new Error(res.statusCode === 401 ? '连接已断开或凭据无效' : '对端未接受请求，请核对连接状态'), { status: res.statusCode })); return }
       void jsonBody(res).then(resolve, () => reject(new Error('对端未返回有效的工作间消息')))
     })
-    req.setTimeout(route === '/wait' ? waitTime + 5000 : 5000, () => req.destroy()); req.once('error', () => reject(new Error('无法连接对端，请核对地址和网络'))); req.end(data)
+    req.setTimeout(route === '/wait' ? waitTime + 5000 : timeoutMs, () => req.destroy()); req.once('error', () => reject(new Error('无法连接对端，请核对地址和网络'))); req.end(data)
   })
 }
 
@@ -408,13 +408,13 @@ export class WorkspaceLinks {
   private invitation?: { token: string; expires: number }
   private reportOrder = 0
   private incoming = new Map<string, { report: SharedReport; hash: string; receivedAt: string; order: number; offline?: boolean }>()
-  private feedbackPending = new Map<string, { request: DelegatedFeedback; attachmentData?: AttachmentData; sent: boolean; finish: (result: FeedbackReply) => void }>()
+  private feedbackPending = new Map<string, { request: DelegatedFeedback; attachmentData?: AttachmentData; sent: boolean; retried?: boolean; finish: (result: FeedbackReply) => void }>()
   private feedbackReplies = new Map<string, FeedbackReply>()
   private chain: Promise<unknown> = Promise.resolve()
   private syncing = new Map<string, { work: Promise<string | undefined>; version: string }>()
   private listening = ''
   private error = ''
-  constructor(private orca: Pick<OrcaWorkerApi, 'storage' | 'secrets'> & Partial<Pick<OrcaWorkerApi, 'log' | 'panels' | 'host'>>, private projects: () => Promise<Project[]>, private changed: () => void, private chooseHost = invitationHost, private enqueue?: (peer: Peer, messages: IncomingMessage[]) => Promise<void>, private activity?: () => Promise<LocalActivity>, files = new LinkFiles(), private checkCatalog?: () => Promise<unknown>, private applyFeedback?: (peer: Peer, input: DelegatedFeedback, attachmentData?: unknown) => Promise<string | undefined>) {
+  constructor(private orca: Pick<OrcaWorkerApi, 'storage' | 'secrets'> & Partial<Pick<OrcaWorkerApi, 'log' | 'panels' | 'host'>>, private projects: () => Promise<Project[]>, private changed: () => void, private chooseHost = invitationHost, private enqueue?: (peer: Peer, messages: IncomingMessage[]) => Promise<void>, private activity?: () => Promise<LocalActivity>, files = new LinkFiles(), private checkCatalog?: () => Promise<unknown>, private applyFeedback?: (peer: Peer, input: DelegatedFeedback, attachmentData?: unknown) => Promise<string | undefined>, private projectById?: (projectId: string) => Promise<Project | undefined>) {
     this.messages = new LinkMessages(files)
     this.artifacts = new LinkArtifacts(files, line => orca.log?.(line), progress => orca.panels?.post('workspace.artifactProgress', progress))
     this.stream = new ArtifactStream(this.artifacts, connect, async (peerId, ref) => {
@@ -723,7 +723,7 @@ export class WorkspaceLinks {
     return this.artifacts.files.artifactPath(link.id, link.workspaceId, file.key)
   }
   private async artifactSource(peer: Peer, ref: ArtifactRef) {
-    const project = (await this.projects()).find(p => p.ref.id === ref.projectId)
+    const project = this.projectById ? await this.projectById(ref.projectId) : (await this.projects()).find(p => p.ref.id === ref.projectId)
     if (!project || project.ref.hostId !== 'local' || !canDelegate(peer) || !isProjectShared(project, peer)) fail(reasonText('denied'))
     const task = project.tasks.find(t => t.id === ref.taskId)
     const directArtifact = task?.artifacts.find(a => a.id === ref.artifactId)
@@ -798,7 +798,7 @@ export class WorkspaceLinks {
       return { endpoint: p.endpoint, result }
     })
     if (endpoint) void this.sync(connectionId, undefined, true).then(() => {
-      if (this.unsentFeedback(connectionId)) return this.sync(connectionId)
+      if (this.unsentFeedback(connectionId)) return this.sync(connectionId, undefined, true)
     }).catch(() => {})
     return result
   }
@@ -1001,8 +1001,8 @@ export class WorkspaceLinks {
     await Promise.all(peers.map(p => this.sync(p.id)))
   }
   async refresh() { await this.refreshPeers(); return this.snapshot() }
-  private async packet(p: Peer, outgoing: SharedReport | undefined, receipts: Receipts, version?: string, reply?: FeedbackReply, feedbackOnly = false) {
-    const sending = this.unsentFeedback(p.id)
+  private async packet(p: Peer, outgoing: SharedReport | undefined, receipts: Receipts, version?: string, reply?: FeedbackReply, feedbackOnly = false, includeFeedback = true) {
+    const sending = includeFeedback ? this.unsentFeedback(p.id) : undefined
     const artifact = feedbackOnly ? undefined : await this.artifacts.packet(p.id, ref => this.artifactSource(p, ref))
     // Older receivers only process request. They must never record the text from an attachment request.
     const feedback = sending?.attachmentData ? { attachmentRequest: { request: sending.request, data: sending.attachmentData }, reply }
@@ -1046,14 +1046,15 @@ export class WorkspaceLinks {
     const running = this.syncing.get(key)
     if (running) {
       const synced = await running.work
-      if (feedbackOnly || running.version === this.version(connectionId) && (!expectedVersion || synced === expectedVersion)) return synced
+      if (feedbackOnly ? !this.unsentFeedback(connectionId) && !this.feedbackReplies.has(connectionId)
+        : running.version === this.version(connectionId) && (!expectedVersion || synced === expectedVersion)) return synced
       return this.sync(connectionId, signal, feedbackOnly, expectedVersion)
     }
     const work = (async () => {
       while (!signal?.aborted) {
         if (!feedbackOnly && this.feedbackReplies.has(connectionId)) void this.sync(connectionId, signal, true).catch(() => {})
         const result = await this.syncOne(connectionId, signal, feedbackOnly)
-        if (!result || !result.more && !(feedbackOnly && this.feedbackReplies.has(connectionId))) return result?.version
+        if (!result || !result.more && !(feedbackOnly && (this.feedbackReplies.has(connectionId) || this.unsentFeedback(connectionId)))) return result?.version
       }
     })()
     this.syncing.set(key, { work, version: this.version(connectionId) })
@@ -1070,17 +1071,30 @@ export class WorkspaceLinks {
       const packet = await this.serial(async () => {
         if ((await this.data()).revision !== d.revision || signal?.aborted || generation !== this.stopGeneration) return
         return feedbackOnly ? this.packet(p, undefined, noReceipts, undefined, this.feedbackReplies.get(p.id), true)
-          : this.packet(p, outgoing, this.receipts.get(p.id) ?? noReceipts)
+          : this.packet(p, outgoing, this.receipts.get(p.id) ?? noReceipts, undefined, undefined, false, false)
       })
       if (!packet) return
+      const sentRequestId = packet.feedback?.request?.requestId ?? packet.feedback?.attachmentRequest?.request.requestId
       const order = ++this.reportOrder
-      const result = await call(p.endpoint, '/sync', packet, token, signal)
+      let result: any
+      try {
+        result = await call(p.endpoint, '/sync', packet, token, signal, feedbackOnly || sentRequestId ? 12_000 : 5000)
+      } catch (e) {
+        if (sentRequestId && (e as { status?: number }).status !== 401) {
+          const pending = this.feedbackPending.get(connectionId)
+          if (pending?.request.requestId === sentRequestId) {
+            if (!pending.retried) { pending.sent = false; pending.retried = true }
+            else pending.finish({ requestId: pending.request.requestId, state: 'uncertain', reason: '连接超时或断开，请重试核对' })
+          }
+        }
+        throw e
+      }
       if (packet.report && !signal?.aborted && generation === this.stopGeneration) this.sentReportHash.set(p.id, reportHash(packet.report))
       const version = id(result.version)
       let reportChanged = false
-      const more = await this.serial(async () => {
+      const state = await this.serial(async () => {
         const now = await this.data(), current = now.peers.find(x => x.id === p.id)
-        if (!current || signal?.aborted || generation !== this.stopGeneration) return false
+        if (!current || signal?.aborted || generation !== this.stopGeneration) return
         const incoming = result.report !== undefined && order > (this.incoming.get(p.id)?.order ?? 0) ? received(result.report, current) : undefined
         const lightweight = result.feedbackOnly === true
         const { more, ...acknowledgements } = lightweight ? { ...noReceipts, more: false }
@@ -1091,13 +1105,17 @@ export class WorkspaceLinks {
         if (incoming) reportChanged = await this.recordIncoming(now, current, incoming, order)
         if (this.feedbackReplies.get(p.id) === packet.feedback?.reply) this.feedbackReplies.delete(p.id)
         this.artifacts.sent(p.id, packet.artifact)
-        const reply = await this.receiveFeedback(current, result.feedback)
-        if (signal?.aborted || generation !== this.stopGeneration) return false
-        if (reply) this.feedbackReplies.set(p.id, reply)
         const nextReceipt = hasReceipts(acknowledgements) && JSON.stringify(acknowledgements) !== JSON.stringify(this.exchangeReceipts(packet.exchange))
         const nextArtifact = await this.artifacts.receive(p.id, p.workspaceId, result.artifact)
         if (result.exchange.messages.length || result.feedback || result.artifact) this.activeCatalog()
-        return !!reply || !feedbackOnly && (lightweight || nextArtifact || more || nextReceipt && (this.running || !!acknowledgements.progress?.length))
+        return { current, lightweight, more, nextArtifact, nextReceipt, acknowledgements }
+      })
+      if (!state) return { version, more: false }
+      const reply = await this.receiveFeedback(state.current, result.feedback)
+      const more = await this.serial(async () => {
+        if (signal?.aborted || generation !== this.stopGeneration) return false
+        if (reply) this.feedbackReplies.set(p.id, reply)
+        return !!reply || !feedbackOnly && (state.lightweight || state.nextArtifact || state.more || state.nextReceipt && (this.running || !!state.acknowledgements.progress?.length))
       })
       if (result.feedbackOnly === true ? result.feedback : panelChanged(result, reportChanged)) this.changed()
       return { version, more }
@@ -1178,23 +1196,27 @@ export class WorkspaceLinks {
         const { more: _, ...acknowledgements } = lightweight ? { ...noReceipts, more: false }
           : await this.receiveMessages(incoming ? { ...p, name: incoming.name } : p, body.exchange)
         if (!lightweight) await this.artifacts.receive(p.id, p.workspaceId, body.artifact)
-        const feedback = await this.receiveFeedback(p, body.feedback)
         const reportChanged = incoming ? await this.recordIncoming(d, p, incoming) : false
         if (body.exchange?.messages?.length || body.feedback || body.artifact) this.activeCatalog()
         const version = this.version(p.id)
-        if (lightweight || this.unsentFeedback(p.id)) {
-          const response = await this.packet(p, undefined, noReceipts, version, feedback, true)
-          reply(200, response)
-          if (lightweight ? body.feedback : panelChanged(body, reportChanged)) this.changed()
-          return
-        }
-        return { p, d, acknowledgements, feedback, version, reportChanged }
+        return { lightweight, p, d, acknowledgements, version, reportChanged }
       })
       if (!sync) return
+      const feedback = await this.receiveFeedback(sync.p, body.feedback)
+      if (sync.lightweight || this.unsentFeedback(sync.p.id)) {
+        const sent = await this.serial(async () => {
+          if (!(await this.data()).peers.some(x => x.id === sync.p.id && x.state === 'active')) { reply(401, {}); return false }
+          const response = await this.packet(sync.p, undefined, noReceipts, this.version(sync.p.id), feedback, true)
+          reply(200, response)
+          return true
+        })
+        if (sent && (sync.lightweight ? body.feedback : panelChanged(body, sync.reportChanged))) this.changed()
+        return
+      }
       const outgoing = await this.localReport(sync.p, sync.d)
       await this.serial(async () => {
         if ((await this.data()).revision !== sync.d.revision) fail('工作间连接已更新')
-        const response = await this.packet(sync.p, outgoing, sync.acknowledgements, sync.version, sync.feedback)
+        const response = await this.packet(sync.p, outgoing, sync.acknowledgements, sync.version, feedback)
         const payload = JSON.stringify(response)
         if (Buffer.byteLength(payload) > LIMIT) fail('工作间上报过大')
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })

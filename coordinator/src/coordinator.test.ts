@@ -924,7 +924,7 @@ test('local artifact actions validate registered paths and archived tasks before
       active = undefined
       await assert.rejects(() => open('a5'), /无法跨工作区打开/)
       assert.deepEqual(await open('a1'), { opened: true })
-      assert.deepEqual(browsed.pop(), [ref.workspace, await realpath(path.join(docs, files[1]))])
+      assert.deepEqual(browsed.pop(), ['active', await realpath(path.join(docs, files[1]))])
       active = presentation
       await assert.rejects(() => open('a2'), /成果文件不存在或无法访问/)
       await assert.rejects(() => open('a0', refs[0].id), /请选择本项目的本机成果/)
@@ -1201,7 +1201,8 @@ test('openArtifact falls back from Bot chat or missing active workspace on selec
     ], acceptance: [] })
     const host = mockHost({ storage: { 'project:p2': p as any }, results: {
       'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Bot', branch: '', terminals: [] } : null,
-      'workspace.list': async () => ({ workspaces: listed, truncated: false })
+      'workspace.list': async () => ({ workspaces: listed, truncated: false }),
+      'workspace.open': { opened: true }
     } })
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
       projects: async () => [{ ...refs[0], workspace: otherWorkspace }, { ...ref, workspace: projectWorkspace }],
@@ -1215,35 +1216,45 @@ test('openArtifact falls back from Bot chat or missing active workspace on selec
       const open = (artifactId: string) => worker.request('project.openArtifact', { projectId: ref.id, taskId: deliverable.id, artifactId })
       const realHtml = await realpath(html)
 
-      // 1. Active is a Bot chat context returning selector_not_found -> falls back directly to owning project's worktree.
+      // 1. Bare Bot chat / folder workspaceId failing as id:<uuid> retries folder:<uuid> directly in the SAME window without switching workspaces.
       assert.deepEqual(await open('html'), { opened: true })
-      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', realHtml], ['id:proj-wt', realHtml]])
+      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', realHtml], ['folder:bot-chat-ctx', realHtml]])
+      assert.equal(host.callsOf('workspace.open').length, 0)
       assert.equal(host.callsOf('workspace.list').length, 0)
+
+      // 2. If folder:<uuid> also returns selector_not_found, tries Orca's native 'active' selector next (still in current window).
+      rejectTargets = new Set(['id:bot-chat-ctx', 'folder:bot-chat-ctx'])
       assert.deepEqual(await open('web'), { opened: true })
-      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', 'https://example.com/review'], ['id:proj-wt', 'https://example.com/review']])
+      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', 'https://example.com/review'], ['folder:bot-chat-ctx', 'https://example.com/review'], ['active', 'https://example.com/review']])
+      assert.equal(host.callsOf('workspace.open').length, 0)
+
+      // 3. Only if current window selectors all return selector_not_found, falls back to owning project worktree (never calling workspace.open).
+      rejectTargets = new Set(['id:bot-chat-ctx', 'folder:bot-chat-ctx', 'active'])
       assert.deepEqual(await open('md'), { opened: true })
       assert.equal(attempts.splice(0).at(-1)![0], 'id:proj-wt')
+      assert.equal(host.callsOf('workspace.open').length, 0)
 
-      // 2. Both active and owning project worktree return selector_not_found -> falls back to local worktree in workspace.list (preferring worktree over folder, skipping remote).
-      rejectTargets = new Set(['id:bot-chat-ctx', 'id:proj-wt'])
+      // 4. If owning project worktree also returns selector_not_found, falls back to local worktree in workspace.list (preferring worktree over folder, skipping remote).
+      rejectTargets = new Set(['id:bot-chat-ctx', 'folder:bot-chat-ctx', 'active', 'id:proj-wt'])
       listed = [
         { id: 'remote-wt', kind: 'worktree', name: 'Remote', path: '/remote', branch: 'main', hostId: 'ssh:box' },
         { id: 'local-folder', kind: 'folder', name: 'Folder', path: dir, branch: null, hostId: 'local' },
         { id: 'local-wt', kind: 'worktree', name: 'Local WT', path: dir, branch: 'main', hostId: 'local' }
       ]
       assert.deepEqual(await open('html'), { opened: true })
-      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx', 'id:proj-wt', 'id:local-wt'])
+      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx', 'folder:bot-chat-ctx', 'active', 'id:proj-wt', 'id:local-wt'])
+      assert.equal(host.callsOf('workspace.open').length, 0)
 
-      // 3. Non-selector_not_found errors stop immediately without trying other worktrees.
+      // 5. Non-selector_not_found errors stop immediately without trying other worktrees.
       hardError = 'Orca 未确认成果标签，请查看当前工作区的标签'
       await assert.rejects(() => open('html'), /Orca 未确认成果标签/)
       assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx'])
       hardError = ''
 
-      // 4. Missing active + empty project/list/catalog worktrees -> clear error.
-      active = undefined; projectWorkspace = ''; otherWorkspace = ''; listed = []
+      // 6. Missing active + rejected 'active' + empty project/list/catalog worktrees -> clear error.
+      active = undefined; projectWorkspace = ''; otherWorkspace = ''; listed = []; rejectTargets = new Set(['active'])
       await assert.rejects(() => open('html'), /当前没有可打开成果的工作区/)
-      assert.equal(attempts.length, 0)
+      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['active'])
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
 })

@@ -115,6 +115,7 @@ export class ArtifactStream {
     log('start')
     try {
       const source = await this.source(p.id, wanted)
+      let lastCheck = Date.now()
       log('authorized')
       stage = 'open_hash'
       const { input, metadata: file, verify: verifyFile } = await openArtifactStream(source.root, source.file, signal, { maxBytes: source.maxBytes, imageOnly: source.imageOnly })
@@ -129,7 +130,7 @@ export class ArtifactStream {
           if (current.file !== source.file || current.root !== source.root || current.version !== source.version) fail(reasonText('changed'))
         }
         async function* bytes() {
-          let lastCheck = Date.now(), sent = 0
+          let sent = 0
           if (length) {
             for await (const chunk of input.createReadStream({ start: 0, end: length - 1, autoClose: false, signal })) {
               signal.throwIfAborted()
@@ -140,7 +141,7 @@ export class ArtifactStream {
             if (sent !== length) fail(reasonText('changed'))
           }
         }
-        await verify()
+        if (cached || Date.now() - lastCheck >= 250) { await verify(); lastCheck = Date.now() }
         stage = 'stream'
         await transmit({ headers: { [metadataHeader]: Buffer.from(JSON.stringify({ file, version: source.version })).toString('base64url'),
           'content-length': length }, body: bytes() }, signal)

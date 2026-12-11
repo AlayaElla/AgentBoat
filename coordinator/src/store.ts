@@ -347,6 +347,10 @@ function keepCurrentProject(p: Project) {
 
 export class ProjectStore {
   private chain: Promise<unknown> = Promise.resolve()
+  private projects = new Map<string, Project>()
+  private projectsLoaded = false
+  private loadingAll?: Promise<void>
+  private projectGen = new Map<string, number>()
   readonly archive: ProjectArchive
   constructor(private storage: Pick<StorageApi, 'get' | 'set' | 'keys' | 'delete'>,
     private exportDirectory = path.join(pluginDataPath(), 'exports'),
@@ -354,7 +358,7 @@ export class ProjectStore {
     private retireFeedbackFile?: (attachment: SavedAttachment) => Promise<void>) { this.archive = new ProjectArchive(exportDirectory) }
   async remove(id: string, expected: number, absent: () => Promise<void>): Promise<string> {
     return this.serial(async () => {
-      const project = await this.get(id)
+      const project = await this.readFresh(id)
       if (project.revision !== expected) fail('项目已更新，请刷新后再删除')
       await mkdir(this.exportDirectory, { recursive: true })
       // The filename never contains input; an exclusive, flushed export must succeed before deletion.
@@ -363,6 +367,8 @@ export class ProjectStore {
       await writeFile(exportPath, JSON.stringify({ ...project, events }, null, 2) + '\n', { flag: 'wx', flush: true })
       await absent()
       await this.storage.delete(`project:${id}`)
+      this.projectGen.set(id, (this.projectGen.get(id) ?? 0) + 1)
+      this.projects.delete(id)
       for (const event of project.events) if (event.textRef) await this.archive.retireSource(project, event).catch(() => {})
       await this.updateRoles?.()
       return exportPath
@@ -471,22 +477,49 @@ export class ProjectStore {
       return w
     })
   }
-  async get(id: string): Promise<Project> {
+  private async readFresh(id: string): Promise<Project> {
+    const gen = this.projectGen.get(id) ?? 0
     const value = await this.storage.get(`project:${id}`)
     if (!value) fail('项目尚未绑定，请先在项目列表选择项目')
     const project = structuredClone(object(value)) as Project
     if (project.version !== 1 || !Array.isArray(project.tasks) || project.ref?.id !== id) fail('项目记录格式不兼容，请保留数据并检查插件版本')
+    if ((this.projectGen.get(id) ?? 0) === gen) this.projects.set(id, structuredClone(project))
     return project
   }
+  async get(id: string): Promise<Project> {
+    const cached = this.projects.get(id)
+    if (cached) return structuredClone(cached)
+    return this.readFresh(id)
+  }
   async all(): Promise<Project[]> {
-    return Promise.all((await this.storage.keys()).filter(key => key.startsWith('project:')).map(key => this.get(key.slice(8))))
+    if (!this.projectsLoaded) {
+      this.loadingAll ??= (async () => {
+        const keys = (await this.storage.keys()).filter(key => key.startsWith('project:'))
+        await Promise.all(keys.map(async key => {
+          const id = key.slice(8)
+          if (!this.projects.has(id)) {
+            const gen = this.projectGen.get(id) ?? 0
+            try { await this.get(id) } catch (e) {
+              if ((this.projectGen.get(id) ?? 0) === gen) throw e
+            }
+          }
+        }))
+        this.projectsLoaded = true
+      })().finally(() => { this.loadingAll = undefined })
+      await this.loadingAll
+    }
+    return [...this.projects.values()].map(p => structuredClone(p))
   }
   async register(ref: ProjectRef): Promise<Project> {
     return this.serial(async () => {
+      const cached = this.projects.get(ref.id)
+      if (cached) return structuredClone(cached)
       const existing = await this.storage.get(`project:${ref.id}`)
       if (existing) return this.get(ref.id)
       const project = fresh(ref)
       await this.storage.set(`project:${ref.id}`, project as any)
+      this.projectGen.set(ref.id, (this.projectGen.get(ref.id) ?? 0) + 1)
+      this.projects.set(ref.id, structuredClone(project))
       return project
     })
   }
@@ -499,7 +532,7 @@ export class ProjectStore {
     request?: { id: string; input: unknown; authorize?: (project: Project) => void; submission?: import('./model').TaskSubmission },
     options: { deliveryOnly?: boolean; reserveNativeReceipt?: boolean } = {}): Promise<Project> {
     return this.serial(async () => {
-      const project = await this.get(id)
+      const project = await this.readFresh(id)
       request?.authorize?.(project)
       const hash = request && fingerprint(request.input)
       const prior = request && project.requests.find(x => x.id === request.id)
@@ -563,8 +596,14 @@ export class ProjectStore {
       }
       // A persisted reference only becomes visible after its source file is written.
       const key = `project:${id}`
-      try { await this.storage.set(key, project as any) }
+      try {
+        await this.storage.set(key, project as any)
+        this.projectGen.set(id, (this.projectGen.get(id) ?? 0) + 1)
+        this.projects.set(id, structuredClone(project))
+      }
       catch (error) {
+        this.projectGen.set(id, (this.projectGen.get(id) ?? 0) + 1)
+        this.projects.delete(id)
         if (sources.length) {
           // A lost acknowledgement can follow a successful commit.
           const saved = await this.storage.get(key).catch(() => undefined) as Project | undefined

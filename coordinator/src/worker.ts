@@ -314,16 +314,14 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const sample = await refreshAgents()
     return { workspace: await main.read(sample), live: sample }
   }, linkFiles, readCatalog, async (peer, input, attachmentData) => {
-    const { list, error } = await availableProjectRecords()
-    if (error) fail(error)
-    const ref = list.find(p => p.ref.id === input.projectId)
+    const ref = await availableProjectRecord(input.projectId)
     if (!ref || !isProjectShared(ref, peer)) fail('项目未开放或已隐藏')
     const source = `主人在工作间 ${peer.name.replace(/\s+/g, ' ')} 提交`
     const project = await recordFeedback(input, revision(input.revision), { source, connectionId: peer.id, attachmentData, authorize: p => {
       if (!isProjectShared(p, peer)) fail('项目未开放或已隐藏')
     } })
     return project.requests.find(r => r.id === `link-feedback:${fingerprint([peer.id, input.requestId])}`)?.fingerprint
-  })
+  }, availableProjectRecord)
   orca.panels.handle('workspace.links', async input => {
     switch (input.operation) {
       case 'read': return links.snapshot(true)
@@ -404,6 +402,19 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   async function availableProjects() {
     const [{ refs, error }, workspace] = await Promise.all([readCatalog(), store.workspace()])
     return { refs: projectRefs(refs ?? (await store.all()).map(p => p.ref), workspace), error }
+  }
+  async function availableProjectRecord(id: string): Promise<Project | undefined> {
+    const { refs, error } = await availableProjects()
+    if (error) fail(error)
+    const ref = refs.find(r => r.id === id)
+    if (!ref) return undefined
+    try {
+      const saved = await store.get(id)
+      return { ...saved, ref }
+    } catch (e) {
+      if ((e as { code?: string })?.code === 'invalid_request' && e instanceof Error && e.message.includes('项目尚未绑定')) return fresh(ref)
+      throw e
+    }
   }
   async function availableProjectRecords() {
     const [{ refs, error }, saved] = await Promise.all([availableProjects(), store.all()])
@@ -1483,7 +1494,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   async function browseArtifactPage(source: string, active?: string, preferred?: string) {
     const tried = new Set<string>()
     const tryTarget = async (raw?: string) => {
-      const target = workspaceSelector(raw)
+      const target = raw === 'active' ? 'active' : workspaceSelector(raw)
       if (!target || tried.has(target)) return false
       tried.add(target)
       try {
@@ -1495,6 +1506,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       }
     }
     if (await tryTarget(active)) return
+    if (active && !/^(?:id:|identity:|folder:)/.test(active) && await tryTarget(`folder:${active}`)) return
+    if (await tryTarget('active')) return
     if (await tryTarget(preferred)) return
     const listed = await orca.host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
     const locals = (listed?.workspaces ?? []).filter(w => (w.hostId ?? 'local') === 'local')
