@@ -1697,7 +1697,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
             const at = Date.parse(e.receivedAt)
             sourceTimes.set(e.id, at)
             // Unlinked sources must still be queued or appear as unread mail for this Run.
-            if (e.nativeMail?.runId === r.runId && !e.nativeMail.messageId || e.taskId && (submitted.get(e.taskId) ?? Infinity) < at)
+            if (!e.taskId && e.nativeMail?.runId === r.runId && !e.nativeMail.messageId || e.taskId && (submitted.get(e.taskId) ?? Infinity) < at)
               pending.push({ at, title: e.text.slice(0, 120) })
           }
         }

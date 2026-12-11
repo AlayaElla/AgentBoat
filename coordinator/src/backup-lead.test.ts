@@ -586,7 +586,19 @@ test('原生收件不明来源只探测原 Run，已核实来源依赖未读收�
     await c.refreshQuestions(); await poll(); await poll()
     assert.deepEqual(env.controls.map(m => m.handle), [primary.handle])
     assert.equal((await c.store.get(p.ref.id)).deliveries.some(d => d.id === 'native-unknown'), false)
-    await c.store.mutate(p.ref.id, undefined, row => { row.events[0].nativeMail!.messageId = 'msg_verified'; row.backup!.phase = 'standby' })
+    await c.store.mutate(p.ref.id, undefined, row => {
+      submitTask(row, { id: 'claimed-native', title: '认领原话', goal: '目标', phase: 'working', sourceIds: ['native-unknown'] })
+      row.events[0].taskId = 'claimed-native'
+      row.backup!.phase = 'standby'
+    })
+    env.controls.length = 0
+    await c.refreshQuestions(); await poll()
+    assert.equal(env.controls.length, 0)
+    await c.store.mutate(p.ref.id, undefined, row => {
+      delete row.events[0].taskId
+      row.events[0].nativeMail!.messageId = 'msg_verified'
+      row.backup!.phase = 'standby'
+    })
     env.controls.length = 0
     await c.refreshQuestions(); await poll()
     assert.equal(env.controls.length, 0)
