@@ -1586,19 +1586,17 @@ test('worker-user event id stays pinned in project.requests beyond 64 lightweigh
       assert.ok(saved.requests.some(r => r.id === workerEventId), 'worker-user request receipt must be pinned')
       assert.equal(saved.requests.filter(r => r.id.startsWith('light-')).length, 64)
 
-      // B-M3: implicitly removed superseded draft entry discards its staged attachment on disk.
+      // Removing a draft entry discards its staged attachment on disk.
       const a = p.tasks[0].acceptance[0]
-      const bytes = Buffer.from('superseded-staged-attachment')
+      const bytes = Buffer.from('staged-draft-attachment')
       const file = { id: randomUUID(), name: 'stale-draft.txt', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
       const target = { projectId: 'p1', taskId: deliverable.id, itemId: a.id, itemRevision: a.revision, fingerprint: a.fingerprint }
       await worker.request('panel.feedbackFile', { ...target, file, offset: 0, data: bytes.toString('base64') })
       const key = JSON.stringify([deliverable.id, 'acceptance', a.id])
       await worker.request('panel.feedbackState', { change: { projectId: 'p1',
-        items: [{ key, version: 0, value: { taskId: deliverable.id, kind: 'acceptance', itemId: a.id, itemRevision: a.revision, fingerprint: a.fingerprint, signature: a.fingerprint, title: a.title, result: 'changes_requested', note: '旧草稿', attachments: [file], superseded: true } }],
-        attempt: { version: 0, value: { signature: 'sig', reason: 'retry' } } } })
+        items: [{ key, version: 0, value: { taskId: deliverable.id, kind: 'acceptance', itemId: a.id, itemRevision: a.revision, fingerprint: a.fingerprint, signature: a.fingerprint, title: a.title, result: 'changes_requested', note: '旧草稿', attachments: [file] } }] } })
       assert.deepEqual(await files.stagedFeedback(target, file), bytes)
-      // Clearing attempt triggers implicit deletion of superseded entries in applyDelta with items: [].
-      await worker.request('panel.feedbackState', { change: { projectId: 'p1', items: [], attempt: { version: 1, value: null } } })
+      await worker.request('panel.feedbackState', { change: { projectId: 'p1', items: [{ key, version: 1, value: null }] } })
       await assert.rejects(() => files.stagedFeedback(target, file), /找不到|ENOENT/)
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(dir, { recursive: true, force: true }) }
