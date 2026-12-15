@@ -7,7 +7,8 @@ import { pluginDataPath } from '../scripts/orca-cli.mjs'
 import { artifactUrl, fail, fingerprint, object } from './store'
 import { feedbackFileBytes, feedbackFileCount, feedbackPartBytes, type FeedbackAttachment, type FeedbackTarget } from './feedback-drafts'
 
-export const maxLinkFileBytes = feedbackFileBytes, maxLinkFiles = feedbackFileCount
+// Ordinary messages and streamed artifacts retain their own 25 MiB limit.
+export const maxLinkFileBytes = 25 * 1024 ** 2, maxLinkFiles = feedbackFileCount
 export const maxPreviewImageBytes = 10 * 1024 ** 2, previewImageChunkBytes = 256 * 1024
 export const previewImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml'])
 const maxOutgoingFiles = 100 * 1024 ** 2, maxReceivedFiles = 1024 ** 3
@@ -58,12 +59,12 @@ export function safeFiles(files: LinkFile[]) {
   return files.map((f, i) => ({ ...f, name: names[i], type: fileType(names[i]) }))
 }
 
-export function wireFiles(raw: unknown): LinkFile[] | undefined {
+export function wireFiles(raw: unknown, maxBytes = maxLinkFileBytes): LinkFile[] | undefined {
   if (raw === undefined) return
   if (!Array.isArray(raw) || !raw.length || raw.length > maxLinkFiles) fail('工作间附件列表不正确')
   return raw.map(value => {
     const f = object(value)
-    if (typeof f.name !== 'string' || !f.name || f.name.length > 240 || !Number.isSafeInteger(f.size) || f.size < 0 || f.size > maxLinkFileBytes ||
+    if (typeof f.name !== 'string' || !f.name || f.name.length > 240 || !Number.isSafeInteger(f.size) || f.size < 0 || f.size > maxBytes ||
       typeof f.sha256 !== 'string' || !hashPattern.test(f.sha256)) fail('工作间附件规格不正确')
     return { name: f.name as string, size: f.size as number, sha256: f.sha256 as string, type: fileType(f.name) }
   })
@@ -73,7 +74,8 @@ export function feedbackAttachment(raw: unknown): FeedbackAttachment {
   const value = object(raw), { id, name, size, sha256 } = value
   if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
       typeof name !== 'string' || !name.trim() || name.length > 240 || /[/\\\u0000-\u001f\u007f]/.test(name)) fail('附件名称或编号不正确')
-  wireFiles([value])
+  if (size > feedbackFileBytes) fail(`单个反馈附件最多 ${feedbackFileBytes / 1024 ** 2} MiB`)
+  wireFiles([value], feedbackFileBytes)
   return { id, name, size, sha256 }
 }
 
@@ -170,7 +172,7 @@ export async function readContainedImagePreview(root: string, file: string, offs
 }
 
 export async function readContainedArtifact(root: string, file: string, limit: number) {
-  const { input, size } = await openContained(root, file, true)
+  const { input, size } = await openContained(root, file, true, Math.max(maxLinkFileBytes, limit))
   try {
     if (size > limit) fail('成果预览超过大小限制')
     const data = Buffer.alloc(size)
@@ -301,7 +303,7 @@ export class LinkFiles {
       return { path: dest, name }
     }
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) fail('附件读取位置不正确')
-    const { input, size } = await openContained(root, dest, true)
+    const { input, size } = await openContained(root, dest, true, feedbackFileBytes)
     try {
       if (size !== file.size) fail(`附件「${file.name}」不完整，请检查工作间备份`)
       return { data: (await readChunk(input, size, 0, offset)).data }

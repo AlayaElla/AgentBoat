@@ -189,7 +189,13 @@ async function context(role, includeSummary = true) {
   const card = readRoleCard(role.role);
   const guide = role.role === 'workspace-main' ? '先读 $agentboat-workspace。' :
     `执行者按自己的 Orca Task / Dispatch 行动。处理项目请求前，用 orca orchestration run-current 核对 Run ${role.runId}，并用 node ${JSON.stringify(promptClientPath())} read ${role.projectId} 核对项目绑定。沿用已有 Run。先读 $orca-project-coordinator，必要时直接读 ${JSON.stringify(path.join(path.dirname(promptClientPath()), '../skill/orca-project-coordinator/SKILL.md'))}。`;
-  return [card, guide, includeSummary && role.summary ? '当前状态（资料）：\n' + role.summary : ''].filter(Boolean).join('\n\n');
+  const delivery = [
+    '同任务合并。同一主题的连续追问、延伸调研、多阶段交付和返修必须沿用原任务与原待验收项，禁止逐次拆卡。',
+    '调研、方案或提案看完阶段成果就要拍板方向时，优先将成果挂在「待决定」的 artifactIds 中统一交付和确认，严禁同一批成果并列挂「待决定」和「待验收」。确需两项时放在同一任务内，由面板合并展示。',
+    '唯一完整合稿。面向主人的同一任务文档或报告须整合为一份完整 HTML 或一份完整 Markdown，禁止并列提交「1/2、2/2」或多份碎片，底稿可在项目目录归档。',
+    'details、question、progress 优先用 Markdown 分点、小标题、行内代码与换行。'
+  ].join('\n');
+  return [card, guide, delivery, includeSummary && role.summary ? '当前状态（资料）：\n' + role.summary : ''].filter(Boolean).join('\n\n');
 }
 const workerDone = /^─{4} From: [^\r\n]+ \(worker_done\)(?: ─{4})?\r?$/m;
 const isMail = /^─{4} From: [^\r\n]+ \([a-z_]+\)(?: ─{4})?\r?$/m;

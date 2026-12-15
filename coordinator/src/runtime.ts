@@ -10,7 +10,7 @@ import os from 'node:os'
 import { pathToFileURL } from 'node:url'
 import type { AgentSession, Delivery, InstalledAgent, ProjectRef } from './model'
 import { artifactUrl, fail, projectKey, text } from './store'
-import { readAgents, type AgentsSnapshot } from './agents'
+import { readAgents, sessionTitle, type AgentsSnapshot } from './agents'
 import type { Project } from './model'
 import type { HostApi } from 'orca/host'
 import { agentFlags, launchReceipt, validAgentId, type AgentLaunch } from '../../workspace/agent-launch.mjs'
@@ -46,6 +46,27 @@ export async function projectArtifactLocation(host: HostApi<'worker'> | undefine
   }
 }
 const execute = promisify(execFile)
+export async function openArtifactExternally(source: string, platform = process.platform,
+  run: (command: string, args: string[], options: ExecFileOptions) => Promise<unknown> = execute) {
+  const windows = platform === 'win32'
+  const paths = windows ? path.win32 : path.posix
+  const web = /^https?:\/\//i.test(source)
+  if (!web && (!paths.isAbsolute(source) || /^[\\/]{2}/.test(source) || /["\0\r\n]/.test(source) ||
+    windows && !/^[a-z]:[\\/][^:]+$/i.test(source) ||
+    !/^\.(?:html?|pdf|jpe?g|png|gif|webp|svg|avif|bmp|ico)$/i.test(paths.extname(source))))
+    fail('此格式不能在系统中直接打开，请打开所在文件夹')
+  const target = web ? new URL(source).href : source
+  if (!windows) {
+    await run(platform === 'darwin' ? '/usr/bin/open' : 'xdg-open', [target], { shell: false })
+    return
+  }
+  const explorer = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe')
+  try {
+    await run(explorer, [`"${target}"`], { shell: false, windowsVerbatimArguments: true })
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code !== 1) throw e
+  }
+}
 export async function revealArtifact(file: string, directory: boolean, platform = process.platform,
   run: (command: string, args: string[], options: ExecFileOptions) => Promise<unknown> = execute) {
   try {
@@ -85,6 +106,7 @@ export interface CoordinatorRuntime {
   launchMain(workspace: string, agent: string, prompt: string, options?: Omit<AgentLaunch, 'agent'>): Promise<string>
   openOverview(): Promise<void>
   openArtifactPage(workspace: string, file: string): Promise<void>
+  openArtifactExternally?(source: string): Promise<void>
   revealArtifact(file: string, directory: boolean): Promise<void>
   removeProject(ref: ProjectRef, host: HostApi<'worker'>): Promise<void>
   agents(projects: Project[], host: HostApi<'worker'>, main?: AgentSession, targets?: Promise<TargetInventory | undefined>): Promise<AgentsSnapshot>
@@ -174,6 +196,7 @@ export class OrcaRuntime implements CoordinatorRuntime {
     }
     if (!result?.browserPageId) fail('Orca 未确认成果标签，请查看当前工作区的标签')
   }
+  openArtifactExternally(source: string) { return openArtifactExternally(source) }
   revealArtifact(file: string, directory: boolean) { return revealArtifact(file, directory) }
   bots = new LocalBots(args => this.call(args, readTimeout))
   async botMail(target: string, subject: string, body: string, type: 'handoff' | 'status', home?: string) {
@@ -291,7 +314,8 @@ export class OrcaRuntime implements CoordinatorRuntime {
   }
   async openOverview() { await this.call(['plugin', 'open', pluginKey, '--panel', 'project-coordinator']) }
   async agents(projects: Project[], host: HostApi<'worker'>, main?: AgentSession, targets?: Promise<TargetInventory | undefined>) {
-    return readAgents(host, args => this.list(args, readTimeout, args[0] !== 'orchestration'), projects, main, targets)
+    const inventory = targets ?? (projects.some(p => !p.hidden) ? this.targets('display').catch(() => undefined) : undefined)
+    return readAgents(host, args => this.list(args, readTimeout, args[0] !== 'orchestration'), projects, main, inventory)
   }
   private async runInbox(runId: string, coordinatorOnly = false) {
     // shortcut: Orca inbox has no pagination; scan the newest bounded window.
@@ -448,9 +472,12 @@ export function mainTargets(rows: any[], terminals: any[]): TargetInventory {
       // The worktree row preserves identity when the terminal list misses it. Only the matching terminal can establish liveness.
       const live = match ? a.subagentObservation : t?.handle !== handle ? undefined :
         t.connected === true && t.writable === true && !t.orphaned ? 'live' : t.connected === false ? 'exited' : undefined
-      sessions.push({ handle, title: a.conversationName || a.displayName || t?.paneTitle || t?.title || '', workspace, workspaceName: name, path: w.path,
+      const agent = a.agentType || t?.agentType || t?.agentIdentity || ''
+      const title = sessionTitle(agent, a.task?.title, a.taskTitle, a.conversationName, a.displayName, a.paneTitle, a.title,
+        t?.taskTitle, t?.conversationName, t?.displayName, t?.paneTitle, t?.title)
+      sessions.push({ handle, title: title || '', workspace, workspaceName: name, path: w.path,
         ...(a.state ? { state: a.state, ...(Number.isFinite(a.stateStartedAt) && { stateStartedAt: a.stateStartedAt }) } : {}),
-        agent: a.agentType || t?.agentType || '', online: live === 'live' ? 'online' : live === 'exited' ? 'offline' : 'unknown' })
+        agent, online: live === 'live' ? 'online' : live === 'exited' ? 'offline' : 'unknown' })
     }
   }
   return { sessions, workspaces, unidentifiedTerminalWorkspaces: [...unidentifiedTerminalWorkspaces],

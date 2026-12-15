@@ -1083,7 +1083,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         if (ids.has(file.id)) fail('同一次提交不能重复使用附件编号')
         ids.add(file.id)
         size += file.size
-        if (size > limit) fail(`本次反馈的附件总计最多 ${limit === delegatedFeedbackFileBytes ? '96 KiB（跨工作间）' : '100 MiB'}`)
+        if (size > limit) fail(`${limit === delegatedFeedbackFileBytes ? '跨工作间' : '本次'}反馈的附件总计最多 ${limit / 1024 ** 2} MiB`)
         files.push({ target, file })
       }
     }
@@ -1109,7 +1109,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         const peer = (await links.snapshot(true)).peers.find(p => p.id === peerId && p.status === 'connected')
         const feedback = peer?.report?.projects.find(p => p.id === id)?.feedback
         if (!feedback) fail('对方未开放此项目的反馈提交')
-        if (file.size > delegatedFeedbackFileBytes) fail('跨工作间附件总计最多 96 KiB')
+        if (file.size > delegatedFeedbackFileBytes) fail(`跨工作间附件总计最多 ${delegatedFeedbackFileBytes / 1024 ** 2} MiB`)
         tasks = feedback.tasks
       } else {
         const p = await ensure(target.projectId)
@@ -1492,7 +1492,8 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     return { root, file, info }
   }
   const workspaceSelector = (value?: string) => !value ? '' : /^(?:id:|identity:|folder:)/.test(value) ? value : `id:${value}`
-  async function browseArtifactPage(source: string, active?: string, preferred?: string) {
+  async function browseArtifactPage(source: string, context?: { workspaceId?: string; hostId?: string | null } | null, preferred?: string) {
+    const active = context?.workspaceId
     const tried = new Set<string>()
     const tryTarget = async (raw?: string) => {
       const target = raw === 'active' ? 'active' : workspaceSelector(raw)
@@ -1506,11 +1507,19 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         throw e
       }
     }
-    if (await tryTarget(active)) return
+    const listed = await orca.host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
+    const matches = (listed?.workspaces ?? []).filter(w => active && w.id.replace(/^(?:id|folder):/, '') === active.replace(/^(?:id|folder):/, ''))
+    const remote = context?.hostId && context.hostId !== 'local' || matches.some(w => w.hostId && w.hostId !== 'local')
+    // Local selectors cannot disambiguate identical IDs across hosts. Never target a background Bot.
+    const ambiguous = remote && (active === 'active' || matches.some(w => (w.hostId ?? 'local') === 'local'))
+    if (!ambiguous && await tryTarget(active)) return
+    if (remote) {
+      if (!runtime.openArtifactExternally) fail('无法在本机打开成果')
+      return runtime.openArtifactExternally(source)
+    }
     if (active && !/^(?:id:|identity:|folder:)/.test(active) && await tryTarget(`folder:${active}`)) return
     if (await tryTarget('active')) return
     if (await tryTarget(preferred)) return
-    const listed = await orca.host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
     const locals = (listed?.workspaces ?? []).filter(w => (w.hostId ?? 'local') === 'local')
     locals.sort((a, b) => Number(a.kind !== 'worktree') - Number(b.kind !== 'worktree'))
     for (const w of locals) if (await tryTarget(w.id)) return
@@ -1520,15 +1529,16 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
   }
   const canBrowseArtifact = (name: string) => /^\.(?:html?|jpe?g|png|gif|webp|svg|avif|bmp|ico|pdf|txt|json|csv|log|xml|ya?ml|mp4|webm)$/i.test(path.extname(name))
   orca.panels.handle('project.openArtifact', async input => {
-    const { workspaceId: active } = await orca.host.call('workspace.readContext', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined) ?? {}
+    const context = await orca.host.call('workspace.readContext', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
+    const active = context?.workspaceId
     if (input.connectionId !== undefined) {
       const source = await links.browserArtifact(text(input.connectionId, '连接编号', 64), input)
       if (/^https?:\/\//i.test(source)) {
-        await browseArtifactPage(source, active)
+        await browseArtifactPage(source, context)
       } else if (isMarkdownArtifact(source)) {
-        await browseArtifactPage(await artifactMarkdownPage(path.dirname(source), source, exportDirectory), active)
+        await browseArtifactPage(await artifactMarkdownPage(path.dirname(source), source, exportDirectory), context)
       } else if (canBrowseArtifact(source)) {
-        await browseArtifactPage(source, active)
+        await browseArtifactPage(source, context)
       } else {
         await runtime.revealArtifact(source, false)
       }
@@ -1536,17 +1546,17 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     }
     const { root: directory, workspace, url } = await registeredArtifact(input)
     if (/^https?:\/\//i.test(url)) {
-      await browseArtifactPage(url, active, workspace)
+      await browseArtifactPage(url, context, workspace)
       return { opened: true }
     }
     const { root, file, info } = await localArtifact(directory, url)
     if (!info.isFile()) fail('成果文件不存在或无法访问')
     if (isMarkdownArtifact(url)) {
       if (!isMarkdownArtifact(file)) fail('成果实际文件类型与登记不符')
-      await browseArtifactPage(await artifactMarkdownPage(root, file, exportDirectory), active, workspace)
+      await browseArtifactPage(await artifactMarkdownPage(root, file, exportDirectory), context, workspace)
     } else if (canBrowseArtifact(url)) {
       if (!canBrowseArtifact(file) || kindFromFilename(url) !== kindFromFilename(file)) fail('成果实际文件类型与登记不符')
-      await browseArtifactPage(file, active, workspace)
+      await browseArtifactPage(file, context, workspace)
     } else {
       if (!active || !workspace || workspaceId(workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')
       await orca.host.call('editor.open', { workspaceId: workspaceId(active), path: path.relative(root, file).split(path.sep).join('/') }, { signal: AbortSignal.timeout(readTimeout) })

@@ -42,6 +42,10 @@
 ```
 
 - 新建任务必填 id、title、goal、phase。更新同一 id 时，省略 title 或 goal 会保留原值。phase 取 working、blocked、paused、ready、completed。
+- **同任务合并**。同一主题的连续追问、延伸调研、多阶段交付和返修必须沿用原 `task.id` 和原 `acceptance[].id`，禁止逐次新建验收卡。先读原任务，再补充 `sourceIds` 和进展。
+- **待决定优先**。调研、方案或提案需要主人看完阶段成果就拍板下一步方向时，优先把成果挂在「待决定」的 `decisions[].artifactIds` 中，一次交付并确认方向。严禁为同一批成果并列创建「待决定」和「待验收」两张卡。确需分别验收成果和决定方向时，两项都放在同一任务内，由面板合并展示。
+- **唯一完整合稿**。面向主人的同一任务文档或报告，须把原文、增补和修订真正整合为一份完整 HTML 或一份完整 Markdown。新版文档用新成果编号，在原验收项的 `artifactIds` 中替换旧文档及所有片段。禁止并列交付「1/2、2/2」或多份碎片，过程底稿可在项目目录归档。
+- **Markdown 正文**。`details`、`question`、`progress` 优先用小标题、分点、行内代码和换行。JSON 字符串中用 `\n` 表示换行，例如 `"details":"## 核对\n\n- 打开网页\n- 确认标题"`。保留反馈 `note` 的原始换行。
 - `blocked` 用于需要用户另做一次操作的任务，提交后会生成受阻项。提交前用 `read` 核对已有待验收和待决定。仅等待同一个事项的后续任务用 `paused`，例如 `{"id":"integrate-car","phase":"paused","progress":"等待原任务 car-render 的验收 check-render（第 1 版）通过后继续接入。"}`。等待决定时同样写明原任务和决定编号。原任务保持能处理该事项的阶段，独立的用户操作仍可单独提交 `blocked`。
 - 任务中的 `artifacts`、`acceptance` 等按条目 id 合并，省略的条目保留。任务、验收和来源的编号保持不变。成果名称写清这是什么，新版本沿用名称、使用新 id，版本号写在 version。用原 id、url 和 version 可更正名称。问题变了用新的决定 id。登记执行者成果时，在对应任务的 executions 保留 Orca Run、任务和派工编号。
 - `executions` 只列本次确认回报的执行者（`runId`、`taskId`、`dispatchId`、`agent`）。普通进度省略该字段。各执行者的登记时间独立保存，同一派工使用原身份。

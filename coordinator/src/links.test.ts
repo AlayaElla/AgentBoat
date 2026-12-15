@@ -12,7 +12,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { ArtifactProgress } from './link-artifacts'
 import { WorkspaceLinks, endpoint, invitationHost, report } from './links'
 import { roleReminder } from './role-registry'
-import { refs, sample } from './fixtures'
+import { deliverable, refs, sample } from './fixtures'
 import { fingerprint, fresh, submitTask, type FeedbackItem } from './store'
 import { groupedAttention, taskAttention, type LiveAgent } from './model'
 import { testCoordinator as createCoordinator, testFiles } from './test-runtime'
@@ -44,6 +44,58 @@ async function post(url: string, route: string, body: any, token = '') {
   const r = await fetch(url + route, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Connection: 'close' }, body: JSON.stringify(body) })
   await r.text(); return r.status
 }
+
+test('multi-MiB feedback travels in both sync directions with Markdown intact and rejects totals above 50 MiB', async () => {
+  const details = '## 核对\n\n- 打开网页\n- 查看 `标题`', question = '选择方案\n\n- 甲\n- 乙'
+  const progress = '## 当前进度\n\n- 已完成\n- 待确认', note = '## 意见\n\n- 第一行\n- 第二行'
+  async function side(name: string) {
+    const p = fresh(refs[0])
+    p.runId = 'run_fixture'
+    submitTask(p, { ...deliverable, acceptance: [{ ...deliverable.acceptance[0], details }] })
+    submitTask(p, { id: 'wait', title: '待确认', goal: '选择', phase: 'blocked', progress, decisions: [{ id: 'choice', question, options: ['甲', '乙'] }] })
+    const host = mockHost({ storage: { 'project:p1': p as any } })
+    let c!: ReturnType<typeof createCoordinator>
+    const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => refs }) } }, { host })
+    await c.links.rename({ revision: (await c.links.snapshot()).revision, name })
+    await c.links.start()
+    return { c, worker }
+  }
+  const a = await side('发送方'), b = await side('接收方')
+  try {
+    const { id } = (await b.c.links.join((await a.c.links.invite()).invitation!.code)).peers[0]
+    for (const { c } of [a, b])
+      await c.links.share({ id, revision: (await c.links.snapshot()).revision, scope: 'details', projectIds: ['p1'], delegateFeedback: true })
+    await b.c.links.refresh()
+    const bytes = Buffer.alloc(2 * 1024 ** 2 + 17, 0xab)
+    const file = { id: randomUUID(), name: '反馈.bin', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+    for (const [sender, receiver] of [[b, a], [a, b]]) {
+      const shared = (await sender.c.links.snapshot()).peers[0].report!.projects[0].feedback!
+      const [review, blocked] = shared.tasks, check = review.acceptance[0]
+      assert.deepEqual([check.details, blocked.decisions[0].question, blocked.progress], [details, question, progress])
+      const target = { taskId: review.id, itemId: check.id, itemRevision: check.revision, fingerprint: check.fingerprint }
+      const item: FeedbackItem = { ...target, kind: 'acceptance', result: 'passed', note, attachments: [file] }
+      const request = { projectId: 'p1', revision: shared.revision, requestId: randomUUID(), items: [item] }
+      const oversized = { ...request, requestId: randomUUID(), items: [{ ...item, attachments: [file,
+        { ...file, id: randomUUID(), size: 50 * 1024 ** 2 - file.size + 1 }] }] }
+      assert.match((await sender.worker.request('workspace.linkFeedback', { id, ...oversized })).reason!, /总计最多 50 MiB/)
+      const rejected = await sender.c.links.submitFeedback(id, oversized, async () => ({}))
+      assert.equal(rejected.state, 'rejected')
+      assert.match(rejected.reason!, /总计最多 50 MiB/)
+      for (let offset = 0; offset < bytes.length; offset += fileChunkBytes)
+        await sender.worker.request('panel.feedbackFile', { ...target, projectId: JSON.stringify([id, 'p1']), file, offset,
+          data: bytes.subarray(offset, offset + fileChunkBytes).toString('base64') })
+      assert.equal((await sender.worker.request('workspace.linkFeedback', { id, ...request })).state, 'submitted')
+      assert.equal((await receiver.c.store.get('p1')).tasks[0].acceptance[0].history[0].note, note)
+      const hash = createHash('sha256')
+      for (let offset = 0; offset < bytes.length; offset += fileChunkBytes) {
+        const chunk = await receiver.worker.request('project.feedbackFile', { ...target, projectId: 'p1', attachmentId: file.id, offset })
+        assert.ok(typeof chunk === 'string')
+        hash.update(chunk, 'base64')
+      }
+      assert.equal(hash.digest('hex'), file.sha256)
+    }
+  } finally { a.c.stop(); b.c.stop(); await a.worker.deactivate(); await b.worker.deactivate() }
+})
 
 test('delegated feedback applies once in both directions and rechecks sharing on every request', async () => {
   async function open(name: string) {
@@ -130,7 +182,7 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     const attached = { ...request, items: [{ ...items[0], attachments: [file] },
       { ...items[1], itemRevision: 1, presentationRevision: d.presentationRevision, attachments: [decisionFile] }, items[2]] }
     assert.match((await send(b, { ...attached, projectId: 'p2' })).reason!, /未开放/)
-    assert.match((await send(b, { ...attached, items: [{ ...items[0], attachments: [{ ...file, size: 96 * 1024 + 1 }] }] })).reason!, /96 KiB/)
+    assert.match((await send(b, { ...attached, items: [{ ...items[0], attachments: [{ ...file, size: 50 * 1024 ** 2 + 1 }] }] })).reason!, /50 MiB/)
     assert.equal((await a.c.store.get('p1')).tasks[0].acceptance[0].status, 'pending')
     const receiver = a.c.links as any, receive = receiver.receiveFeedback.bind(receiver)
     let attachedPackets = 0
@@ -1203,6 +1255,8 @@ test('invites expire/cancel, malformed and oversized requests fail closed, expli
     const token = a.secrets.get(`workspace-link:${p.id}`)!
     const malformed = report([], p, p.workspaceId, 'B')
     const exchange = { messages: [], received: [] }
+    for (const route of ['/sync', '/wait'])
+      assert.equal(await post(s.listening, route, { id: p.id, exchange, junk: 'x'.repeat(181000) }, token), 400)
     assert.equal(await post(s.listening, '/sync', { id: p.id, report: malformed }, token), 400)
     assert.equal(await post(s.listening, '/sync', { id: p.id, report: malformed, exchange }, token), 200)
     assert.equal(await post(s.listening, '/sync', { id: p.id, report: malformed, exchange: { messages: 'invalid', received: [] } }, token), 400)

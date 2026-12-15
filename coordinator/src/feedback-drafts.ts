@@ -4,8 +4,8 @@ import type { DelegatedFeedback } from './links'
 
 export type FeedbackAttachment = { id: string; name: string; size: number; sha256: string }
 export type FeedbackTarget = { projectId: string; taskId: string; itemId: string; itemRevision: number; kind?: 'acceptance' | 'decision'; presentationRevision?: number }
-export const feedbackFileCount = 10, feedbackFileBytes = 25 * 1024 ** 2, feedbackBatchBytes = 100 * 1024 ** 2
-export const feedbackPartBytes = 48_000, delegatedFeedbackFileBytes = 96 * 1024
+export const feedbackFileCount = 10, feedbackFileBytes = 50 * 1024 ** 2, feedbackBatchBytes = 100 * 1024 ** 2
+export const feedbackPartBytes = 48_000, delegatedFeedbackFileBytes = 50 * 1024 ** 2
 
 export type Draft = FeedbackItem & { signature: string; title: string }
 export type InboxRow = { id: string; title: string; projectId?: string; taskId?: string; kind: Attention['kind'] | 'agent'; count?: number; replied?: boolean; submittedAt?: string; agent?: LiveAgent }

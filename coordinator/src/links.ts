@@ -107,6 +107,8 @@ function sharing(raw: unknown): Omit<Sharing, 'projectIds'> & { projectIds?: str
   return { scope: r.scope, allProjects: r.allProjects === true, projectIds: r.projectIds === undefined ? undefined : strings(r.projectIds, '开放的项目'), delegateFeedback: r.delegateFeedback === true }
 }
 const LIMIT = 180_000
+const FEEDBACK_BODY_LIMIT = 76 * 1024 ** 2
+const feedbackTimeout = (bytes: number) => Math.min(120_000, 30_000 + Math.ceil(bytes / 1024 ** 2) * 2000)
 const waitTime = 25_000
 type Receipts = Omit<MessageExchange, 'messages'>
 const noReceipts: Receipts = { received: [] }
@@ -333,6 +335,7 @@ function syncPacket(report: SharedReport | undefined, pending: WireMessage[], re
   const packet = { id, version, artifact: undefined as ArtifactExchange | undefined, report, exchange,
     feedback: feedback.request || feedback.reply || feedback.attachmentRequest ? feedback : undefined,
     ...(feedbackOnly && { feedbackOnly: true as const }) }
+  if (feedbackOnly) return { packet, bytes: 0 } // No messages or artifacts to fit. The transport checks the final serialized size.
   let total = Buffer.byteLength(JSON.stringify(packet))
   const dropReport = () => {
     if (packet.report === undefined) return false
@@ -354,10 +357,19 @@ function syncPacket(report: SharedReport | undefined, pending: WireMessage[], re
 function panelChanged(packet: ReturnType<typeof syncPacket>['packet'], reportChanged: boolean) {
   return reportChanged || packet.feedback || packet.exchange.messages.length || hasReceipts(packet.exchange)
 }
-async function jsonBody(stream: AsyncIterable<Buffer>): Promise<any> {
+// Only base64 file contents may exceed the control packet budget, in either direction.
+function attachmentPacket(body: any) {
+  const attached = body?.feedback?.attachmentRequest
+  return body?.feedbackOnly === true && attached?.data && !body.report && !body.artifact &&
+    Buffer.byteLength(JSON.stringify({ ...body, feedback: { ...body.feedback, attachmentRequest: { ...attached, data: {} } } })) <= LIMIT
+}
+async function jsonBody(stream: AsyncIterable<Buffer>, allowAttachments = false): Promise<any> {
+  const limit = allowAttachments ? FEEDBACK_BODY_LIMIT : LIMIT
   const chunks: Buffer[] = []; let size = 0
-  for await (const c of stream) { size += c.length; if (size > LIMIT) fail('工作间消息过大'); chunks.push(c) }
-  return object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+  for await (const c of stream) { size += c.length; if (size > limit) fail('工作间消息过大'); chunks.push(c) }
+  const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+  if (size > LIMIT && !attachmentPacket(body)) fail('工作间消息过大')
+  return body
 }
 // Check the actual destination of a plain HTTP hostname before sending credentials.
 const lookupHttpHost: LookupFunction = (host, options, callback) => {
@@ -377,15 +389,18 @@ function connect(url: string, route: string, headers: http.OutgoingHttpHeaders, 
 }
 async function call(url: string, route: string, body: unknown, token = '', signal?: AbortSignal, timeoutMs = 5000): Promise<any> {
   const data = typeof body === 'string' ? body : JSON.stringify(body), bytes = Buffer.byteLength(data)
-  if (bytes > LIMIT) fail('工作间上报过大，请减少开放的项目')
+  const upload = bytes > LIMIT && route === '/sync' && attachmentPacket(body)
+  if (bytes > (upload ? FEEDBACK_BODY_LIMIT : LIMIT)) fail('工作间上报过大，请减少开放的项目')
   return new Promise((resolve, reject) => {
     const req = connect(url, route, { 'Content-Type': 'application/json', 'Content-Length': bytes,
-      ...(token && { Authorization: 'Bearer ' + token }) }, signal)
+      ...(upload && { 'X-Workspace-Link': object(body).id }), ...(token && { Authorization: 'Bearer ' + token }) }, signal)
     req.once('response', res => {
       if (res.statusCode !== 200) { res.resume(); reject(Object.assign(new Error(res.statusCode === 401 ? '连接已断开或凭据无效' : '对端未接受请求，请核对连接状态'), { status: res.statusCode })); return }
-      void jsonBody(res).then(resolve, () => reject(new Error('对端未返回有效的工作间消息')))
+      const download = route === '/sync' && res.headers['x-workspace-feedback'] === 'attachments'
+      if (download) res.setTimeout(feedbackTimeout(Number(res.headers['content-length']) || FEEDBACK_BODY_LIMIT), () => res.destroy())
+      void jsonBody(res, download).then(resolve, () => reject(new Error('对端未返回有效的工作间消息')))
     })
-    req.setTimeout(route === '/wait' ? waitTime + 5000 : timeoutMs, () => req.destroy()); req.once('error', () => reject(new Error('无法连接对端，请核对地址和网络'))); req.end(data)
+    req.setTimeout(upload ? feedbackTimeout(bytes) : route === '/wait' ? waitTime + 5000 : timeoutMs, () => req.destroy()); req.once('error', () => reject(new Error('无法连接对端，请核对地址和网络'))); req.end(data)
   })
 }
 
@@ -642,7 +657,7 @@ export class WorkspaceLinks {
         } catch { fail(tlsError(d)) }
       } else server = http.createServer(serve)
       if (generation !== this.stopGeneration) { server.close(); return }
-      server.requestTimeout = streamTimeout; server.headersTimeout = 5000; server.maxConnections = 4 * maxPeers + 16
+      server.requestTimeout = feedbackTimeout(FEEDBACK_BODY_LIMIT); server.headersTimeout = 5000; server.maxConnections = 4 * maxPeers + 16
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject)
         server.listen(d.port, d.host, () => { server.off('error', reject); resolve() })
@@ -873,13 +888,15 @@ export class WorkspaceLinks {
         try { attachmentData = await loadAttachments(request) }
         catch (e) { return { result: Promise.resolve(reject(e instanceof Error ? e.message : '附件无法读取')) } }
       }
-      if (Buffer.byteLength(JSON.stringify(attachmentData ? { attachmentRequest: { request, data: attachmentData } } : { request })) > LIMIT - 16_000)
+      const requestBytes = Buffer.byteLength(JSON.stringify({ request }))
+      const bytes = requestBytes + (attachmentData ? Object.values(attachmentData).reduce((sum, data) => sum + data.length, 0) : 0)
+      if (requestBytes > LIMIT - 16_000 || bytes > FEEDBACK_BODY_LIMIT - 16_000)
         return { result: Promise.resolve(reject('反馈和附件内容过大，请减少本次提交内容')) }
       const offline: FeedbackReply = { requestId: request.requestId, state: 'uncertain', reason: '连接超时或断开，请重试核对' }
       const result = new Promise<FeedbackReply>(resolve => {
         const finish = (result: FeedbackReply) => { clearTimeout(timer); this.feedbackPending.delete(p.id); resolve(result) }
         // Allow a 10s fallback refresh and two 5s sync legs on a reverse connection.
-        const timer = setTimeout(() => finish(offline), 20_000)
+        const timer = setTimeout(() => finish(offline), 20_000 + (attachmentData ? feedbackTimeout(bytes) : 0))
         this.feedbackPending.set(p.id, { request, attachmentData, sent: false, finish })
       })
       this.wake(p.id, false)
@@ -1245,12 +1262,18 @@ export class WorkspaceLinks {
     return p && token && equal(authorization || '', 'Bearer ' + token) ? p : undefined
   }
   private async serve(req: http.IncomingMessage, res: http.ServerResponse) {
-    // Preserve the shorter control-body deadline while allowing a bounded binary upload.
-    if (req.url !== '/artifact/push') {
-      const timer = setTimeout(() => req.destroy(), 5000)
-      req.once('end', () => clearTimeout(timer)).once('close', () => clearTimeout(timer))
+    const length = Number(req.headers['content-length'])
+    const upload = req.url === '/sync' && !!req.headers['x-workspace-link'] && length > 0 && length <= FEEDBACK_BODY_LIMIT
+    const timer = setTimeout(() => req.destroy(), req.url === '/artifact/push' ? streamTimeout : upload ? feedbackTimeout(length) : 5000)
+    req.once('end', () => clearTimeout(timer)).once('close', () => clearTimeout(timer))
+    const reply = (status: number, body: unknown) => {
+      const payload = JSON.stringify(body), bytes = Buffer.byteLength(payload)
+      const download = req.url === '/sync' && attachmentPacket(body)
+      if (bytes > (download ? FEEDBACK_BODY_LIMIT : LIMIT)) fail('工作间上报过大')
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': bytes,
+        ...(download && { 'X-Workspace-Feedback': 'attachments' }) })
+      res.end(payload)
     }
-    const reply = (status: number, body: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)) }
     try {
       if (req.method === 'POST' && (req.url === '/artifact/get' || req.url === '/artifact/push')) {
         const p = await this.authenticated(await this.data(), req.headers['x-workspace-link'], req.headers.authorization)
@@ -1259,7 +1282,13 @@ export class WorkspaceLinks {
         return
       }
       if (req.method !== 'POST' || !['/pair', '/sync', '/revoke', '/wait'].includes(req.url || '')) { req.resume(); reply(404, { error: 'Not found' }); return }
-      const body = await jsonBody(req)
+      if (upload) {
+        const peer = await this.authenticated(await this.data(), req.headers['x-workspace-link'], req.headers.authorization)
+        if (!peer) { req.resume(); reply(401, {}); return }
+        if (!canDelegate(peer)) { req.resume(); reply(403, {}); return }
+      }
+      const body = await jsonBody(req, upload)
+      if (upload && body.id !== req.headers['x-workspace-link']) fail('工作间连接不匹配')
       const sync = await this.serial(async () => {
         const d = await this.data()
         if (req.url === '/pair') {

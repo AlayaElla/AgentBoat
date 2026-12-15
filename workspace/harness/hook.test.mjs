@@ -65,6 +65,13 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
       const session = id => run(id, { hook_event_name: 'SessionStart', source }).decision?.hookSpecificOutput?.additionalContext;
       assert.match(session('claude_workspace'), /工作间管理员.*同一待验收或待决定沿用原事项[\s\S]+工作间待处理 1 组/);
       assert.match(session('claude_project'), /项目管理员.*等待已有事项的后续任务沿用原项[\s\S]+待验收 1 项/);
+      for (const role of ['claude_workspace', 'claude_project']) {
+        const context = session(role);
+        assert.match(context, /同任务合并.*连续追问.*延伸调研.*多阶段交付.*返修.*沿用原任务与原待验收项.*禁止逐次拆卡/);
+        assert.match(context, /调研、方案或提案.*优先.*待决定.*artifactIds.*严禁.*并列.*待决定.*待验收.*同一任务.*面板合并展示/);
+        assert.match(context, /唯一完整合稿.*一份完整 HTML 或一份完整 Markdown.*禁止.*1\/2、2\/2.*碎片/);
+        assert.match(context, /details、question、progress.*Markdown 分点、小标题、行内代码与换行/);
+      }
       assert.equal(session('claude_worker'), undefined);
     }
     const redirect = run('claude_workspace', { hook_event_name: 'PreToolUse', tool_name: 'Bash',

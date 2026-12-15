@@ -1,11 +1,29 @@
 import { type Project, type LiveAgent, type AgentsSnapshot, type AgentSession, type MainStatus } from './model'
 import type { HostApi, HostResult } from 'orca/host'
 import type { TargetInventory } from './runtime'
-import { projectKey } from './store'
+import { compareTaskTime, projectKey } from './store'
 
 export type { LiveAgent, AgentsSnapshot } from './model'
 type Read = (args: string[]) => Promise<any>
 export const maxAgentWorkspaces = 256, maxAgents = 2000
+
+export function sessionTitle(agent: string | null, ...values: unknown[]) {
+  const base = (value: string) => value.toLowerCase().replace(/[\s_-]+/g, '').replace(/\d+$/, '')
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    const title = value.trim()
+    if (title && !/^(?:会话|主会话|项目主会话|新会话|new chat|session)$/i.test(title) && base(title) !== base(agent || '')) return title
+  }
+}
+
+function latestTaskTitle(project: Project) {
+  let latest: Project['tasks'][number] | undefined
+  for (const t of project.tasks) {
+    if (t.phase !== 'working' && !(t.phase === 'ready' && t.acceptance.some(a => a.status === 'pending' || a.status === 'changes_requested'))) continue
+    if (!latest || compareTaskTime(t, latest) >= 0) latest = t
+  }
+  return latest?.title
+}
 
 // Host status is authoritative; worker history only identifies a saved execution.
 export async function readAgents(host: HostApi<'worker'>, read: Read, projects: Project[], main?: AgentSession,
@@ -66,6 +84,7 @@ export async function readAgents(host: HostApi<'worker'>, read: Read, projects: 
       }
     }
     await Promise.all(Array.from({ length: Math.min(8, targetsList.length) }, fetchWorkspace))
+    const sessions = (await targets?.catch(() => undefined))?.sessions ?? []
     workspaces: for (let i = 0; i < targetsList.length; i++) {
       const w = targetsList[i], result = listed[i]
       const projectId = projectKey('local', w.projectId!), project = visible.get(projectId)
@@ -77,6 +96,8 @@ export async function readAgents(host: HostApi<'worker'>, read: Read, projects: 
       // Host caps each workspace at 50 without a truncation flag; do not present that boundary as a full count.
       if (result.agents.length >= 50) truncated = true
       const active = result.agents.filter(a => a.state !== 'done')
+      const workspaceSessions = sessions.filter(s => s.workspace.replace(/^(?:id|folder):/, '') === w.id)
+      const projectTitle = latestTaskTitle(project)
       if (!workers.has(projectId) && active.some(a => a.terminalId)) {
         let rows: any[] = []
         if (project?.runId && project.tasks.some(t => t.executions.length)) {
@@ -98,10 +119,20 @@ export async function readAgents(host: HostApi<'worker'>, read: Read, projects: 
         const dispatch = matches.length === 1 ? matches[0] : undefined
         const tasks = dispatch ? project?.tasks.filter(t => t.executions.some(e => e.dispatchId === (dispatch.dispatchId ?? dispatch.dispatch?.id))) ?? [] : []
         const task = tasks.length === 1 ? tasks[0] : undefined
-        const taskTitle = task?.title || a.task?.title
+        const extra = a as typeof a & { taskTitle?: string; conversationName?: string; displayName?: string; paneTitle?: string }
+        const taskTitle = task?.title || sessionTitle(a.agent, a.task?.title, extra.taskTitle)
+        const handle = a.terminalId || (a.sessionId && 'orca_session_id:' + a.sessionId)
+        const candidates = workspaceSessions.filter(s => s.handle === handle)
+        const title = taskTitle || sessionTitle(a.agent, extra.conversationName, extra.displayName, extra.paneTitle, a.title,
+          candidates.length === 1 ? candidates[0].title : undefined)
+        // Project context is display-only. Only a verified dispatch may assign a taskId.
+        const mainHandle = project.mainAgentHandle || project.mainSession?.handle
+        const sameWorkspace = !project.mainSession || project.mainSession.workspace.replace(/^(?:id|folder):/, '') === w.id
+        const projectSession = !dispatch && (!mainHandle || mainHandle === handle || !a.terminalId && active.length === 1 && sameWorkspace)
+        const fallback = dispatch ? '执行者会话' : projectSession ? projectTitle || '项目主会话' : '项目会话'
         agents.push({ id: `${w.id}:${identity ?? agents.length}`, projectId, agent: a.agent || '', role: dispatch ? 'worker' : 'session',
           state, rawState: a.state, workspaceId: w.id, ...(a.terminalId ? { terminalId: a.terminalId } : {}),
-          title: taskTitle || a.title || '会话', ...(task ? { taskId: task.id } : {}), ...(taskTitle ? { taskTitle } : {}), since })
+          title: title || fallback, ...(task ? { taskId: task.id } : {}), ...(taskTitle ? { taskTitle } : {}), since })
       }
     }
     if (main && !main.handle.startsWith('orca_session_id:') && status.state === 'unknown') {

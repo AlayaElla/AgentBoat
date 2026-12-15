@@ -13,7 +13,7 @@ import { promisify } from 'node:util'
 import { createHash, randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { CoordinatorRuntime } from './runtime'
-import { assertProjectIdle, OrcaRuntime, revealArtifact } from './runtime'
+import { assertProjectIdle, openArtifactExternally, OrcaRuntime, revealArtifact } from './runtime'
 import { artifactKind } from './artifact-kind'
 import { LinkFiles, maxPreviewImageBytes, previewImageChunkBytes } from './link-files'
 import { feedbackPartBytes } from './feedback-drafts'
@@ -1185,6 +1185,7 @@ test('openArtifact falls back from Bot chat or missing active workspace on selec
   const dir = path.join(temp, 'project'), html = path.join(dir, 'review.html'), md = path.join(dir, 'notes.md')
   const ref = { ...refs[1], path: dir, workspace: 'id:proj-wt' }, p = fresh(ref)
   const attempts: [string, string][] = []
+  const external: string[] = []
   let active: string | undefined = 'bot-chat-ctx', projectWorkspace = ref.workspace, otherWorkspace = 'id:other-wt'
   let listed: { id: string; kind: 'worktree' | 'folder'; name: string; path: string; branch: string | null; hostId: string | null }[] = []
   let rejectTargets = new Set<string>(['id:bot-chat-ctx'])
@@ -1206,6 +1207,7 @@ test('openArtifact falls back from Bot chat or missing active workspace on selec
     } })
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
       projects: async () => [{ ...refs[0], workspace: otherWorkspace }, { ...ref, workspace: projectWorkspace }],
+      openArtifactExternally: async source => { external.push(source) },
       openArtifactPage: async (workspace, file) => {
         attempts.push([workspace, file])
         if (hardError) throw Error(hardError)
@@ -1220,7 +1222,7 @@ test('openArtifact falls back from Bot chat or missing active workspace on selec
       assert.deepEqual(await open('html'), { opened: true })
       assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', realHtml], ['folder:bot-chat-ctx', realHtml]])
       assert.equal(host.callsOf('workspace.open').length, 0)
-      assert.equal(host.callsOf('workspace.list').length, 0)
+      assert.equal(host.callsOf('workspace.list').length, 1)
 
       // 2. If folder:<uuid> also returns selector_not_found, tries Orca's native 'active' selector next (still in current window).
       rejectTargets = new Set(['id:bot-chat-ctx', 'folder:bot-chat-ctx'])
@@ -1251,12 +1253,42 @@ test('openArtifact falls back from Bot chat or missing active workspace on selec
       assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx'])
       hardError = ''
 
-      // 6. Missing active + rejected 'active' + empty project/list/catalog worktrees -> clear error.
+      // The local 'active' alias can point to a different Bot while a paired Bot is in front.
+      active = 'remote-wt'
+      rejectTargets = new Set(['id:remote-wt'])
+      for (const id of ['html', 'web', 'md']) assert.deepEqual(await open(id), { opened: true })
+      assert.deepEqual(attempts.splice(0).map(([w]) => w), Array(3).fill('id:remote-wt'))
+      assert.deepEqual(external.slice(0, 2), [realHtml, 'https://example.com/review'])
+      assert.match(external[2], /\.html$/)
+      assert.equal(host.callsOf('workspace.open').length, 0)
+      listed.push({ ...listed[0], hostId: 'local' })
+      rejectTargets.clear()
+      assert.deepEqual(await open('html'), { opened: true })
+      assert.equal(attempts.length, 0)
+      assert.equal(external.at(-1), realHtml)
+
+      // Missing active + rejected 'active' + empty project/list/catalog worktrees -> clear error.
       active = undefined; projectWorkspace = ''; otherWorkspace = ''; listed = []; rejectTargets = new Set(['active'])
       await assert.rejects(() => open('html'), /当前没有可打开成果的工作区/)
       assert.deepEqual(attempts.splice(0).map(([w]) => w), ['active'])
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
+})
+
+test('external artifact launches keep shell metacharacters in one argument and refuse executable files', async () => {
+  const url = 'https://example.org/test?a=1&b=2'
+  for (const platform of ['win32', 'darwin', 'linux'] as const) {
+    const file = platform === 'win32' ? 'C:\\reports\\a & b,1.pdf' : '/reports/a & b,1.pdf'
+    const calls: string[][] = []
+    const run = async (command: string, args: string[], options: { shell?: boolean | string }) => {
+      assert.equal(options.shell, false)
+      calls.push(args)
+    }
+    for (const source of [url, file]) await openArtifactExternally(source, platform, run)
+    for (const source of ['javascript:alert(1)', file + '.exe', '//server/share/a.html'])
+      await assert.rejects(() => openArtifactExternally(source, platform, run), /不能在系统中直接打开/)
+    assert.deepEqual(calls, [url, file].map(value => [platform === 'win32' ? `"${value}"` : value]))
+  }
 })
 
 test('artifact reveal passes native paths as arguments and accepts Explorer exit code 1', async () => {

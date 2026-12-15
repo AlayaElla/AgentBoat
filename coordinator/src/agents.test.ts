@@ -2,9 +2,9 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { readAgents, agentState, maxAgentWorkspaces, maxAgents } from './agents'
 import { testCoordinator } from './test-runtime'
-import { fresh, projectKey } from './store'
-import { refs } from './fixtures'
-import { OrcaRuntime } from './runtime'
+import { fresh, projectKey, submitTask } from './store'
+import { deliverable, refs } from './fixtures'
+import { mainTargets, OrcaRuntime } from './runtime'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const workspace = { id: 'ws-one', hostId: 'local', projectId: refs[0].repoId, path: '/example', kind: 'worktree', name: '示例', branch: 'main' }
@@ -87,6 +87,36 @@ test('exact terminal identities join saved executions; provider sessions, titles
   assert.equal(failedHistory.result.ok, true); assert.equal(failedHistory.result.agents[0].taskId, undefined)
   p.hidden = true
   assert.equal((await snapshot([workspace], { agents: [agent()] }, [p])).host.callsOf('agents.list').length, 0)
+})
+
+test('untitled opencode2 project session displays the latest active or rework task without claiming its execution', async () => {
+  const p = fresh({ ...refs[0], id: projectKey('local', refs[0].repoId) })
+  const chat = { ...agent(), agent: 'opencode2', title: 'OpenCode' }
+  p.mainAgentHandle = 'orca_session_id:s1'
+  const read = async () => (await snapshot([workspace], { agents: [chat] }, [p])).result.agents[0]
+  assert.equal((await read()).title, '项目主会话')
+  submitTask(p, { id: 'working', title: '调研新方案', goal: '调研', phase: 'working' })
+  assert.equal((await read()).title, '调研新方案')
+  p.tasks[0].updatedAt = '2020-01-01T00:00:00Z'
+  submitTask(p, deliverable)
+  assert.equal((await read()).title, deliverable.title)
+  const task = p.tasks.find(t => t.id === deliverable.id)!
+  task.acceptance[0].status = 'changes_requested'
+  chat.title = '会话'
+  assert.equal((await read()).title, deliverable.title)
+  assert.equal((await read()).taskId, undefined)
+  chat.title = '已有对话标题'
+  assert.equal((await read()).title, chat.title)
+})
+
+test('runtime titles prefer task and conversation names and ignore generic agent labels', () => {
+  const rows = [{ address: { environment: 'local', worktree: 'id:ws' }, path: '/test', agents: [
+    { paneKey: 'structured-agent-session-s1:pane', taskTitle: '排查反馈', conversationName: '旧名' },
+    { paneKey: 'structured-agent-session-s2:pane', conversationName: '项目调研' },
+    { paneKey: 'tab:leaf', agentType: 'opencode2', displayName: 'OpenCode' }
+  ] }]
+  const inventory = mainTargets(rows, [{ tabId: 'tab', leafId: 'leaf', handle: 'term1', paneTitle: '网页预览' }])
+  assert.deepEqual(inventory.sessions.map(s => s.title), ['排查反馈', '项目调研', '网页预览'])
 })
 
 test('host failures produce one bounded unreadable result and never leak host errors', async () => {
