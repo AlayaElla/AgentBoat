@@ -1,5 +1,5 @@
 import type {} from 'orca/frame'
-import { el, keyed, row, section, small, card, dot, pill, tag, callout, icon, item, check, expansion, skeleton, note,
+import { el, keyed, row, section, sectionCard, agentLine, attentionCard, cardActions, cardArtifacts, small, card, dot, pill, tag, callout, icon, item, check, expansion, skeleton, note,
   bodyText, emptyState, heading, toolbar, pageLayer, detailPane, previewFailure, createPanelUI } from './panel-ui'
 import type { ProjectArtifactRef } from './protocol'
 import { previewArtifact, previewImageUrl, previewableImageTypes, readArtifactBytes, type PreviewFileInfo } from './artifact-preview'
@@ -148,7 +148,7 @@ let overviewIssue = ''
 let direction = '', leaving: Frame | undefined, lastInline = '', organizationScroll = 0, trayOpen = false
 let toastAction: { label: string; run: () => void } | undefined, toastTimer = 0, toastText = ''
 let clickedAction = '', busyAction = ''
-const { button, input, select, tabButtons, fold, beginRender, returnButton, detailsToggle } = createPanelUI({
+const { button, entityChip, artifactRow, input, select, tabButtons, fold, beginRender, returnButton, detailsToggle } = createPanelUI({
   get form() { return form }, get key() { return active.key }, get busy() { return busy }, get busyAction() { return busyAction },
   clicked(id) { clickedAction = id }, markDirty, render
 })
@@ -767,14 +767,16 @@ function removeChoice(projectId: string, itemKey: string) {
 function activityStyle(activity: { state: string; since?: number }) {
   const state = activity.state
   if (state === 'need' || state === 'work') return { label: (state === 'need' ? '等你' : '工作中') + ' · ' + relative(activity.since) + '开始', tone: state }
-  return { label: state === 'offline' ? '离线' : state === 'idle' ? '待命' : '未知', tone: state === 'offline' ? 'bad' : '' }
+  return { label: state === 'offline' ? '离线' : state === 'idle' ? '待命' : '未知', tone: '' }
 }
 function agentRow(a: AgentActivity, projectName?: string) {
-  const { label, tone } = activityStyle(a)
-  const line = el('div', { class: 'arow' }, dot(tone), bodyText(agentName(a.agent)),
-    el('span', { class: 'grow any' }, a.title), bodyText(label))
+  const name = agentName(a.agent), title = a.title?.trim()
+  const generic = !title || title === '会话'
+  const line = agentLine(generic ? name + ' 会话' : title, generic ? relative(a.since) : name + ' · ' + relative(a.since),
+    a.state, a.state === 'need' ? '等你' : '工作中')
+  const context = [projectName, a.taskTitle !== a.title && a.taskTitle].filter(Boolean).join(' · ')
   return projectName ? el('article', { class: 'aitem', 'data-st': a.state }, line,
-    bodyText([projectName, a.taskTitle !== a.title && a.taskTitle].filter(Boolean).join(' · '))) : line
+    el('span', { class: 'muted xs trunc', title: context }, context)) : line
 }
 function agentColumns<T extends AgentActivity>(list: T[], projectName: (a: T) => string) {
   return el('div', { class: 'agent-columns' }, [['need', '需要你'], ['work', '工作中']].map(([state, label]) => {
@@ -801,7 +803,7 @@ function localMainStyle(session: AgentSession | undefined) {
   const status = mainStatus(session, live)
   if (status.state !== 'unknown') return activityStyle(status)
   const online = session?.online
-  return { label: online && online !== 'unknown' ? mainAgentStates[online] : live.at ? '状态暂时无法读取' : '正在获取状态', tone: online === 'offline' ? 'bad' : '' }
+  return { label: online && online !== 'unknown' ? mainAgentStates[online] : live.at ? '状态暂时无法读取' : '正在获取状态', tone: online === 'online' ? 'ok' : '' }
 }
 function mainAgentInfo(agent: MainAgentActivity | null | undefined, bound = !!agent, style?: ReturnType<typeof activityStyle>) {
   const { label, tone } = style ?? activityStyle(agent?.activity ?? { state: agent?.online === 'offline' ? 'offline' : 'unknown' })
@@ -825,18 +827,25 @@ function ownProjects() {
   const cardFor = (p: Overview['projects'][number]) => projectCard({ ...p.ref, count: projectCount(p.ref.id), agents: projectAgents(p.ref.id) }, () => { void go({ kind: 'project', projectId: p.ref.id }) })
   return [all.projects.length > 12 ? input('找项目', '', 'search', scheduleSearchRender, '输入项目名', homeFrame.form) : null, ...(all.machines ?? [{ id: 'local', name: '', role: 'host' }]).map(m => {
     const list = projects.filter(p => p.ref.hostId === m.id), active = list.filter(p => Object.values(p.counts).some(Boolean) || projectAgents(p.ref.id).length), idle = list.filter(p => !active.includes(p))
-    return el('div', { class: 'stack g2' }, (all.machines?.length ?? 0) > 1 ? bodyText(`${m.role === 'host' ? '主机' : '电脑'} · ${m.name}`) : null, el('div', { class: 'cards' }, active.sort((a, b) => projectCount(b.ref.id) - projectCount(a.ref.id)).map(cardFor)), idle.length ? fold('idle-' + m.id, `还没有任务的项目 ${idle.length} 个`, () => el('div', { class: 'cards' }, idle.map(cardFor)), undefined, !!homeFrame.form['找项目']) : null)
+    return el('div', { class: 'stack g2' }, (all.machines?.length ?? 0) > 1 ? bodyText(`${m.role === 'host' ? '主机' : '电脑'} · ${m.name}`) : null, el('div', { class: 'cards' }, active.sort((a, b) => projectCount(b.ref.id) - projectCount(a.ref.id)).map(cardFor)), idle.length ? fold('idle-' + m.id, `还没有任务的项目 ${idle.length} 个`, () => el('div', { class: 'cards' }, idle.map(cardFor)), { defaultOpen: !!homeFrame.form['找项目'] }) : null)
   }), !all.projects.length ? emptyState('还没有项目，在 Orca 中添加项目后会显示在这里。') : null]
+}
+const connectionTone = (state: string) => state === 'connected' ? 'ok' : state === 'error' ? 'bad'
+  : state === 'pending' ? 'need' : state === 'connecting' ? 'work' : ''
+function connectionChips(compact = false) {
+  return all.connections?.map(c => keyed(entityChip(c.name, () => go({ kind: 'connection', id: c.id }),
+    connectionTone(c.state), c.state === 'error' ? '异常' : c.state === 'off' ? '停用' : connectionStates[c.state], compact), c.id))
 }
 function workspaceNode(p?: LinksSnapshot['peers'][number]) {
   const id = p?.id ?? 'self', open = opened[id] ?? false, active = !p || p.status === 'connected', report = active ? p?.report : null
   const flagged = p?.relation === 'below' && report?.scope === 'details' && report.projects.some(pr => pr.tasks?.some(t => t.phase === 'blocked'))
   const body = !p ? [fold('all-agents', '全部 agent', () => live.ok
     ? agentColumns(projectAgents(), a => all.projects.find(p => p.ref.id === a.projectId)?.ref.name || '其他项目')
-    : null),
+    : null, { asButton: true }),
     mainAgentLine(all.workspace.session, () => { void go({ kind: 'main' }) }, !!all.workspace.runId),
-    el('div', { class: 'under' }, !all.connectionsError ? row(bodyText('外部连接'), all.connections?.map(c => button(c.name, () => go({ kind: 'connection', id: c.id }), 'text sm')), button('＋', () => go({ kind: 'connection' }), 'text sm', false, '添加连接')) : null, ownProjects())]
-    : [row(button('连接设置', () => go({ kind: 'peer', id }), 'text sm')),
+    el('div', { class: 'under' }, !all.connectionsError ? row(el('span', { class: 'muted' }, '外部连接'), connectionChips(true),
+      button('+ 添加', () => go({ kind: 'connection' }), 'sm', false, '添加连接')) : null, ownProjects())]
+    : [row(button('连接设置', () => go({ kind: 'peer', id }), 'sm')),
       report?.scope === 'details' ? mainAgentLine(report.mainAgent) : report?.scope === 'summary' ? bodyText('仅开放项目摘要') : null,
       section('项目', !active ? emptyState('未知') : !report?.projects.length ? emptyState('对方没有向你开放项目') : el('div', { class: 'cards' }, report.projects.map(pr => {
         const agents = pr.activity?.agents.filter(isActiveAgent)
@@ -846,7 +855,7 @@ function workspaceNode(p?: LinksSnapshot['peers'][number]) {
       })))]
   return el('article', { class: `wsr ${p ? '' : 'me'}`, 'data-workspace': id, 'data-key': id }, el('div', { class: 'wsr-top' },
     el('button', { type: 'button', class: 'wsr-h', 'aria-expanded': String(open), 'aria-controls': `workspace-${id}`, title: p ? `${p.name} · ${p.relation ? { above: '你标的上级', below: '你标的下级', peer: '你标的平级' }[p.relation] : '还没标关系'}` : '我的工作间', onclick: () => { opened[id] = !open; remember(); render() } },
-      p ? dot(active ? 'ok' : '') : null, flagged ? dot('bad flag', '有受阻的任务') : null,
+      p ? dot(connectionTone(p.status)) : null, flagged ? dot('bad flag', '有受阻的任务') : null,
       el('span', { class: 'name trunc' }, p?.name ?? all.links?.name ?? '我的工作间'),
       p ? el('span', { class: 'sum any' }, active ? '已连接 · ' + relative(p.receivedAt) + '同步' : '离线 · 最后同步 ' + relative(p.lastSyncAt)) : tag('本机', 'solid'),
       icon('chevron', 'turn')),
@@ -949,7 +958,7 @@ function inboxBody(f: Frame) {
     all.attention.filter(a => a.projectId === p.projectId && a.taskId === p.id && a.kind === rowKind).map(a => bodyText(a.summary)),
     skeleton())
   if (!task) return bodyText('这项已不在待处理清单')
-  return [feedbackCards(p.projectId!, [task], '要你处理', rowKind), button('任务详情', () => go({ kind: 'task', projectId: p.projectId, id: p.id, fromInbox: true }), 'text sm task-details', false, '任务详情', 'chevron')]
+  return [feedbackCards(p.projectId!, [task], '要你处理', rowKind), button('任务详情', () => go({ kind: 'task', projectId: p.projectId, id: p.id, fromInbox: true }), 'task-details', false, '任务详情', 'chevron')]
 }
 type DisplayRow = InboxRow & { details?: string[] }
 function renderInboxRow(r: DisplayRow, scope: string) {
@@ -967,7 +976,7 @@ function renderInboxRow(r: DisplayRow, scope: string) {
     : `${review ? `${r.count} 项成果` : r.kind === 'decision' ? '待决定' : r.replied ? '已答复，等项目处理' : '受阻'} · ${inboxProjectName(r.projectId!, scope !== homeFrame.key)}${unavailable && scope === homeFrame.key ? ' · 暂不可提交' : ''}`
   const formattedTime = !r.agent ? formatCompactTime(r.submittedAt) : undefined
   const timeEl = submittedTimeEl(formattedTime, 'item-time')
-  const subtitle = timeEl ? el('span', { class: 'irow-meta' }, el('span', { class: 'irow-summary trunc' }, summary), timeEl) : undefined
+  const subtitle = timeEl ? el('span', { class: 'irow-meta' }, el('span', { class: 'irow-summary trunc muted xs' }, summary), timeEl) : small(summary)
   const description = formattedTime ? `${summary} · ${formattedTime.text}` : summary
   const action = item(r.title, summary, () => {
     if (!r.details) return openInbox(r, scope)
@@ -1051,7 +1060,7 @@ function inbox(projectId?: string, entries: DisplayRow[] = inboxRows(projectId))
   }
   return el('section', { class: `inbox${entries.length ? '' : ' none'}`, 'aria-label': '等你处理', 'data-key': 'inbox', onkeydown: move },
     el('div', { class: 'sec-h between' }, projectId ? null : row(el('h2', { class: 'h2' }, '等你处理'), pill(entries.length)),
-      reviews.length >= 2 ? button('全选验收', () => { for (const r of reviews) selectReview(r, true); render() }, 'text sm') : null),
+      reviews.length >= 2 ? button('全选验收', () => { for (const r of reviews) selectReview(r, true); render() }, 'sm') : null),
     !projectId ? peers().filter(p => p.report?.feedbackTruncated).map(p => bodyText(`「${p.name}」开放的待处理内容超过同步上限，部分项目暂未列出`)) : null,
     body,
     !wideInbox && remaining ? keyed(button(more ? '收起' : `再看 ${remaining} 条`, () => { more = !more; remember(); render() }, 'text sm'), 'inbox-more') : null,
@@ -1072,7 +1081,7 @@ function home() {
 }
 function organization() {
   const direct = peers().filter(p => ['connected', 'offline'].includes(p.status)), up = direct.filter(p => p.relation === 'above'), down = direct.filter(p => p.relation === 'below').sort((a, b) => Number(a.status === 'offline') - Number(b.status === 'offline')), side = direct.filter(p => p.relation === 'peer'), free = direct.filter(p => !p.relation)
-  return section('组织', button('＋ 连接', () => go({ kind: 'links' }), 'text sm'), el('div', { class: 'org' }, up.length ? el('div', { class: 'org-up', role: 'group', 'aria-label': '上级' }, up.map(p => workspaceNode(p))) : null,
+  return section('组织', button('＋ 连接', () => go({ kind: 'links' }), 'sm'), el('div', { class: 'org' }, up.length ? el('div', { class: 'org-up', role: 'group', 'aria-label': '上级' }, up.map(p => workspaceNode(p))) : null,
     el('div', { class: `org-in ${up.length || side.length ? 'l1' : ''} ${up.length ? 'up' : ''}` }, el('div', { class: `org-self ${side.length ? 'sib' : ''}` }, workspaceNode(), down.length ? el('div', { class: 'org-kids', role: 'group', 'aria-label': '下级' }, down.length > 8 ? el('div', { class: 'org-tools' }, input('找工作间', '', 'search', scheduleSearchRender, undefined, homeFrame.form)) : null, down.filter(p => !homeFrame.form['找工作间'] || p.name.includes(homeFrame.form['找工作间'])).map(p => workspaceNode(p))) : null), side.length ? el('div', { class: 'org-side', role: 'group', 'aria-label': '平级' }, side.map(p => workspaceNode(p))) : null), free.length ? el('div', { class: 'org-free', role: 'group', 'aria-label': '还没标关系' }, free.map(p => workspaceNode(p))) : null))
 }
 function openArtifact(projectId: string, taskId: string, artifact: Artifact) {
@@ -1167,9 +1176,13 @@ function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, ar
   entry.setAttribute('aria-description', [kind, entry.getAttribute('aria-description')].filter(Boolean).join(' · '))
   return attachArtifactMenu(entry, projectId, taskId, artifact)
 }
+function artifactButton(projectId: string, taskId: string, artifact: Artifact, prefix?: string) {
+  return attachArtifactMenu(artifactRow(artifactTitle(artifact), artifact.label, artifact.version, artifactKindLabels[artifactKind(artifact)],
+    () => openArtifact(projectId, taskId, artifact), prefix), projectId, taskId, artifact)
+}
 function artifactButtons(projectId: string, t: FeedbackTask, ids?: string[]) {
   return t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired).map(ar =>
-    artifactEntry(button(`打开成果 · ${artifactTitle(ar)}`, () => openArtifact(projectId, t.id, ar), 'sm'), projectId, t.id, ar))
+    artifactButton(projectId, t.id, ar))
 }
 const maxInlineImageBytes = 10 * 1024 ** 2, maxInlineCachedImages = 40, maxInlineCachedBytes = 64 * 1024 ** 2
 const maxLocalImageConcurrency = 3
@@ -1488,8 +1501,8 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
   const images = matched.filter(ar => isInlineImageArtifact(projectId, ar))
   const others = matched.filter(ar => !isInlineImageArtifact(projectId, ar))
   const otherButtons = others.map(ar =>
-    artifactEntry(button(`打开成果 · ${artifactTitle(ar)}`, () => openArtifact(projectId, t.id, ar), 'sm'), projectId, t.id, ar))
-  if (!images.length) return otherButtons
+    artifactButton(projectId, t.id, ar))
+  if (!images.length) return cardArtifacts(otherButtons)
   const galleryKey = JSON.stringify([projectId, t.id, itemKey])
   const showAll = expandedGalleries.has(galleryKey)
   const visible = images.length > 4 && !showAll ? images.slice(0, 4) : images
@@ -1506,7 +1519,7 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
       return el('div', { class: 'artifact-thumb is-error', 'data-key': ar.id },
         previewFailure('artifact-thumb-fallback', `${title} · ${entry.error || '预览加载失败'}`,
           button('重试预览', () => { void loadInlineImage(cacheKey, true) }, 'sm'),
-          button('打开成果', () => openArtifact(projectId, t.id, ar), 'text sm')))
+          button('打开成果', () => openArtifact(projectId, t.id, ar), 'sm')))
     }
     const media = entry?.status === 'ready' && entry.url
       ? el('img', {
@@ -1530,11 +1543,10 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
         render()
       }, 'text sm artifact-gallery-more')
     : null
-  return [
+  return cardArtifacts(
     el('div', { class: `artifact-gallery ${single ? 'single' : 'grid'}`, 'data-key': 'gallery-' + itemKey },
       el('div', { class: 'artifact-gallery-grid' }, thumbs), toggle),
-    ...otherButtons
-  ]
+    ...otherButtons)
 }
 const isLongDetails = (value: string) => value.trim().length > 120 || value.split(/\r?\n/).length > 3
 function shortHash(value: string) {
@@ -1623,7 +1635,7 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
       const latest = choices(projectId)[k] ?? draft
       choose(projectId, { ...base, result, reviewTotal: latest?.reviewTotal, note: latest?.result === result ? latest.note : '', attachments: latest?.attachments,
         fingerprint: base.fingerprint ?? latest?.fingerprint }); render()
-    }, 'sm')
+    }, 'sm ' + (result === 'passed' ? 'tone-pass' : result === 'changes_requested' ? 'tone-rework' : 'tone-discard'))
     b.setAttribute('aria-pressed', String(draft?.result === result))
     return b
   }
@@ -1638,7 +1650,7 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
     }, undefined, {}, true, () => flushDrafts(projectId))
   }
   function feedbackCard(k: string, draft: Draft | undefined, ...content: any[]) {
-    const node = keyed(card(content), k)
+    const node = keyed(attentionCard(content), k)
     if (!draft || openAttempt(projectId)) return node
     const controls = row()
     if (draft.kind !== 'blocked') {
@@ -1655,7 +1667,7 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
         picker.multiple = true
         picker.onchange = () => { if (picker.files) add(picker.files) }
         picker.click()
-      }, 'text sm'))
+      }, 'sm'))
       for (const file of draft.attachments ?? []) {
         const remove = button('移除', () => {
           const latest = choices(projectId)[k] ?? draft
@@ -1711,13 +1723,13 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
               summaryImageBlock(projectId, t.id, 'decision', d.id, summaryTitle, d.summaryImage, d.hasSummaryImage, String(d.presentationRevision ?? 1)),
               plainTextDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'p', 'any')
             ]
-          : [decisionTime, collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any')],
+          : el('div', { class: 'card-head' }, collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any grow'), decisionTime),
         attentionArtifacts(projectId, t, `decision-${d.id}`, d.artifactIds),
-        [...d.options, '其他'].map(option => check(option, option === '其他' ? draft?.answer !== undefined && !d.options.includes(draft.answer) : draft?.answer === option,
+        cardActions([...d.options, '其他'].map(option => check(option, option === '其他' ? draft?.answer !== undefined && !d.options.includes(draft.answer) : draft?.answer === option,
           () => answer(option === '其他' ? '' : option), { type: 'radio', name: group, value: option })),
         draft?.answer !== undefined && !d.options.includes(draft.answer)
           ? input(`${decisionAnswerLabel} ${k}`, draft.answer, 'textarea', value => answer(value, true), undefined, {}, true, () => flushDrafts(projectId)) : null, noteField(k, draft),
-        row(resultButton(k, base, draft, 'discarded')))
+        row(resultButton(k, base, draft, 'discarded'))))
     }), acceptance.map(a => {
       const base = acceptanceDraft(t.id, a)
       const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
@@ -1731,17 +1743,17 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
             ]
           : collapsibleDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details, 'p', 'any'),
         attentionArtifacts(projectId, t, `acceptance-${a.id}`, a.artifactIds),
-        row(...Object.keys(feedbackActions).map(result => resultButton(k, base, draft, result))), noteField(k, draft))
+        cardActions(row(...Object.keys(feedbackActions).map(result => resultButton(k, base, draft, result))), noteField(k, draft)))
     }), blocked ? feedbackCard(k, draft, blockedTime, (() => {
       const blockedText = t.progress || t.goal || '任务受阻'
       return isLongDetails(blockedText)
         ? callout(collapsibleDetails(JSON.stringify([projectId, t.id, 'blocked', t.id]), blockedText, 'p', 'any')!, 'danger')
         : callout(blockedText, 'danger')
     })(),
-      draft?.result === 'discarded' ? noteField(k, draft) : input(`${blockedNoteLabel} ${k}`, draft?.note ?? '', 'textarea', note => {
+      cardActions(draft?.result === 'discarded' ? noteField(k, draft) : input(`${blockedNoteLabel} ${k}`, draft?.note ?? '', 'textarea', note => {
         const latest = choices(projectId)[k]
         chooseBuffered(projectId, { ...(latest?.result === 'discarded' ? base : latest ?? base), note })
-      }, undefined, {}, true, () => flushDrafts(projectId)), row(resultButton(k, base, draft, 'discarded'))) : null)
+      }, undefined, {}, true, () => flushDrafts(projectId)), row(resultButton(k, base, draft, 'discarded')))) : null)
     cards.dataset.feedbackProject = projectId
     return cards
   })
@@ -1846,7 +1858,7 @@ function dock() {
         return keyed(el('div', { class: 'row g2' }, el('details', { class: 'grow any' },
           el('summary', { class: 'any' }, `${status} · ${title}`), d.result ? tag(feedbackActions[d.result]) : null,
           [d.answer, d.note].filter(Boolean).map(value => el('div', { class: 'any', style: 'white-space:pre-wrap' }, value)),
-          (d.attachments ?? []).map(file => button(file.name, () => previewDraftFile(projectId, id, file), 'text sm'))),
+          (d.attachments ?? []).map(file => button(file.name, () => previewDraftFile(projectId, id, file), 'sm'))),
           button('', () => removeChoice(projectId, id), 'text icon sm', !!attempt, `移除 ${title}`, 'close')), projectId + id)
       }))),
       attempts.map(id => {
@@ -2137,8 +2149,9 @@ async function submitFeedback(only?: { projectId: string; key: string }) {
     }, 700)
   }, () => groups.some(({ id }) => isRemote(id) || feedbackRequests[id]?.rejected))
 }
+const taskTone = { working: 'work', decision: 'need', review: 'need', rework: 'work', completed: 'ok', blocked: 'bad', paused: 'idle' }
 function taskList(tasks: { id?: string; title: string; state: keyof typeof labels; updatedAt?: string; open?: () => any }[]) {
-  return tasks.length ? tasks.map((t, i) => keyed(item(t.title, [labels[t.state], t.updatedAt && relative(t.updatedAt)].filter(Boolean).join(' · '), t.open), t.id ?? String(i))) : emptyState('还没有任务')
+  return tasks.length ? tasks.map((t, i) => keyed(item(t.title, [labels[t.state], t.updatedAt && relative(t.updatedAt)].filter(Boolean).join(' · '), t.open, dot(taskTone[t.state])), t.id ?? String(i))) : emptyState('还没有任务')
 }
 function artifactTab(projectId: string, tasks: { id: string; title: string; artifacts: Artifact[]; updatedAt?: string }[], projectUpdatedAt?: string, revision?: number): ProjectTab {
   const latest = latestTaskArtifacts(tasks)
@@ -2154,14 +2167,14 @@ function artifactTab(projectId: string, tasks: { id: string; title: string; arti
         updateSubmittedProject(result.project)
         delete form.expiring
       }), 'danger sm'), button('取消', () => { delete form.expiring; render() }, 'sm'))
-        : button('标为过期', () => { form.expiring = key; render() }, 'text sm')
+        : button('标为过期', () => { form.expiring = key; render() }, 'sm')
       const entry = item(artifactTitle(artifact), summary, artifact.url || isRemote(projectId) ? () => openArtifact(projectId, task.id, artifact) : undefined)
       return keyed(card(artifactEntry(entry, projectId, task.id, artifact), controls), key)
     })
   } }
 }
 function projectLeadRow(label: string, tone: string, description?: string, controls?: HTMLElement) {
-  return el('div', { class: 'project-lead row g2 wrap' }, dot(tone), el('span', {}, label),
+  return el('div', { class: 'project-lead row g2 wrap' }, dot(tone), el('span', { class: 'h2' }, label),
     description ? el('span', { class: 'grow any' }, description) : null, controls)
 }
 function projectPage() {
@@ -2169,10 +2182,10 @@ function projectPage() {
   const p = current
   const reason = workspaceTarget && 'error' in workspaceTarget ? workspaceTarget.error : !workspaceTarget ? '正在查找项目工作区…' : ''
   const roleAgents = projectLeadPanel?.roleAgents
-  if (page.kind === 'project-settings') return [projectLeadSettings(p.ref.id), section('分工', ...(roleAgents?.length ? Object.entries(roles).map(([k, title]) => agentSelect(roleAgents, title, p.roles[k as keyof typeof roles])) : [bodyText(catalogIssue(roleAgents))]), button('保存', () => act(async () => { const s = await req('project.settings', { projectId: p.ref.id, revision: p.revision, roles: { design: form['设计'], code: form['代码'], review: form['审查'] } }); current = s.project; if (projectLeadPanel) projectLeadPanel.binding.revision = s.project.revision; markSaved(); notice = '已保存' }), 'primary', !roleAgents?.length || Object.values(roles).some(label => !form[label]))),
-    section('开放给了谁', peers().filter(peer => peer.state === 'active' && isProjectShared(p, peer)).map(peer => bodyText(peer.name))), small(`目录：${p.ref.path}`), button('导出记录', () => orca.files?.saveAs({ suggestedName: 'project-record.json', mimeType: 'application/json', data: JSON.stringify(p, null, 2) })),
+  if (page.kind === 'project-settings') return [projectLeadSettings(p.ref.id), sectionCard('分工', null, ...(roleAgents?.length ? Object.entries(roles).map(([k, title]) => agentSelect(roleAgents, title, p.roles[k as keyof typeof roles])) : [bodyText(catalogIssue(roleAgents))]), button('保存', () => act(async () => { const s = await req('project.settings', { projectId: p.ref.id, revision: p.revision, roles: { design: form['设计'], code: form['代码'], review: form['审查'] } }); current = s.project; if (projectLeadPanel) projectLeadPanel.binding.revision = s.project.revision; markSaved(); notice = '已保存' }), 'primary', !roleAgents?.length || Object.values(roles).some(label => !form[label]))),
+    sectionCard('开放给了谁', null, peers().filter(peer => peer.state === 'active' && isProjectShared(p, peer)).map(peer => bodyText(peer.name))), small(`目录：${p.ref.path}`), button('导出记录', () => orca.files?.saveAs({ suggestedName: 'project-record.json', mimeType: 'application/json', data: JSON.stringify(p, null, 2) })),
     button(p.hidden ? '恢复显示' : '隐藏项目', () => act(async () => { await req('project.visibility', { projectId: p.ref.id, revision: p.revision, hidden: !p.hidden }); await go({ kind: 'home' }, true); await refresh() })),
-    section('删除项目', callout('先导出记录，再从 Orca 移除项目并删除工作间记录，磁盘文件保留。有打开的会话时会拒绝。'), check('确认删除这个项目的全部工作间记录', !!form.delete, v => { form.delete = v; render() }), button('删除项目', () => act(async () => { const result = await req('project.delete', { projectId: p.ref.id, revision: p.revision, confirm: p.ref.id }); clearChoices(p.ref.id); await go({ kind: 'home' }, true); await refresh(); notice = `已删除，记录已导出：${result.exportPath}` }), 'danger', !form.delete))]
+    sectionCard('删除项目', null, callout('先导出记录，再从 Orca 移除项目并删除工作间记录，磁盘文件保留。有打开的会话时会拒绝。'), check('确认删除这个项目的全部工作间记录', !!form.delete, v => { form.delete = v; render() }), button('删除项目', () => act(async () => { const result = await req('project.delete', { projectId: p.ref.id, revision: p.revision, confirm: p.ref.id }); clearChoices(p.ref.id); await go({ kind: 'home' }, true); await refresh(); notice = `已删除，记录已导出：${result.exportPath}` }), 'danger', !form.delete))]
   if (page.kind === 'task') {
     const t = p.tasks.find(t => t.id === page.id)
     if (!t) return callout('任务已不存在，请返回项目。')
@@ -2193,14 +2206,14 @@ function projectPage() {
       return h?.revision === a.revision ? [historyRow(a.title, h, acceptanceStatuses[h.result],
         { itemId: a.id, kind: 'acceptance' }, a.artifactIds, h.result === 'passed' ? '通过留言' : undefined)] : []
     })]
-    return [row(tag(labels[taskState(t)]), small(`${p.ref.name} · ${relative(t.updatedAt)}更新`)),
+    return [row(tag(labels[taskState(t)], taskTone[taskState(t)]), small(`${p.ref.name} · ${relative(t.updatedAt)}更新`)),
       page.fromInbox ? null : feedbackCards(p.ref.id, [t]),
-      section('进展', el('p', { class: 'any' }, t.progress)),
-      section('现在谁在做', !live.ok ? bodyText(agentStatusText()) : workers.length ? workers.map(a => agentRow(a)) : emptyState('暂无执行者'),
+      sectionCard('进展', null, el('p', { class: 'any' }, t.progress)),
+      sectionCard('现在谁在做', null, !live.ok ? bodyText(agentStatusText()) : workers.length ? workers.map(a => agentRow(a)) : emptyState('暂无执行者'),
         live.ok && live.truncated ? bodyText('agent 状态未全部读取') : null),
-      fold(active.key + '-goal', '目标', () => el('p', { class: 'any' }, t.goal), undefined, true),
+      fold(active.key + '-goal', '目标', () => el('p', { class: 'any' }, t.goal), { defaultOpen: true }),
       artifact ? fold(active.key + '-artifacts', '成果', () => [
-        artifactEntry(button(artifactTitle(artifact), () => openArtifact(p.ref.id, t.id, artifact), 'sm'), p.ref.id, t.id, artifact),
+        artifactButton(p.ref.id, t.id, artifact, ''),
         page.fromInbox ? artifactButtons(p.ref.id, t, t.artifacts.filter(a => a.id !== artifact.id).map(a => a.id)) : null
       ]) : null,
       records.length ? fold(active.key + '-records', '反馈', () => records) : null]
@@ -2220,7 +2233,7 @@ function projectPage() {
       const result = await req('project.openMain', { projectId: p.ref.id })
       notice = result.multipleConversations ? '已打开项目所在的工作区；如果有多个对话，点一下主会话的标签' : '已打开项目所在的工作区'
     } catch (e) { await loadPage(); throw e }
-  }), 'text sm', !!reason, reason)
+  }), 'sm', !!reason, reason)
   return [waiting ?? projectLeadRow('主会话', projectLead?.session?.online === 'online' ? 'ok' : '', p.runId ? leadDescription(projectLead, '主会话') : undefined,
       p.runId ? openMain : unboundActions()),
     waiting ? null : pendingLead(projectLead?.takeover), reason ? callout(reason) : null,
@@ -2238,7 +2251,7 @@ function sharingFields(p: LinksSnapshot['peers'][number]) {
   const scope = select('开放范围', scopes, draft.scope, v => { draft.scope = v as Sharing['scope']; if (v !== 'details') draft.delegateFeedback = false; markDirty(); form.touched = true; render() })
   return [scope, check('允许对方代为处理', draft.delegateFeedback === true, v => { draft.delegateFeedback = v; markDirty(); form.touched = true; render() }, { disabled: p.state !== 'active' || draft.scope !== 'details' }),
     draft.scope === 'details' ? bodyText('对方提交的决定、验收和受阻答复会直接在本机生效。') : null,
-    draft.scope !== 'none' ? section('开放哪些项目',
+    draft.scope !== 'none' ? sectionCard('开放哪些项目', null,
     row(check('全部项目', draft.allProjects, v => { markDirty(); form.touched = true; draft.allProjects = v; render() }, { 'data-focus': 'all-projects' }), bodyText('以后新加的项目也会自动开放给对方')),
     all.projects.map(pr => check(pr.ref.name, isProjectShared(pr, draft), v => {
       markDirty(); form.touched = true; draft.projectIds = v ? [...draft.projectIds, pr.ref.id] : draft.projectIds.filter(id => id !== pr.ref.id)
@@ -2312,11 +2325,11 @@ function peerPage() {
   })
   const summary = [scopes[p.scope], p.scope !== 'none' && (sharesAllProjects(p) ? '全部项目' : p.projectIds.length + ' 个项目'),
     p.scope === 'details' && (p.delegateFeedback ? '允许代为处理' : '仅查看')].filter(Boolean).join(' · ')
-  return [row(tag(statuses[p.status], p.status === 'connected' ? 'ok' : ''), small('最后同步 ' + relative(p.lastSyncAt))),
-    section('组织关系', row(Object.entries({ above: '上级', peer: '平级', below: '下级', none: '不标' }).map(([value, title]) =>
+  return [row(tag(statuses[p.status], connectionTone(p.status) || 'idle'), small('最后同步 ' + relative(p.lastSyncAt))),
+    sectionCard('组织关系', null, row(Object.entries({ above: '上级', peer: '平级', below: '下级', none: '不标' }).map(([value, title]) =>
       check(title, relationship === value, () => changeRelation(value), { type: 'radio', name: active.key + '-relation', value, disabled: p.state !== 'active' })))),
-    section('向对方开放', editing ? sharingFields(p) : row(bodyText(summary),
-      button('修改', () => { form.editingSharing = true; render(); root.querySelector<HTMLElement>('[data-focus="开放范围"]')?.focus() }, 'text sm'))),
+    sectionCard('向对方开放', null, editing ? sharingFields(p) : row(bodyText(summary),
+      button('修改', () => { form.editingSharing = true; render(); root.querySelector<HTMLElement>('[data-focus="开放范围"]')?.focus() }, 'sm'))),
     editing || relationship !== original ? row(button('保存', save, 'primary', p.state !== 'active'),
       button('取消', () => { active.form = form = {}; markSaved(); render() })) : null,
     row(check('确认断开', !!form.revoke, v => { form.revoke = v; render() }), button('断开连接', () => act(async () => {
@@ -2347,18 +2360,18 @@ function linksPage() {
         delete form.invitation
         if (all.links?.listening) notice = '监听地址已更新'
       }, false)) : null)) : null,
-    name, button('保存名称', () => act(async () => {
+    card(name, button('保存名称', () => act(async () => {
       all.links = await req('workspace.links', { operation: 'rename', revision: s.revision, name: form['工作间名称'] })
       form['工作间名称'] = all.links!.name
       notice = '名称已保存'
-    }), '', !form['工作间名称'].trim() || form['工作间名称'].trim() === s.name),
-    button('邀请', () => act(async () => {
+    }), '', !form['工作间名称'].trim() || form['工作间名称'].trim() === s.name)),
+    card(button('邀请', () => act(async () => {
       const { invitation, ...links } = await req('workspace.links', { operation: 'invite' })
       all.links = links
       for (const key of ['监听 IP', '端口', '访问地址', 'enabled']) delete form[key]
       form.invitation = invitation
       notice = '已生成连接码'
-    }), 'primary'),
+    }), s.error || form['对方的连接码']?.trim() ? '' : 'primary'),
     invitation && code && Date.parse(invitation.expiresAt) > Date.now() ? card(
       small(`有效至 ${new Date(invitation.expiresAt).toLocaleTimeString()}`), code,
       row(button('复制连接码', async () => {
@@ -2380,14 +2393,14 @@ function linksPage() {
         all.links = await req('workspace.links', { operation: 'cancel-invite' })
         delete form.invitation
         notice = '已取消连接码'
-      })))) : null,
-    input('对方的连接码', '', 'textarea', () => render()),
+      })))) : null),
+    card(input('对方的连接码', '', 'textarea', () => render()),
     button('加入', () => act(async () => {
       const previous = new Set(peers().map(p => p.id))
       all.links = await req('workspace.links', { operation: 'join', code: form['对方的连接码'].trim() })
       notice = peers().some(p => !previous.has(p.id) && p.status === 'pending') ? '连接结果待核对，请刷新原连接' : '已加入工作间'
       form['对方的连接码'] = ''
-    }), 'primary', !form['对方的连接码'].trim()),
+    }), !s.error && form['对方的连接码'].trim() ? 'primary' : '', !form['对方的连接码'].trim())),
     fold(active.key + '-advanced', '高级', () => [
       check('启用工作间连接', form.enabled ?? s.enabled, v => { markDirty(); form.enabled = v }),
       input('监听 IP', s.host), input('端口', String(s.port), 'number'), input('访问地址', s.publicUrl),
@@ -2418,14 +2431,14 @@ function a2aCurrentSection(entries: any[] | undefined) {
     (e.notification !== undefined && !['sent', 'none'].includes(e.notification))
   )
   if (active.length) {
-    return section('当前往来', active.slice(-10).map((e: any) => card(
+    return sectionCard('当前往来', null, active.slice(-10).map((e: any) => card(
       exchangeLabel(e),
       e.error ? callout(e.error, 'danger') : null,
       e.task?.status?.timestamp ? small(relative(e.task.status.timestamp)) : null
     )))
   }
   const latest = entries.at(-1)
-  return section('最近往来', row(bodyText(exchangeLabel(latest)), latest.task?.status?.timestamp && small(relative(latest.task.status.timestamp))))
+  return sectionCard('最近往来', null, row(bodyText(exchangeLabel(latest)), latest.task?.status?.timestamp && small(relative(latest.task.status.timestamp))))
 }
 function connectionPage() {
   if (all.connectionsError) return connectionDirectoryIssue(all.connectionsError)
@@ -2450,16 +2463,16 @@ function connectionPage() {
   }, false)
   return [active.error ? detailReadState('连接设置') : null,
     c ? card(row(el('strong', { class: 'any' }, c.name), bodyText(type === 'a2a' ? 'A2A agent' : '飞书'),
-      tag(connectionStates[c.state as keyof typeof connectionStates], connected ? 'ok' : '')),
+      tag(connectionStates[c.state as keyof typeof connectionStates], connectionTone(c.state) || 'idle')),
       row(type === 'a2a' ? button('检查连接', checkConnection, 'sm', !c.enabled) : null,
         connected ? button(editing ? '取消编辑' : '编辑配置', toggle, 'sm') : null),
       !connected && c.message ? callout(c.message, 'danger') : null) : null,
-    editing ? [
+    editing ? card(
       !c ? select('类型', { a2a: 'A2A agent（Hermes 等）', feishu: '飞书' }, 'a2a', () => render()) : null,
       input('名字', c?.name || ''), check('启用这个连接', form.enabled ?? c?.enabled ?? false, v => { markDirty(); form.enabled = v; render() }),
     type === 'a2a' ? [input('对方的地址', a?.url || ''), input('对方的令牌', '', 'password'), input('主 agent 监听端口', String(a?.port ?? 0), 'number'), input('主 agent 的令牌', '', 'password'), a?.listening ? bodyText(a.listening) : null, approval === null ? bodyText('正在读取审批方式…') : approval ? bodyText(`电脑操作的批准：${approval}`) : null, c && (a?.inboundSecretSaved || a?.outboundSecretSaved) ? bodyText('令牌已保存时，留空保留。') : null] : [input('App ID', f?.feishu.appId || ''), input('App Secret', '', 'password'), input('允许的用户', f?.feishu.senderIds.join('\n') || '', 'textarea'), input('允许的会话', f?.feishu.chatIds.join('\n') || '', 'textarea')],
     button('保存', () => act(async () => { const split = (s: string) => s.split(/[\n,，]/).map(s => s.trim()).filter(Boolean); const result = await req('workspace.connections', { operation: 'save', ...(c ? { connectionId: c.id } : { type }), name: form['名字'], ...(type === 'a2a' ? { revision: a?.revision ?? 0, enabled: form.enabled ?? c?.enabled ?? false, url: form['对方的地址'], port: Number(form['主 agent 监听端口']), inboundToken: form['主 agent 的令牌'], outboundToken: form['对方的令牌'] } : { revision: f?.revision ?? 0, feishu: { enabled: form.enabled ?? c?.enabled ?? false, appId: form['App ID'], senderIds: split(form['允许的用户']), chatIds: split(form['允许的会话']) }, appSecret: form['App Secret'] }) }); markSaved(); if (active.data) active.data.connection = result; active.form = {}; form = active.form; detail = result; active.page = { kind: 'connection', id: result.connection.id }; page = active.page; remember(); await refresh(); notice = '已保存' }), 'primary'),
-    c ? [check('确认删除这个连接的设置、凭据和往来记录', !!form.delete, v => { form.delete = v; render() }), button('删除连接', () => act(async () => { await req('workspace.connections', { operation: 'delete', connectionId: c.id, confirm: true }); back(false, true); await refresh() }), 'danger', !form.delete)] : null] : null, a ? a2aCurrentSection(a.entries) : null]
+    c ? [check('确认删除这个连接的设置、凭据和往来记录', !!form.delete, v => { form.delete = v; render() }), button('删除连接', () => act(async () => { await req('workspace.connections', { operation: 'delete', connectionId: c.id, confirm: true }); back(false, true); await refresh() }), 'danger', !form.delete)] : null) : null, a ? a2aCurrentSection(a.entries) : null]
 }
 function backupDescription(binding: WorkspaceBinding) {
   const b = binding.backup
@@ -2504,9 +2517,9 @@ function leadChoices(w: WorkspaceBinding, sessions: AgentSession[] | undefined, 
   project = false, firstSetup?: { confirmation?: string; blocked: boolean }) {
   const label = project ? '主会话' : '主 agent'
   return [pendingLead(w.takeover, () => choose({ mode: 'cancel' }), !project),
-    section('在线会话', sessions?.map(s => card(row(el('span', { class: 'grow any' }, s.title || agentName(s.agent)),
+    sectionCard('在线会话', null, sessions?.map(s => card(row(el('span', { class: 'grow any' }, s.title || agentName(s.agent)),
       w.session?.handle === s.handle ? tag(`当前${label}`) : button(project || w.runId ? '换成它' : firstSetup?.confirmation ? '完成首次设置并绑定' : '设为主 agent',
-        () => choose({ mode: 'existing', handle: s.handle }), 'primary', firstSetup?.blocked)),
+        () => choose({ mode: 'existing', handle: s.handle }), '', firstSetup?.blocked)),
     bodyText(project ? agentName(s.agent) : `${agentName(s.agent)} · ${s.workspaceName} · ${s.path}`))),
     !sessions ? detailReadState('在线会话') : !sessions.length ? emptyState('没有可接管的在线会话') : null)]
 }
@@ -2525,10 +2538,10 @@ function waitingProjectCard(id: string, binding?: WorkspaceBinding) {
 }
 function projectLeadSettings(id: string) {
   const data = projectLeadPanel
-  if (!data) return section('主会话', skeleton())
+  if (!data) return sectionCard('主会话', null, skeleton())
   const w = data.binding
   const waiting = waitingProjectCard(id, w)
-  if (waiting) return section('主会话', waiting)
+  if (waiting) return sectionCard('主会话', null, waiting)
   const choose = (input: ProjectSwitchChoice) => chooseProjectLead(id, w.revision, input)
   const actingBackup = data.backupPrimaryUnavailable ? w.backup : undefined
   const backupSession = data.sessions.find(s => s.handle === actingBackup?.handle)
@@ -2548,7 +2561,7 @@ function projectLeadSettings(id: string) {
   }
   const duplicate = changes.backup ? [newPrimary, primaryAgent].includes(newBackup)
     : !('backup' in changes) && !!newPrimary && current?.leadAgents?.backup?.agent === newPrimary
-  return section('主会话', el('p', { class: 'any' }, leadDescription(w, '主会话')),
+  return sectionCard('主会话', null, el('p', { class: 'any' }, leadDescription(w, '主会话')),
     backupSession && w.takeover?.state !== 'sending' ? button('将当前代管备用转正为主会话', () => choose({ mode: 'promote' }), 'primary') : null,
     backupStatus(w, id), leadChoices(w, data.sessions.filter(s => s.handle !== backupSession?.handle), choose, true),
     agents.length ? section('启动偏好', primarySelect,
@@ -2613,7 +2626,7 @@ function mainPage() {
     render()
   }
   return [ready ? card(row(el('strong', { class: 'any' }, w.bot?.name || w.session?.title || '主 agent'),
-      w.session ? bodyText(agentName(w.session.agent)) : null, tag(mainAgentStates[status], status === 'online' ? 'ok' : '')),
+      w.session ? bodyText(agentName(w.session.agent)) : null, tag(mainAgentStates[status], status === 'online' ? 'ok' : 'idle')),
       w.bot?.reason ? bodyText(w.bot.reason) : null,
       row(button(editing ? '取消更换' : '更换主 agent', toggle, 'sm')))
     : bodyText(leadDescription(w, '主 agent')),
@@ -2624,7 +2637,7 @@ function mainPage() {
     editing && bots.length ? tabButtons('切换方式', [{ id: 'bot', name: 'bot' }, { id: 'new', name: '新会话' }], mode, id => { form.mainMode = id; render() }) : null,
     form.mainError && form.mainError !== setup?.error ? callout(form.mainError, 'danger') : null,
     setup?.error ? callout(setup.error, 'danger') : null,
-    confirmation && setup ? section(w.runId ? '修复本机设置' : '首次设置',
+    confirmation && setup ? sectionCard(w.runId ? '修复本机设置' : '首次设置', null,
       el('ul', { class: 'setup-paths' }, setup.paths.map(file => el('li', {}, file))),
       small('备份与执行记录：' + setup.backupRoot),
       w.runId ? button('确认修复', () => mainAction(() => req('workspace.setup', { confirmation }, 60_000)), 'primary', codexHomeChanged) : null) : null,
@@ -2634,7 +2647,7 @@ function mainPage() {
         const result = await req('workspace.setup.codexHome', { path: frame.form.CODEX_HOME })
         frame.form.CODEX_HOME = result.path
       }), 'sm', !codexHomeChanged))) : null,
-    editing && targets ? el('div', { class: 'sec', role: bots.length ? 'tabpanel' : undefined, id: active.key + '-tab' }, mode === 'bot'
+    editing && targets ? el('div', { class: 'sec sec-card', role: bots.length ? 'tabpanel' : undefined, id: active.key + '-tab' }, mode === 'bot'
       ? [select('Bot', Object.fromEntries(bots.map(b => [b.id, b.name])), bot!.id, () => { delete form['Bot 代理']; render() }),
         botAgents.length ? select('Bot 代理', Object.fromEntries(botAgents.map(id => [id, agentName(id)])), selected ?? '', () => render()) : callout('该 bot 暂无可启动的代理'),
         button(firstConfirmation ? '完成首次设置并设为主 bot' : currentBot ? '切换代理' : '设为主 bot',
@@ -2659,16 +2672,16 @@ const connectionDirectoryIssue = (message: string) => [callout(message, 'danger'
 function settingsPage() {
   return [
     all.versionLabel ? small(all.versionLabel) : null,
-    mainAgentLine(all.workspace.session, () => go({ kind: 'main' }), !!all.workspace.runId, false),
-    all.connectionsError ? connectionDirectoryIssue(all.connectionsError) : row(bodyText('外部连接'),
-      all.connections?.map(c => button(c.name, () => go({ kind: 'connection', id: c.id }), 'text sm')),
-      button('添加连接', () => go({ kind: 'connection' }), 'text sm')),
-    all.linksError ? connectionDirectoryIssue(all.linksError) : row(bodyText('工作间连接'),
-      button('邀请或加入', () => go({ kind: 'links' }), 'text sm'),
-      peers().map(p => button(p.name, () => go({ kind: 'peer', id: p.id }), 'text sm'))),
-    section('当前设备',
+    sectionCard('主 agent', null, mainAgentLine(all.workspace.session, () => go({ kind: 'main' }), !!all.workspace.runId, false)),
+    sectionCard('外部连接', all.connectionsError ? null : button('添加连接', () => go({ kind: 'connection' }), 'sm'),
+      all.connectionsError ? connectionDirectoryIssue(all.connectionsError) : all.connections?.length ? row(connectionChips()) : emptyState('暂无外部连接')),
+    sectionCard('工作间连接', all.linksError ? null : button('邀请或加入', () => go({ kind: 'links' }), 'sm'),
+      all.linksError ? connectionDirectoryIssue(all.linksError) : peers().length
+        ? row(peers().map(p => keyed(entityChip(p.name, () => go({ kind: 'peer', id: p.id }), connectionTone(p.status), statuses[p.status]), p.id)))
+        : emptyState('尚未连接其他工作间')),
+    sectionCard('当前设备', null,
       select('我在哪台电脑上', Object.fromEntries((all.machines ?? []).map(m => [m.id, m.name])), 'local', v => { active.dirty = false; persist('panel.machine', v) })),
-    section('隐藏的项目', all.hidden?.length ? all.hidden.map(p => keyed(item(p.name, p.path, () => go({ kind: 'project-settings', projectId: p.id })), p.id)) : emptyState('没有隐藏的项目'))]
+    sectionCard('隐藏的项目', null, all.hidden?.length ? all.hidden.map(p => keyed(item(p.name, p.path, () => go({ kind: 'project-settings', projectId: p.id })), p.id)) : emptyState('没有隐藏的项目'))]
 }
 function titleOf(f: Frame) {
   const p = f.page, project = f.data?.current, peer = all?.links?.peers.find(x => x.id === p.id)
@@ -2700,7 +2713,7 @@ function backButton() {
   const parent = stack.at(-2)!, title = wideInbox && parent === homeFrame ? '组织' : titleOf(parent)
   return returnButton(title, () => back(), !wideInbox && parent === homeFrame && all ? total() : 0)
 }
-const projectSettingsButton = () => page.kind === 'project' && !page.pid ? button('项目设置', () => go({ kind: 'project-settings', projectId: page.projectId }), 'text sm') : null
+const projectSettingsButton = () => page.kind === 'project' && !page.pid ? button('项目设置', () => go({ kind: 'project-settings', projectId: page.projectId }), 'sm') : null
 function layer(f: Frame, isTop: boolean) {
   const skip = !isTop && f.mounted
   const contents = skip ? null : isTop ? content() : null
@@ -2720,13 +2733,13 @@ function render() {
   try {
     beginRender()
     const atHome = active === homeFrame, depth = stack.length - 1, masked = !wideInbox && !atHome
-    const refreshButton = button('', () => refresh(true), `text icon${refreshing ? ' spin' : ''}`, refreshing, '刷新', 'refresh')
-    const homeButton = !wideInbox && depth > 1 ? button('', () => back(true), 'text sm', false, '回首页', 'home') : null
+    const refreshButton = button('', () => refresh(true), `icon${refreshing ? ' spin' : ''}`, refreshing, '刷新', 'refresh')
+    const homeButton = !wideInbox && depth > 1 ? button('', () => back(true), 'sm', false, '回首页', 'home') : null
     if (homeButton && total()) homeButton.append(pill(total())!)
     const header = toolbar(true, busy,
       masked ? backButton() : null, pageHeading('h1', masked ? active : homeFrame),
       masked ? projectSettingsButton() : null, homeButton, refreshButton,
-      !masked ? button('', () => go({ kind: 'settings' }, true), 'text icon', false, '设置', 'settings') : null)
+      !masked ? button('', () => go({ kind: 'settings' }, true), 'icon', false, '设置', 'settings') : null)
     const skipHome = masked && homeFrame.mounted
     const homeLayer = pageLayer(homeFrame.key, '组织首页', !masked, leaving === homeFrame, atHome ? direction : '', skipHome, skipHome ? null : home(), true)
     if (!masked) homeFrame.mounted = true

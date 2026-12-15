@@ -8,83 +8,114 @@
 .artifact-menu{position:fixed;z-index:10;display:grid;max-width:calc(100vw - 8px);max-height:calc(100vh - 8px);overflow:auto;padding:4px;border-radius:var(--r-lg);background:var(--orca-popover);color:var(--orca-popover-foreground);box-shadow:0 4px 20px color-mix(in oklab,var(--orca-foreground) 20%,transparent);font:400 14px/20px var(--ab-font)}
 .artifact-menu .btn{justify-content:flex-start;color:inherit;font:inherit}
 .artifact-menu .btn:focus-visible{outline:2px solid var(--orca-ring);outline-offset:-2px}
-:root{--ab-font:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+:root{--ab-font:"Geist",-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;
   --ab-need:#f05100;--ab-need-text:#c53c00;--ab-work:#edb200;--ab-done:#00bb7f;--ab-done-text:#007956;--ab-idle:color-mix(in oklab,#737373 50%,transparent);
+  --ab-border-subtle:color-mix(in oklab,var(--orca-foreground) 8%,transparent);
+  --ab-border:color-mix(in oklab,var(--orca-foreground) 12%,transparent);
+  --ab-border-strong:color-mix(in oklab,var(--orca-foreground) 22%,transparent);
+  --s-control:color-mix(in oklab,var(--orca-foreground) 4.5%,var(--s-card));
+  --ab-work-text:#9a6700;--ab-bad-text:#bc1523;
+  --ab-work-bg:color-mix(in oklab,var(--ab-work) 12%,transparent);
+  --ab-done-bg:color-mix(in oklab,var(--ab-done) 12%,transparent);
+  --ab-need-bg:color-mix(in oklab,var(--ab-need) 12%,transparent);
+  --ab-bad-bg:color-mix(in oklab,var(--orca-destructive) 10%,transparent);
   --r-sm:calc(var(--orca-radius)*.6);--r-md:calc(var(--orca-radius)*.8);--r-lg:var(--orca-radius);--r-xl:calc(var(--orca-radius)*1.4);
   --shadow-xs:0 1px 2px 0 #0000000d;--shadow-sm:0 1px 3px 0 #0000001a,0 1px 2px -1px #0000001a;
   --s-block:var(--orca-muted);--s-card:var(--orca-card);
   --hover:color-mix(in oklab,var(--orca-foreground) 8%,transparent);--fill:color-mix(in oklab,var(--orca-foreground) 6%,transparent);
   --wire:color-mix(in srgb,var(--orca-foreground) 22%,transparent)}
-html.dark{--ab-need:#fe6e00;--ab-need-text:#ffb96d;--ab-done-text:#5ee9b5;--s-block:var(--orca-card);--s-card:var(--orca-secondary)}
+html.dark{
+  --ab-border-subtle:color-mix(in oklab,var(--orca-foreground) 11%,transparent);
+  --ab-border:color-mix(in oklab,var(--orca-foreground) 16%,transparent);
+  --ab-border-strong:color-mix(in oklab,var(--orca-foreground) 28%,transparent);
+  --s-control:color-mix(in oklab,var(--orca-foreground) 8%,var(--s-card));
+  --ab-work-text:#fcd34d;--ab-bad-text:#ff9398;
+  --ab-need:#fe6e00;--ab-need-text:#ffb96d;--ab-done-text:#5ee9b5;--s-block:var(--orca-card);--s-card:var(--orca-secondary)}
 html.light{color-scheme:light}html.dark{color-scheme:dark}
 /* Geist 是 Orca 界面的默认字体（SIL OFL 1.1），这里内嵌是为了离线也能显示成 Orca 的样子。实现时把字体文件放进插件，用相对路径引用。 */
 @font-face{font-family:Geist;src:url(./assets/Geist.woff2)format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
 
-/* ③ 面板里的样式。数值照 Orca 的组件写；全页没有一条边框线，层次靠底色深浅、Orca 的细阴影和间距。每种部件只有一个样子。 */
 *{box-sizing:border-box}
 body{margin:0}
 .panel{--ab-t-fast:.15s;--ab-ease:cubic-bezier(.4,0,.2,1);--ab-t-open:.2s;--ab-t-close:.18s;--ab-t-page:.18s;--ab-ease-out:cubic-bezier(0,0,.2,1);--ab-shift:16px;
   font:400 14px/20px var(--ab-font);letter-spacing:.01em;-webkit-font-smoothing:antialiased;color:var(--orca-foreground);background:var(--orca-background);height:100%;container-type:inline-size;
   display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:0;padding:0;overflow:hidden;position:relative}
-.panel button,.panel input,.panel select,.panel textarea{font:inherit;letter-spacing:inherit;color:inherit;margin:0}
+:where(.panel) :where(button,input,select,textarea){font:inherit;letter-spacing:inherit;color:inherit;margin:0}
 /* 键盘焦点：Orca 的 3px 光圈（ring 色的一半），是外发光，不是边框 */
 .panel :focus-visible{outline:none;box-shadow:0 0 0 3px color-mix(in oklab,var(--orca-ring) 50%,transparent)}
 .stack{display:flex;flex-direction:column;min-width:0}.row{display:flex;align-items:center;min-width:0}
 .g2{gap:8px}.g3{gap:12px}.between{justify-content:space-between}.wrap{flex-wrap:wrap}.grow{flex:1;min-width:0}.none{flex:none}
-.panel .muted{color:var(--orca-muted-foreground)}.xs{font-size:12px;line-height:16px}
+.panel .muted{color:var(--orca-muted-foreground)}.xs{font-size:12px;line-height:16px;font-weight:400}
 .trunc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.any{overflow-wrap:anywhere}
 .i{display:inline-flex;flex:none;width:16px;height:16px}.i svg{width:100%;height:100%;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 
-/* 标题三种：页面标题 16/600、区块标题 14/600（Orca 组件式面板的一、二级标题），小标题 12/600（Orca 仪表盘每一栏的标题） */
-.h1{margin:0;font-size:16px;line-height:24px;font-weight:600}
+.h1{margin:0;font-size:16px;line-height:24px;font-weight:700}
 .h2{margin:0;font-size:14px;line-height:20px;font-weight:600}
 .sec{display:flex;flex-direction:column;gap:8px;min-width:0}
 .setup-paths{margin:0;padding-inline-start:20px;overflow-wrap:anywhere}
-.sec-h{display:flex;align-items:center;gap:8px;min-height:24px}
+.sec-h{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-height:24px}
 
-/* 按钮：照 Orca 的 Button。主按钮是 default 变体（主色实底）；文字按钮是 ghost；危险操作是 destructive。
-   次要按钮：Orca 的 secondary 是 --orca-secondary 实底，但我们的块和卡片正好也是这个颜色，放上去会看不见，
-   所以用 Orca 的 foreground/8% 半透明底，在哪种底色上都是浅浅的一块。高度是 Orca 的 sm（32）和 xs（24）。都没有边框。 */
-.btn{display:inline-flex;flex:none;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border:0;border-radius:var(--r-md);background:var(--hover);font-weight:500;white-space:nowrap;cursor:pointer;max-width:100%;transition:background-color .15s}
-.btn:hover{background:color-mix(in oklab,var(--orca-foreground) 13%,transparent)}
-.btn.primary{background:var(--orca-primary);color:var(--orca-primary-foreground)}
-.btn.primary:hover{background:color-mix(in oklab,var(--orca-primary) 90%,transparent)}
-.btn.text{background:transparent}
-.btn.text:hover{background:var(--hover)}
-.btn.danger{background:var(--orca-destructive);color:#fff}
-html.dark .btn.danger{background:color-mix(in oklab,var(--orca-destructive) 60%,transparent)}
-.btn.danger:hover{background:color-mix(in oklab,var(--orca-destructive) 90%,transparent)}
+/* 操作按钮 */
+.btn{display:inline-flex;flex:none;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 12px;border:1px solid var(--ab-border);border-radius:var(--r-md);background:var(--s-control);font-weight:500;white-space:nowrap;cursor:pointer;max-width:100%;transition:background-color .15s,border-color .15s}
+.btn:hover{border-color:var(--ab-border-strong);background:color-mix(in oklab,var(--orca-foreground) 8%,var(--s-control))}
+.btn.primary{background:var(--orca-primary);color:var(--orca-primary-foreground);border-color:transparent}
+.btn.primary:hover{background:color-mix(in oklab,var(--orca-primary) 90%,var(--orca-background))}
+.btn.text{background:transparent;border-color:transparent;color:var(--orca-muted-foreground)}
+.btn.text:hover{background:var(--hover);color:var(--orca-foreground)}
+.btn.danger{background:var(--orca-destructive);color:#fff;border-color:transparent}
+.btn.danger:hover{background:color-mix(in oklab,var(--orca-destructive) 90%,black)}
 .btn.sm{height:24px;padding:0 8px;gap:4px;font-size:14px;line-height:20px}
 .btn.icon{width:32px;padding:0}
-.btn[aria-pressed=true]{background:var(--orca-primary);color:var(--orca-primary-foreground)}
-.btn:disabled{opacity:.5;pointer-events:none}
+.btn.tone-pass{--tone:var(--ab-done);--ink:var(--ab-done-text);--tint:var(--ab-done-bg);--solid:#007956}
+.btn.tone-rework{--tone:var(--ab-work);--ink:var(--ab-work-text);--tint:var(--ab-work-bg);--solid:var(--ab-work)}
+.btn.tone-discard{--tone:var(--orca-destructive);--ink:var(--ab-bad-text);--tint:transparent;--solid:var(--orca-destructive)}
+.btn[aria-pressed]{height:30px;color:var(--ink);background:var(--tint);border-color:color-mix(in oklab,var(--tone) 32%,transparent)}
+.btn[aria-pressed=false]:hover{background:color-mix(in oklab,var(--tone) 20%,transparent);border-color:var(--tone)}
+.btn.tone-discard[aria-pressed=false]:hover{background:var(--ab-bad-bg)}
+.btn[aria-pressed=true]{background:var(--solid);border-color:var(--solid);color:white}
+.btn.tone-rework[aria-pressed=true]{color:#281d00}
+html.dark :is(.btn.danger,.btn.tone-discard[aria-pressed=true]){background-image:linear-gradient(#0004,#0004)}
+.entity-chip:disabled,.btn:disabled{opacity:.5;pointer-events:none}
 .btn[aria-busy=true]{opacity:.8}
 .spinner{width:12px;height:12px;flex:none;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:ab-spin .8s linear infinite}
 @keyframes ab-spin{to{transform:rotate(360deg)}}
 
 /* 件数、标签、状态点。颜色全是 Orca 自己的：橙＝agent 在等你（--agent-question），黄＝工作中，绿＝完成和在线，红＝受阻和出错，灰＝空闲和离线。
    标签的配法照 Orca 仪表盘里的小胶囊：状态色 10% 到 15% 的底加同色的字，没有边。 */
-.pill{flex:none;min-width:18px;height:18px;padding:0 6px;border-radius:999px;background:color-mix(in oklab,var(--ab-need) 15%,transparent);color:var(--ab-need-text);font-size:11px;line-height:18px;font-weight:600;text-align:center;font-variant-numeric:tabular-nums}
+.pill{flex:none;min-width:18px;height:18px;padding:0 6px;border-radius:999px;background:var(--ab-need-bg);color:var(--ab-need-text);font-size:11px;line-height:18px;font-weight:600;text-align:center;font-variant-numeric:tabular-nums}
 .status-chip{display:inline-flex;flex:none;align-items:center;padding:2px 8px;border-radius:999px;background:var(--fill);font-size:14px;line-height:20px;font-weight:500;max-width:100%;overflow-wrap:anywhere}
 .stack>.status-chip,.panel>.status-chip{align-self:flex-start}
 .status-chip.solid{background:var(--orca-primary);color:var(--orca-primary-foreground)}
+.status-chip.ok{color:var(--ab-done-text);background:var(--ab-done-bg)}
+.status-chip.need{color:var(--ab-need-text);background:var(--ab-need-bg)}
+.status-chip.work{color:var(--ab-work-text);background:var(--ab-work-bg)}
+.status-chip.bad{color:var(--ab-bad-text);background:var(--ab-bad-bg)}
+.status-chip.idle{color:var(--orca-muted-foreground)}
 .dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--ab-idle)}
 .dot.ok{background:var(--ab-done)}.dot.work{background:var(--ab-work)}.dot.need{background:var(--ab-need)}.dot.bad{background:var(--orca-destructive)}
 
 /* 列表行：照 Orca 组件式面板的列表行（上下 6 左右 8，圆角 8，悬停变深一点）。等你处理、设置、任务都用它 */
 .item{display:flex;width:100%;align-items:flex-start;gap:8px;min-width:0;padding:6px 8px;border:0;border-radius:var(--r-md);background:none;text-align:left;cursor:pointer}
 div.item{cursor:default}
-button.item:hover{background:var(--hover)}
+.item>.body>.trunc,.lead>.grow{font-weight:500}
+.entity-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 8px 5px 10px;border-radius:var(--r-md);min-width:0;max-width:100%;text-align:left;cursor:pointer}
+.entity-chip>.name{min-width:0;font-weight:600}
+.entity-chip>.status-chip{padding:0 6px;white-space:nowrap}
+.btn.artifact-btn{width:100%;height:auto;min-width:0;gap:8px;justify-content:flex-start;text-align:left;padding:7px 10px}
+.artifact-btn>.xs{flex:none;max-width:25%;overflow:hidden;text-overflow:ellipsis}
+.artifact-kind{font-size:12px;line-height:16px}
+.panel :is(.entity-chip,.artifact-btn,.pcard,.lead,.aitem,.item){background:var(--s-card);border:1px solid var(--ab-border)}
+.panel :is(.entity-chip,.artifact-btn,.pcard,.lead,.aitem,.item):where(:not(:focus-visible)){box-shadow:var(--shadow-xs)}
+.panel :is(button.entity-chip,button.artifact-btn,button.lead,button.item,.pcard):hover{border-color:var(--ab-border-strong);background:color-mix(in oklab,var(--orca-foreground) 4%,var(--s-card))}
 .item>.body{display:flex;flex:1;min-width:0;flex-direction:column;gap:2px}
 .item>.dot{margin-top:6px}.item>.i{margin-top:2px;color:var(--orca-muted-foreground)}.item>.pill,.item>.status-chip{margin-top:1px}
 
 /* 提示条：一块浅底，没有左边的色条。普通的是灰底；要你处理的是 Orca 的「agent 在等你」那种 6% 的橙底；出错的是 10% 的红底 */
 .callout{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:10px 12px;border-radius:var(--r-lg);background:var(--fill)}
-.callout.danger{background:color-mix(in oklab,var(--orca-destructive) 10%,transparent)}
+.callout.danger{background:var(--ab-bad-bg);color:var(--ab-bad-text)}
 
-/* 表单：输入框照 Orca 仪表盘的搜索框，是一块浅底，没有边框。页签、开关、单选、多选照 Orca 的组件 */
 .field{display:flex;flex-direction:column;gap:6px;min-width:0}.field>.lb{font-weight:500;line-height:1}
-.in{width:100%;min-width:0;border:0;border-radius:var(--r-md);background:var(--fill);padding:6px 12px}
+.in{width:100%;min-width:0;border:1px solid var(--ab-border);border-radius:var(--r-md);background:var(--s-card);padding:6px 12px}
 textarea.in{min-height:64px;padding:8px 12px;resize:vertical;display:block}
 .in::placeholder{color:var(--orca-muted-foreground)}
 .sel{position:relative;display:block;min-width:0}
@@ -111,9 +142,9 @@ textarea.in{min-height:64px;padding:8px 12px;resize:vertical;display:block}
 html.dark .inbox{background:color-mix(in oklab,var(--ab-need) 10%,var(--orca-background))}
 .inbox.none,html.dark .inbox.none{background:var(--s-block)}
 .inbox>.sec-h{padding:4px 8px 2px}
-/* 工作间：一块底色（块的底色），没有边框。树上一个工作间一行；展开后这块底色往下长，里面是它的内容。
+/* 工作间树：每个工作间一行，展开后显示内容。
    树上没有「上级、下级、平级」这些字，关系用连线表示。连线照 Orca 侧栏里父 agent 和子 agent 之间那种线：
-   1px 的竖线加直角的小横线，没有圆角；颜色是 --wire。连线画在行的左边空出来的 16px 里，行和块本身仍然没有边框。
+   1px 的竖线加直角的小横线，没有圆角；颜色是 --wire。连线画在行的左边空出来的 16px 里，不压住工作间的边框。
      实线从上面一行的底边下来、拐进自己这一行      ＝ 上面那个是上级
      实线从自己这一块的底边下来、拐进下面每一行    ＝ 下面那些是下级
      虚线从自己这一行出来、拐进同一缩进的行        ＝ 平级
@@ -141,7 +172,7 @@ html.dark .inbox{background:color-mix(in oklab,var(--ab-need) 10%,var(--orca-bac
 .org-side>.wsr:first-child::before{top:0;height:18px}
 .org-side>.wsr:not(:last-child)::after{content:"";position:absolute;left:-9px;top:18px;bottom:0;border-left:1px dashed var(--wire)}
 .org-free{display:flex;flex-direction:column;gap:4px;min-width:0;margin-top:4px}
-.wsr{display:flex;flex-direction:column;min-width:0;border-radius:var(--r-lg);background:var(--s-block)}
+.wsr{border:1px solid var(--ab-border-subtle);display:flex;flex-direction:column;min-width:0;border-radius:var(--r-lg);background:var(--s-block)}
 /* 自己的工作间和别人的从颜色上分开：别人的整行是中性的块底色；自己那一行的名字条是 Orca 的主色实底（亮色近黑、暗色浅灰），字是主色上的字色。
    这是全页除主按钮以外唯一用主色做底的地方。 */
 .wsr.me>.wsr-top{border-radius:var(--r-lg);background:var(--orca-primary);color:var(--orca-primary-foreground)}
@@ -156,33 +187,43 @@ html.dark .inbox{background:color-mix(in oklab,var(--ab-need) 10%,var(--orca-bac
 .wsr-h>.name{flex:0 1 auto;max-width:60%;font-weight:600}
 .wsr-h>.sum{flex:1 1 0;text-align:right}
 .wsr-h>.i{color:var(--orca-muted-foreground);transition:transform .12s}.wsr-h[aria-expanded=true]>.i{transform:rotate(90deg)}
-.wsr-b{display:flex;flex-direction:column;gap:8px;min-width:0;padding:2px 8px 8px}
+.wsr-b{display:flex;flex-direction:column;gap:8px;min-width:0;padding:8px 8px 8px}
 .wsr-b>.row:first-child{padding:0 0 0 4px}
 /* 主 agent：块上面抬起的一条（卡片的底色加 Orca 的细阴影），名字加粗。自己的和对方的是同一个样子。 */
-.lead{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:4px 8px 4px 12px;border:0;border-radius:var(--r-md);background:var(--s-card);box-shadow:var(--shadow-xs);text-align:left}
-button.lead{cursor:pointer}button.lead:hover{background:color-mix(in oklab,var(--s-card) 92%,var(--orca-foreground))}
+.lead{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:40px;padding:4px 8px 4px 12px;border-radius:var(--r-md);text-align:left}
+button.lead{cursor:pointer}
 .lead>.t{flex:none;font-weight:600}
 .lead>.i{color:var(--orca-muted-foreground)}
 /* 主 agent 管着的东西：整体右移 12px，不画竖线 */
 .under{display:flex;flex-direction:column;gap:8px;min-width:0;padding-left:12px}
-/* 项目卡片：照 Orca 仪表盘的卡片（卡片底色、圆角、内边距 10），不画边，加 Orca 的细阴影。自己的项目和别人开放给你的项目是同一个样子。 */
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr));gap:6px;align-items:start}
-.pcard{display:flex;flex-direction:column;min-width:0;border-radius:var(--r-md);background:var(--s-card);box-shadow:var(--shadow-xs)}
+.pcard{display:flex;flex-direction:column;min-width:0;border-radius:var(--r-md)}
 .pcard-h{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:36px;padding:6px 8px 6px 12px;border:0;border-radius:var(--r-md);background:none;text-align:left;cursor:pointer}
 .pcard-h:hover{background:var(--hover)}
-.pcard-h>.name{font-weight:500}
+.pcard-h>.name{font-weight:600}
 .pcard-h>.i{color:var(--orca-muted-foreground);transition:transform .12s}
-.pcard-b{display:flex;flex-direction:column;padding:0 6px 6px}
-.card{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border-radius:var(--r-lg);background:var(--s-block)}
-/* agent 行：前面是状态（橙点＝在等你，黄点＝在工作，绿对勾＝完成），然后是谁、在做什么、多久了 */
-.panel .arow{display:flex;flex-wrap:wrap;align-items:center;gap:6px;width:100%;min-width:0;min-height:24px;padding:2px 6px;border:0;border-radius:var(--r-sm);background:none;text-align:left;font-size:14px;line-height:20px}
-/* Agent 页：照 Orca 的智能体仪表盘。每一段是一栏（块的底色，rounded-xl），里面一个 agent 一张卡片（内边距 10，行距 6）；
-   完成的卡片是 Orca 那种 6% 的绿底，在等你的是 6% 的橙底。都不画边。 */
+.pcard-b{display:flex;flex-direction:column;min-width:0;gap:8px;padding:8px 10px;border-top:1px solid var(--ab-border-subtle)}
+.pcard-agent{display:flex;flex-direction:column;min-width:0;gap:2px}
+.agent-line{gap:6px}
+.agent-title{font-weight:500}
+.agent-line>.status-chip{white-space:nowrap;padding:0 6px}
+.pcard-agent>.meta{padding-left:14px}
+
+.sec-card,.card,.project-lead{padding:12px 14px;border:1px solid var(--ab-border-subtle);border-radius:var(--r-xl);background:var(--s-block)}
+.card{display:flex;flex-direction:column;gap:8px;min-width:0}
+.card.attention-card{padding:14px 16px;gap:12px}
+.attention-card p{margin:0}
+.card-head>:is(.grow,.card-details-wrap){flex:1 1 9em;min-width:0}
+.card-head>.card-time{margin-left:auto}
+.card-actions{border-top:1px solid var(--ab-border-subtle);padding-top:10px}
+.card-actions>.row{gap:6px}
+.layer>.sec-card>p,.fold-b>p{margin:0}
+.layer>[data-key]:has(>.fold-h){padding:8px 12px;border:1px solid var(--ab-border-subtle);border-radius:var(--r-xl);background:var(--s-block)}
+.layer>[data-key]>.fold-h{font-weight:600}
 .acol{display:flex;flex-direction:column;gap:6px;min-width:0;padding:8px;border-radius:var(--r-xl);background:var(--s-block)}
 .acol>.sec-h{padding:0 4px}
-.aitem{display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px;border-radius:var(--r-lg);background:var(--s-card);box-shadow:var(--shadow-xs)}
+.aitem{display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px;border-radius:var(--r-lg)}
 .aitem[data-st=need]{background:color-mix(in oklab,var(--ab-need) 6%,var(--s-card))}
-.panel .aitem>.arow{padding:0;min-height:20px}
 .agent-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
 
 html,body{height:100%;overflow:hidden}#panel{height:100%;width:100%}@container (max-width:619px){.agent-columns{grid-template-columns:minmax(0,1fr)}}.dot.flag{width:5px;height:5px;margin-left:-5px}.field .lb{line-height:20px}.org-tools{min-width:0}button{overflow:hidden;text-overflow:ellipsis}.panel[aria-busy=true]{cursor:progress}.inbox .h2{white-space:nowrap}
@@ -209,7 +250,7 @@ button.item:active,.pcard-h:active,.wsr-h:active,.note:active,.fold-h:active{bac
 
 /* 层：一页一层，每层自己滚动。被盖住的层留在原地（看不见、点不到），返回时原样还在：滚动位置、页签、展开的块、填到一半的字都不用另外保存 */
 .layers{position:relative;min-height:0;overflow:hidden;container-type:size}
-.layer{position:absolute;inset:0;overflow-y:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:12px;padding:0 12px 16px}
+.layer{position:absolute;inset:0;overflow-y:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:14px;padding:0 12px 16px}
 .layer>*{flex:none}
 .layer.covered{visibility:hidden}
 /* 换页后焦点落在新页的标题上，给读屏用；标题不是能点的东西，不画光圈 */
@@ -234,20 +275,19 @@ button.item:active,.pcard-h:active,.wsr-h:active,.note:active,.fold-h:active{bac
 /* 只在收起时写 hidden，展开时不写 visible：这样整层被盖住（hidden）时，里面展开的块也跟着看不见 */
 .xp:not(.open)>.xp-in{visibility:hidden}
 .xp.open>.xp-in{transition-delay:0s}
-.fold-h{display:flex;align-items:center;gap:6px;width:100%;min-height:28px;padding:0 6px 0 2px;border:0;border-radius:var(--r-md);background:none;font-weight:500;text-align:left;cursor:pointer}
-.fold-h:hover{background:var(--hover)}
+.fold-h:not(.btn){display:flex;align-items:center;gap:6px;width:100%;min-height:28px;padding:0 6px 0 2px;border:0;border-radius:var(--r-md);background:none;font-weight:500;text-align:left;cursor:pointer}
+.fold-h:not(.btn):hover{background:var(--hover)}
 .fold-h>.n{font-weight:400;color:var(--orca-muted-foreground)}
 .fold-b{display:flex;flex-direction:column;gap:8px;padding:6px 0 4px 22px}
 
 /* 等你处理的行。窄排版：点一行，要处理的内容在这一行下面展开。宽排版：点一行，内容在右边的详情栏里打开，这一行变深 */
-.irows{display:flex;flex-direction:column;gap:2px;min-width:0}
+.irows{display:flex;flex-direction:column;gap:4px;min-width:0}
 .inbox-groups{--inbox-leading:20px;--inbox-gap:6px;--inbox-inset:8px;display:flex;flex-direction:column;gap:8px;min-width:0}
 .inbox-group>.fold-h{display:grid;grid-template-columns:var(--inbox-leading) minmax(0,1fr) auto;gap:var(--inbox-gap);min-width:0;min-height:32px;padding:0 var(--inbox-inset);font-weight:600;background:var(--fill)}
-.inbox-group>.fold-h:hover{background:var(--hover)}
 .inbox-group>.fold-h>.chev{justify-self:center}
 .inbox-group>.fold-h>.xs{min-width:16px;text-align:center;font-weight:400;font-variant-numeric:tabular-nums}
 .inbox-group .irows{padding-top:2px}
-.irow{display:flex;flex-direction:column;min-width:0;border-radius:var(--r-md);overflow:clip;transition:background-color var(--ab-t-fast) var(--ab-ease)}
+.irow{border:1px solid var(--ab-border-subtle);background:var(--s-card);display:flex;flex-direction:column;min-width:0;border-radius:var(--r-md);overflow:clip;transition:background-color var(--ab-t-fast) var(--ab-ease)}
 .irow.open,.irow.picked{background:color-mix(in oklab,var(--ab-need) 10%,transparent)}
 .irow-h{display:flex;align-items:flex-start;min-width:0}
 .panel .irow-h>input{width:16px;height:16px;flex:none;margin:8px 0 0 8px;accent-color:var(--orca-primary)}
@@ -269,25 +309,24 @@ button.item:active,.pcard-h:active,.wsr-h:active,.note:active,.fold-h:active{bac
 .panel .inbox-group .irow-h>input{grid-area:1/1;justify-self:center;margin:8px 0 0;z-index:1}
 .inbox-group .irow-h>.btn{grid-area:1/3;margin:4px 0 0;z-index:1}
 .irow-b{display:flex;flex-direction:column;gap:8px;min-width:0;padding:4px 8px 10px}
-.irow-b .card,.pane .inbox .card{background:var(--s-card);box-shadow:var(--shadow-xs)}
+.panel .irow-h>.item{border:none;background:transparent}
+.panel .irow-h>.item:not(:focus-visible){box-shadow:none}
 
 /* 首页顶上的提示：一行一条，左边是状态点，右边写着点了去哪。不再是一行居中的字 */
 .notes{display:flex;flex-direction:column;gap:4px;min-width:0}
 .note{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:32px;padding:4px 8px 4px 12px;border:0;border-radius:var(--r-md);background:var(--fill);text-align:left;cursor:pointer;transition:background-color var(--ab-t-fast) var(--ab-ease)}
 .note:hover{background:color-mix(in oklab,var(--orca-foreground) 10%,transparent)}
-.note.danger{background:color-mix(in oklab,var(--orca-destructive) 10%,transparent)}
+.note.danger{background:var(--ab-bad-bg)}
 .note>.go{display:inline-flex;flex:none;align-items:center;gap:2px;font-size:14px;line-height:20px;color:var(--orca-muted-foreground)}
 
 /* 宽排版：左边永远是等你处理；右边默认是组织，点开任何东西就换成详情栏。详情栏贴在顶栏下面，内容自己滚 */
 .rail-separator{position:absolute;inset:0 auto 0 calc(var(--rail) + 16px);width:12px;cursor:col-resize;touch-action:none;user-select:none}
 .rail-separator::before{content:"";position:absolute;inset:4px 5px;border-radius:2px}
 .rail-separator:is(:hover,:focus-visible,.dragging)::before{background:var(--orca-ring)}
-.status-chip.ok{color:var(--ab-done-text);background:color-mix(in oklab,var(--ab-done) 12%,transparent)}
 .panel .submit-one{margin-left:auto}
-.empty{padding:6px 0}
+.empty{margin:0;padding:4px 0;color:var(--orca-muted-foreground)}
 .toast,.field,.opt,.empty{overflow-wrap:anywhere}
 .inbox>.sec-h:empty,.notes:empty{display:none}
-.panel .arow>.grow{flex:1 1 6em}
 .wsr.me .wsr-h>.i{margin-left:auto}
 .wsr-h>.sum.any{flex:1 1 50%}
 @container (max-width:619px){
@@ -297,14 +336,13 @@ button.item:active,.pcard-h:active,.wsr-h:active,.note:active,.fold-h:active{bac
 }
 .home.wide>.organization[inert]{visibility:hidden}
 .layers.has-pane .notes{width:var(--rail)}
-.pane{position:absolute;inset:0;display:flex;flex-direction:column;min-width:0;background:var(--orca-background)}
+.pane{position:absolute;z-index:2;inset:0;display:flex;flex-direction:column;min-width:0;background:var(--orca-background)}
 .wide-pane{inset:0 12px 12px calc(var(--rail) + 32px);border-radius:var(--r-xl);background:var(--s-card);box-shadow:var(--shadow-sm)}
 html.dark .wide-pane{box-shadow:none}
 .pane:not(.wide-pane)>.pane-top{display:none}
 .pane.closing{pointer-events:none;background:none;box-shadow:none}
 .pane-top{display:flex;flex:none;align-items:center;gap:4px;min-height:48px;padding:8px 10px}
 .pane-layers{position:relative;flex:1;min-height:0;overflow:hidden;border-radius:0 0 var(--r-xl) var(--r-xl);container-type:inline-size}
-.project-lead{min-height:32px;padding:4px 8px;border-radius:var(--r-md);background:var(--s-block)}
 /* 页签：选中的那一格是一个会滑动的块 */
 .tabs{position:relative}
 .tabs>.ind{position:absolute;top:3px;bottom:3px;left:3px;width:calc((100% - 6px)/var(--n));border-radius:var(--r-md);background:var(--orca-background);transform:translateX(calc(var(--i)*100%));transition:transform var(--ab-t-open) var(--ab-ease)}

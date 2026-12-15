@@ -123,6 +123,26 @@ async function setup(options = {}, hub) {
       }
     }
     const live = { ok: true, at: now, agents: [{ id: 'agent-need', projectId: 'p1', agent: 'codex', role: 'worker', state: 'need', rawState: 'waiting', verified: true, title: '等批准', taskTitle: '页面交付', last: '等待用户批准', since: now - 60000, workspaceId: 'identity:project-workspace', terminalId: 'term-need' }, { id: 'agent-work', projectId: 'p1', agent: 'claude', role: 'session', state: 'work', rawState: 'working', verified: false, title: '正在工作', last: '正在处理', since: now - 20000 }] };
+    if (options.visualV2) {
+      links.name = 'AlayaBook';
+      links.peers = [p('mac', 'below'), p('studio', 'peer', 'offline'), p('design', undefined, 'pending')];
+      links.peers.forEach((peer, i) => { peer.name = ['AlayadeMac', '工作室', '设计工作间'][i]; });
+      project.ref.name = 'TopLords';
+      task.title = '项目面板交付';
+      task.artifacts = ['界面设计说明.md', '布局预览.html', 'Windows 安装包.zip', '测试报告.pdf'].map((label, i) =>
+        ({ id: 'file-' + i, label, version: 'v0.3.0', url: '/example/' + label }));
+      task.acceptance = [{ ...acceptance('a1'), title: '工作间面板', artifactIds: task.artifacts.map(a => a.id),
+        details: '请核对设置页的连接状态和项目卡片的任务标题。\n在浅色与深色主题下检查按钮和分组边界。\n打开下方文件查看预览与测试报告。\n安装包附在成果列表中。' }];
+      const other = clone(project);
+      Object.assign(other.ref, { id: 'p2', name: 'AgentBoat' });
+      other.tasks = [];
+      projects.push(other);
+      live.agents = ['整理项目资源并核对引用', '检查多语言界面与导航'].map((title, i) => ({
+        ...live.agents[1], id: 'long-' + i, agent: 'codex', since: now - (19 - i * 6) * 60000,
+        title: title + '，逐项确认不同窗口宽度下的文字排版、状态标签和操作按钮，记录每个页面的测试结果并提供可供复核的截图与完整修改说明。'
+      }));
+      live.agents.push({ ...live.agents[0], id: 'generic', agent: 'antigravity', projectId: 'p2', title: '会话', state: 'need', since: now });
+    }
     if (options.inboxResume) {
       links.name = 'AlayaBook'; live.agents = [];
       project.ref.name = 'AgentBoat'; task.title = '附属机器工具服务';
@@ -528,7 +548,108 @@ const rightClickArtifact = async entry => {
   });
   await entry.click({ button: 'right' });
 };
+async function capture(name) {
+  if (!process.env.PANEL_EVIDENCE_DIR) return;
+  await fs.mkdir(process.env.PANEL_EVIDENCE_DIR, { recursive: true });
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, name + '.png'), animations: 'disabled' });
+}
 try {
+  for (const theme of ['light', 'dark']) {
+    await setup({ width: 1040, visualV2: true, connected: true, hermes: true, versionLabel: '版本 v0.3.0' });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.evaluate(theme => { document.documentElement.className = theme; }, theme);
+    await test('visual v2 · ' + theme + ' · two-line activity and agent cards', async () => {
+      const project = page.locator('[data-project=p1]');
+      await project.locator('.pcard-agent').first().waitFor();
+      for (const width of [320, 400, 1040]) {
+        await page.setViewportSize({ width, height: 760 });
+        assert.equal(await project.evaluate(e => getComputedStyle(e.parentElement).gridTemplateColumns.split(' ').length), width === 1040 ? 2 : 1);
+        const agents = await project.locator('.pcard-agent').evaluateAll(rows => rows.map(row => {
+          const title = row.querySelector('.agent-title'), badge = row.querySelector('.status-chip.work');
+          return title.title.length >= 60 && title.title === title.textContent && title.scrollWidth > title.clientWidth &&
+            title.offsetHeight <= 24 && row.offsetHeight <= 56 && row.scrollWidth <= row.clientWidth &&
+            getComputedStyle(row.querySelector('.dot.work')).backgroundColor === 'rgb(237, 178, 0)' &&
+            badge.textContent === '工作中' && getComputedStyle(badge).backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+            getComputedStyle(badge).color !== getComputedStyle(row).color;
+        }));
+        assert.deepEqual(agents, [true, true]);
+        assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
+        assert.equal(await page.locator('[data-project=p2] .agent-title').innerText(), 'Antigravity 会话');
+        assert.equal(await page.locator('[data-project=p2] .meta').innerText(), '刚刚');
+        const all = page.getByRole('button', { name: '全部 agent', exact: true });
+        await all.click();
+        assert.equal(await page.locator('.aitem').evaluateAll(nodes => nodes.length === 3 && nodes.every(e =>
+          e.scrollWidth <= e.clientWidth && e.querySelector('.agent-title').offsetHeight <= 24)), true);
+        await all.click();
+      }
+      await page.mouse.move(0, 0);
+      await capture('org-toplords-' + theme);
+    });
+    await test('visual v2 · ' + theme + ' · settings layers and controls', async () => {
+      await page.getByRole('button', { name: '设置', exact: true }).click();
+      const cards = currentLayer().locator('.sec-card');
+      await cards.first().waitFor();
+      assert.deepEqual(await cards.locator('.sec-h .h2').allTextContents(), ['主 agent', '外部连接', '工作间连接', '当前设备', '隐藏的项目']);
+      for (const width of [1040, 320, 400]) {
+        await page.setViewportSize({ width, height: 760 });
+        await page.locator(width === 1040 ? '.wide-pane' : '.pane:not(.wide-pane)').waitFor();
+        assert.equal(await cards.evaluateAll(nodes => nodes.every((card, i) => {
+          const rect = card.getBoundingClientRect(), style = getComputedStyle(card);
+          const controls = card.querySelectorAll('.lead,.entity-chip,.sec-h button,select');
+          return (!i || nodes[i - 1].getBoundingClientRect().bottom <= rect.top) && style.borderTopWidth === '1px' &&
+            card.scrollWidth <= card.clientWidth && [...controls].every(btn => {
+              const css = getComputedStyle(btn);
+              return css.borderTopWidth === '1px' && css.borderTopStyle === 'solid' && css.backgroundColor !== style.backgroundColor &&
+                css.backgroundColor !== 'rgba(0, 0, 0, 0)' && !btn.matches('.text');
+            });
+        })), true);
+        assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
+        if (width < 620) assert.equal(await page.locator('.pane').evaluate(pane => [...document.querySelectorAll('.home-layer .irow-h > :is(input,button)')]
+          .every(control => (Number(getComputedStyle(control).zIndex) || 0) < Number(getComputedStyle(pane).zIndex))), true);
+        assert.equal(await cards.locator('.sec-h .btn').count(), 2);
+        assert.equal(await cards.locator('.entity-chip:has(.dot):has(.chev)').count(), 4);
+      }
+      await capture('settings-' + theme);
+      await home();
+    });
+    await test('visual v2 · ' + theme + ' · left-aligned files and semantic actions', async () => {
+      await page.setViewportSize({ width: 1040, height: 760 });
+      await page.locator('.home.wide').waitFor();
+      const body = await openReview('项目面板交付');
+      const files = body.locator('.card-artifacts .artifact-btn'), actions = body.locator('.card-actions [aria-pressed]');
+      assert.equal(await files.evaluateAll(nodes => nodes.length === 4 && nodes.every(e => {
+        const css = getComputedStyle(e);
+        return Math.abs(e.firstElementChild.getBoundingClientRect().left - e.getBoundingClientRect().left -
+          parseFloat(css.paddingLeft) - parseFloat(css.borderLeftWidth)) < 1 && css.textAlign === 'left' && css.borderTopWidth === '1px' &&
+          e.firstElementChild.matches('.artifact-kind') && e.lastElementChild.matches('.chev') && e.querySelector('.trunc[title]');
+      })), true);
+      assert.deepEqual(await actions.allTextContents(), ['通过', '需要修改', '丢弃']);
+      const colors = () => actions.evaluateAll(nodes => nodes.map(e => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor]));
+      const original = await colors();
+      for (const i of [0, 1]) assert.equal(new Set(original.map(pair => pair[i])).size, 3);
+      await body.locator('.task-details').waitFor();
+      await page.mouse.move(0, 0);
+      await capture('acceptance-card-' + theme);
+      for (const i of [0, 1, 2]) {
+        await actions.nth(i).click();
+        const selected = (await colors())[i][1];
+        await page.mouse.move(0, 0);
+        assert.equal((await colors())[i][1], selected);
+        assert.equal(await actions.nth(i).getAttribute('aria-pressed'), 'true');
+        assert.notEqual((await colors())[i][1], original[i][1]);
+      }
+      await home();
+      for (const width of [320, 400]) {
+        await page.setViewportSize({ width, height: 760 });
+        await page.locator('.home:not(.wide)').waitFor();
+        if (width === 320) await openReview('项目面板交付');
+        await rail().locator('.attention-card').waitFor();
+        assert.equal(await rail().locator('.attention-card').evaluate(card => card.scrollWidth <= card.clientWidth &&
+          [...card.querySelectorAll('.artifact-btn,.card-actions')].every(e => e.scrollWidth <= e.clientWidth)), true);
+      }
+    });
+  }
   await test('wide split follows the pointer, clamps, persists, aligns with detail and hides below 620', async () => {
     await setup({ width: 1040 });
     const handle = () => page.getByRole('separator', { name: '调整待处理栏宽度' });
@@ -1459,7 +1580,7 @@ try {
   });
   await setup({width:1040});
   await test('home and settings share the bound main status, time and color',async()=>{
-    for(const [state,label,tone] of [['work','工作中 · 5 分钟前开始','work'],['need','等你 · 5 分钟前开始','need'],['idle','待命',''],['offline','离线','bad'],['unknown','在线','']]) {
+    for(const [state,label,tone] of [['work','工作中 · 5 分钟前开始','work'],['need','等你 · 5 分钟前开始','need'],['idle','待命',''],['offline','离线',''],['unknown','在线','ok']]) {
       await page.evaluate(state=>{fixture.live.main={handle:fixture.workspace.session.handle,status:{state,since:Date.now()-300000}};fixture.emitAgents();},state);
       const lead=page.locator('[data-workspace=self] .lead');
       await lead.getByText(new RegExp(label.replace(' · ',' . '))).waitFor();
@@ -2369,11 +2490,11 @@ try {
     const own = page.locator('[data-workspace=self] .wsr-b');
     const node = page.locator('[data-workspace=down]'), body = node.locator('.wsr-b');
     await node.locator('.wsr-h').click();
-    const structure = target => target.locator('.lead, .pcard, .pcard-h, .pcard-b, .arow').evaluateAll(nodes => [...new Set(nodes.map(n => n.className))]);
+    const structure = target => target.locator('.lead, .pcard, .pcard-h, .pcard-b, .pcard-agent').evaluateAll(nodes => [...new Set(nodes.map(n => n.className))]);
     assert.deepEqual(await structure(body), await structure(own));
     await body.locator('.lead').getByText('Codex · 对方统筹会话 · 工作中 · 5 分钟前开始', { exact: true }).waitFor();
-    await body.locator('.pcard .arow').getByText('工作中 · 3 分钟前开始', { exact: true }).waitFor();
-    for (const line of [body.locator('.lead'), body.locator('.pcard .arow').filter({ hasText: '工作中' }), own.locator('.pcard .arow').filter({ hasText: '工作中' })]) {
+    await body.locator('.pcard .pcard-agent').getByText('Codex · 3 分钟前', { exact: true }).waitFor();
+    for (const line of [body.locator('.lead'), body.locator('.pcard .pcard-agent').filter({ hasText: '工作中' }), own.locator('.pcard .pcard-agent').filter({ hasText: '工作中' })]) {
       assert.equal(await line.locator('.dot.work').evaluate(e => getComputedStyle(e).backgroundColor), 'rgb(237, 178, 0)');
       assert.equal(await line.getByText(/工作中/).evaluate(e => getComputedStyle(e).fontSize), '14px');
     }
@@ -2905,20 +3026,20 @@ try {
         { ...a, id: 'work-p3', projectId: 'p3', state: 'work', title: '项目三工作' });
       fixture.emitAgents();
     });
-    await page.locator('[data-project=p3] .arow').waitFor();
+    await page.locator('[data-project=p3] .pcard-agent').waitFor();
     assert.equal(await page.locator('[data-project]').count(), 14);
-    assert.equal(await page.locator('[data-project=p1] .arow').count(), 3);
+    assert.equal(await page.locator('[data-project=p1] .pcard-agent').count(), 3);
     assert.equal(await page.locator('[data-project=p1] .pcard-b').getByText(/已完成/).count(), 0);
-    assert.equal(await page.locator('[data-project=p2] .arow').count(), 0);
+    assert.equal(await page.locator('[data-project=p2] .pcard-agent').count(), 0);
     assert.equal(await page.locator('[data-project=p2] .pcard-b').count(), 0);
-    assert.equal(await page.locator('[data-project=p3] .arow').count(), 1);
+    assert.equal(await page.locator('[data-project=p3] .pcard-agent').count(), 1);
     assert.equal(await page.locator('[data-project=p1] .dot.need').count(), 1);
     assert.equal(await page.locator('[data-project=p1] .dot.work').count(), 2);
     assert.equal(await page.locator('[data-project]').evaluateAll(cards => cards.filter(c => !['p1', 'p2', 'p3'].includes(c.dataset.project)).every(c => c.children.length === 1 && c.firstElementChild.matches('.pcard-h'))), true);
     const search = page.getByRole('searchbox', { name: '找项目' });
     assert.equal(await search.getAttribute('placeholder'), '输入项目名');
     await search.fill('项目 3'); await page.waitForFunction(() => document.querySelectorAll('[data-project]').length === 1);
-    assert.equal(await page.locator('[data-project=p3] .arow').count(), 1);
+    assert.equal(await page.locator('[data-project=p3] .pcard-agent').count(), 1);
     await search.fill(''); await page.waitForFunction(() => document.querySelectorAll('[data-project]').length === 14);
     await page.evaluate(() => { fixture.live.ok = false; fixture.emitAgents(); });
     await page.getByText(/agent 状态暂时读不到/).waitFor();
@@ -2932,7 +3053,7 @@ try {
       fixture.live.agents = [{ ...a, id: 'work-p2', projectId: 'p2', state: 'work' }, { ...a, id: 'need-p3', projectId: 'p3', state: 'need' }, { ...a, id: 'done-p4', projectId: 'p4', state: 'done' }];
       fixture.emitAgents();
     });
-    await page.locator('[data-project=p2] .arow').waitFor();
+    await page.locator('[data-project=p2] .pcard-agent').waitFor();
     for (const id of ['p1', 'p2', 'p3']) assert.equal(await page.locator(`[data-project=${id}]`).isVisible(), true);
     assert.equal(await page.locator('[data-project=p4], [data-project=p5]').count(), 0);
     const idle = page.getByRole('button', { name: /^还没有任务的项目/ });
@@ -2961,7 +3082,7 @@ try {
       await page.evaluate(theme => { document.documentElement.className = theme; }, theme);
       assert.equal(await page.locator('.home-layer').evaluate(e => e.scrollWidth <= e.clientWidth), true);
       assert.equal(await page.locator('.wsr.me>.wsr-top').evaluate(e => getComputedStyle(e).backgroundColor), theme === 'dark' ? 'rgb(229, 229, 229)' : 'rgb(23, 23, 23)');
-      if (dataset !== 'empty') assert.equal(await page.locator('.pcard').first().evaluate(e => getComputedStyle(e).borderTopWidth), '0px');
+      if (dataset !== 'empty') assert.equal(await page.locator('.pcard').first().evaluate(e => getComputedStyle(e).borderTopWidth), '1px');
       if (dataset === 'daily' && width === 320) {
         const orgFree = await page.locator('.org-free').evaluate(e => ({ gap: getComputedStyle(e).rowGap, mt: getComputedStyle(e).marginTop }));
         assert.deepEqual(orgFree, { gap: '4px', mt: '4px' });

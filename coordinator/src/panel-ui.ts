@@ -11,9 +11,14 @@ export function el(tag: string, attrs: Record<string, any> = {}, ...children: an
 }
 export const keyed = (node: HTMLElement, key: string) => { node.dataset.key = key; return node }
 export const row = (...c: any[]) => el('div', { class: 'row g2 wrap' }, c)
+const group = (cls: string, title: string, action: HTMLElement | null, children: any[]) =>
+  el('section', { class: cls, 'aria-label': title, 'data-key': title },
+    el('div', { class: 'sec-h between' }, el('h2', { class: 'h2' }, title), action), children)
+export const sectionCard = (title: string, action: HTMLElement | null, ...children: any[]) =>
+  group('sec sec-card', title, action, children)
 export const section = (title: string, ...c: any[]) => {
   const action = c[0] instanceof HTMLElement && (c[0].matches('button') || c[0].tagName === 'SPAN' && c[0].firstElementChild?.matches('button')) ? c.shift() : null
-  return el('section', { class: 'sec', 'aria-label': title, 'data-key': title }, el('div', { class: 'sec-h between' }, el('h2', { class: 'h2' }, title), action), c)
+  return group('sec', title, action, c)
 }
 export const small = (s: string) => el('span', { class: 'muted xs any' }, s)
 export const card = (...c: any[]) => el('div', { class: 'card' }, c)
@@ -36,6 +41,13 @@ export function icon(name: keyof typeof paths, cls = '') {
   path.setAttribute('d', paths[name]); svg.append(path); holder.append(svg)
   return holder
 }
+export const agentLine = (title: string, meta: string, tone: string, status: string) =>
+  el('div', { class: 'pcard-agent' },
+    el('div', { class: 'agent-line row' }, dot(tone), el('span', { class: 'agent-title grow trunc', title }, title), tag(status, tone)),
+    el('span', { class: 'meta muted xs trunc', title: meta }, meta))
+export const attentionCard = (...content: any[]) => el('div', { class: 'card attention-card' }, content)
+export const cardActions = (...content: any[]) => el('div', { class: 'card-actions stack g2' }, content)
+export const cardArtifacts = (...content: any[]) => el('div', { class: 'card-artifacts stack g2' }, content)
 export const item = (title: string, summary: string, action?: () => any, extra?: any, subtitle?: HTMLElement, description = summary) => el(action ? 'button' : 'div', { type: action ? 'button' : undefined, class: 'item', 'aria-label': title, 'aria-description': description, onclick: action, title }, extra?.classList?.contains('dot') ? extra : null, el('span', { class: 'body' }, el('span', { class: 'trunc' }, title), subtitle ?? (summary ? bodyText(summary) : null)), !extra?.classList?.contains('dot') ? extra : null, action ? icon('chevron') : null)
 export function check(label: string, checked: boolean, change: (v: boolean) => void, options: { type?: string; name?: string; value?: string; disabled?: boolean; 'data-focus'?: string } = {}) {
   return el('label', { class: 'opt' }, el('input', { type: 'checkbox', ...options, checked, onchange: (e: Event) => change((e.target as HTMLInputElement).checked) }), el('span', { class: 'any' }, label))
@@ -86,6 +98,22 @@ export function createPanelUI(context: UIContext) {
       'aria-label': !text || cls.includes('icon') || waiting ? label : undefined, onclick: () => { context.clicked(id); void action() } },
     waiting ? [el('span', { class: 'spinner', 'aria-hidden': 'true' }), label.startsWith('提交') ? text : '处理中…'] : [glyph ? icon(glyph) : null, text ? el('span', { class: 't trunc' }, text) : null])
   }
+  function entityChip(label: string, action: () => any, tone: string, status: string, compact = false) {
+    return el('button', { type: 'button', class: 'entity-chip', title: label + ' · ' + status, disabled: context.busy,
+      'aria-label': label, 'aria-description': status, onclick: action },
+      dot(tone), el('span', { class: 'name any' }, label), compact ? null : tag(status, tone || 'idle'), icon('chevron'))
+  }
+  function artifactRow(title: string, label: string, version: string, kind: string, action: () => any, prefix = '打开成果 · ') {
+    const name = prefix + title
+    const entry = button(name, action, 'artifact-btn')
+    entry.setAttribute('aria-label', name)
+    entry.setAttribute('aria-description', kind)
+    if (entry.hasAttribute('aria-busy')) return entry
+    const fileName = version && label.endsWith(' ' + version) ? label.slice(0, -version.length - 1) : label
+    entry.replaceChildren(tag(kind, 'artifact-kind'), el('span', { class: 'grow trunc', title }, fileName),
+      fileName !== title ? small(version) : '', icon('chevron'))
+    return entry
+  }
   function input(label: string, initial: any = '', type = 'text', change?: (value: string) => void, placeholder?: string, fields = context.form, feedback = false, blur?: () => void) {
     const name = label
     if (!feedback && !(name in fields)) fields[name] = initial
@@ -115,10 +143,10 @@ export function createPanelUI(context: UIContext) {
       onclick: () => choose(id)
     }, name, count ? el('span', { class: 'n', 'aria-hidden': 'true' }, count) : null)))
   }
-  function fold(id: string, title: string, body: () => any, count?: number, defaultOpen = false) {
+  function fold(id: string, title: string, body: () => any, { defaultOpen = false, asButton = false } = {}) {
     const open = folded.get(id) ?? defaultOpen
-    return el('div', { 'data-key': id }, el('button', { type: 'button', class: 'fold-h', 'aria-expanded': String(open), onclick: () => { folded.set(id, !open); render() } },
-      icon('chevron', 'turn'), title, count === undefined ? null : small(String(count))),
+    return el('div', { 'data-key': id }, el('button', { type: 'button', class: asButton ? 'fold-h btn' : 'fold-h', 'aria-expanded': String(open), onclick: () => { folded.set(id, !open); render() } },
+      icon('chevron', 'turn'), title),
     expansion(open, open || folded.has(id) ? el('div', { class: 'fold-b', 'data-skip': open ? undefined : '' }, open ? body() : null) : null))
   }
   function returnButton(title: string, action: () => void, count?: number) {
@@ -138,5 +166,5 @@ export function createPanelUI(context: UIContext) {
     control.setAttribute('aria-controls', bodyId)
     return { expanded, control: keyed(control, bodyId + '-toggle') }
   }
-  return { button, input, select, tabButtons, fold, beginRender, returnButton, detailsToggle }
+  return { button, entityChip, artifactRow, input, select, tabButtons, fold, beginRender, returnButton, detailsToggle }
 }
