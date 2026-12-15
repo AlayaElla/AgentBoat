@@ -9,6 +9,75 @@ export function el(tag: string, attrs: Record<string, any> = {}, ...children: an
   e.append(...children.flat(12).filter(v => v !== undefined && v !== null && v !== false).map(v => v instanceof Node ? v : document.createTextNode(String(v))))
   return e
 }
+// Interpret a small Markdown subset. Never pass source text to an HTML parser,
+// including link labels, fenced code, or unsupported markup.
+function inlineMarkdown(parent: HTMLElement, line: string) {
+  const token = /`([^`]+)`|\[([^\[\]]+)\]\(([^\s()]*(?:\([^()\s]*\)[^()\s]*)*)\)|https?:\/\/[^\s<>"'`]+|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|(?<!\w)_([^_]+)_(?!\w)/gi
+  let offset = 0
+  for (const match of line.matchAll(token)) {
+    const [raw, code, label, target, bold, strong, italic, emphasis] = match
+    parent.append(line.slice(offset, match.index))
+    offset = match.index! + raw.length
+    if (code) parent.append(el('code', {}, code))
+    else if (bold || strong) parent.append(el('strong', {}, bold || strong))
+    else if (italic || emphasis) parent.append(el('em', {}, italic || emphasis))
+    else {
+      const address = target ?? raw.replace(/[。，、；：！？）】.,;!?)\]]+$/u, '')
+      let url: URL | undefined
+      if (/^https?:\/\//i.test(address)) {
+        try { url = new URL(address) } catch { /* malformed links stay literal */ }
+      }
+      if (url && (url.protocol === 'https:' || url.protocol === 'http:')) {
+        parent.append(el('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer' }, label ?? address))
+        if (!label) parent.append(raw.slice(address.length))
+      } else parent.append(raw)
+    }
+  }
+  parent.append(line.slice(offset))
+}
+
+export function renderMarkdown(text: string) {
+  const root = el('div', { class: 'md' })
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  let block: HTMLElement | undefined
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], trimmed = line.trim()
+    if (!trimmed) { block = undefined; continue }
+    const fence = /^(`{3,}|~{3,})/.exec(trimmed)
+    if (fence) {
+      const start = ++i
+      while (i < lines.length && lines[i].trim() !== fence[1]) i++
+      root.append(el('pre', {}, el('code', {}, lines.slice(start, i).join('\n'))))
+      block = undefined
+      continue
+    }
+    const heading = /^(#{1,6})\s+(.+)/.exec(trimmed)
+    if (heading || /^-{3,}$/.test(trimmed)) {
+      const node = el(heading ? 'h' + heading[1].length : 'hr')
+      if (heading) inlineMarkdown(node, heading[2])
+      root.append(node)
+      block = undefined
+      continue
+    }
+    const list = /^(?:(\d{1,9})[.)]|[-*])\s+(.+)/.exec(trimmed)
+    const quote = /^>\s?(.*)/.exec(trimmed)
+    const kind = list ? list[1] ? 'ol' : 'ul' : quote ? 'blockquote' : 'p'
+    if (block?.localName !== kind) {
+      block = el(kind, { start: list?.[1] })
+      root.append(block)
+    }
+    if (list) {
+      const entry = el('li')
+      inlineMarkdown(entry, list[2])
+      block.append(entry)
+    } else {
+      if (block.hasChildNodes()) block.append(el('br'))
+      inlineMarkdown(block, quote?.[1] ?? line)
+    }
+  }
+  return root
+}
+
 export const keyed = (node: HTMLElement, key: string) => { node.dataset.key = key; return node }
 export const row = (...c: any[]) => el('div', { class: 'row g2 wrap' }, c)
 const group = (cls: string, title: string, action: HTMLElement | null, children: any[]) =>
@@ -21,6 +90,7 @@ export const section = (title: string, ...c: any[]) => {
   return group('sec', title, action, c)
 }
 export const small = (s: string) => el('span', { class: 'muted xs any' }, s)
+export const mutedText = (s: string) => el('span', { class: 'muted any' }, s)
 export const card = (...c: any[]) => el('div', { class: 'card' }, c)
 export const dot = (cls = '', label = '') => el('span', { class: `dot ${cls}`, role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' })
 export const pill = (n: number) => n ? el('span', { class: 'pill' }, n) : null
@@ -44,7 +114,7 @@ export function icon(name: keyof typeof paths, cls = '') {
 export const agentLine = (title: string, meta: string, tone: string, status: string) =>
   el('div', { class: 'pcard-agent' },
     el('div', { class: 'agent-line row' }, dot(tone), el('span', { class: 'agent-title grow trunc', title }, title), tag(status, tone)),
-    el('span', { class: 'meta muted xs trunc', title: meta }, meta))
+    el('span', { class: 'meta muted trunc', title: meta }, meta))
 export const attentionCard = (...content: any[]) => el('div', { class: 'card attention-card' }, content)
 export const cardActions = (...content: any[]) => el('div', { class: 'card-actions stack g2' }, content)
 export const cardArtifacts = (...content: any[]) => el('div', { class: 'card-artifacts stack g2' }, content)
@@ -111,7 +181,7 @@ export function createPanelUI(context: UIContext) {
     if (entry.hasAttribute('aria-busy')) return entry
     const fileName = version && label.endsWith(' ' + version) ? label.slice(0, -version.length - 1) : label
     entry.replaceChildren(tag(kind, 'artifact-kind'), el('span', { class: 'grow trunc', title }, fileName),
-      fileName !== title ? small(version) : '', icon('chevron'))
+      fileName !== title ? el('span', { class: 'muted artifact-version' }, version) : '', icon('chevron'))
     return entry
   }
   function input(label: string, initial: any = '', type = 'text', change?: (value: string) => void, placeholder?: string, fields = context.form, feedback = false, blur?: () => void) {
@@ -150,7 +220,7 @@ export function createPanelUI(context: UIContext) {
     expansion(open, open || folded.has(id) ? el('div', { class: 'fold-b', 'data-skip': open ? undefined : '' }, open ? body() : null) : null))
   }
   function returnButton(title: string, action: () => void, count?: number) {
-    const control = button(title, action, 'sm back', false, '返回「' + title + '」', 'back')
+    const control = button(title, action, 'text sm back', false, '返回「' + title + '」', 'back')
     control.setAttribute('aria-label', '返回「' + title + '」')
     if (count) control.append(pill(count)!)
     return control

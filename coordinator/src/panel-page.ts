@@ -1,12 +1,12 @@
 import type {} from 'orca/frame'
-import { el, keyed, row, section, sectionCard, agentLine, attentionCard, cardActions, cardArtifacts, small, card, dot, pill, tag, callout, icon, item, check, expansion, skeleton, note,
-  bodyText, emptyState, heading, toolbar, pageLayer, detailPane, previewFailure, createPanelUI } from './panel-ui'
+import { el, keyed, row, section, sectionCard, agentLine, attentionCard, cardActions, cardArtifacts, small, mutedText, card, dot, pill, tag, callout, icon, item, check, expansion, skeleton, note,
+  bodyText, renderMarkdown, emptyState, heading, toolbar, pageLayer, detailPane, previewFailure, createPanelUI } from './panel-ui'
 import type { ProjectArtifactRef } from './protocol'
 import { previewArtifact, previewImageUrl, previewableImageTypes, readArtifactBytes, type PreviewFileInfo } from './artifact-preview'
 import { artifactKind, artifactKindLabels } from './artifact-kind'
 import { artifactTitle, latestTaskArtifacts } from './artifact-versions.mjs'
 import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
-import type { Acceptance, AgentSession, Artifact, Attention, MainTakeover, Overview, Project, ProjectLead, ProjectWorkspace, WorkspaceBinding } from './model'
+import type { Acceptance, AgentSession, Artifact, MainTakeover, Overview, Project, ProjectLead, ProjectWorkspace, WorkspaceBinding } from './model'
 import type { ProjectLeadSwitch, SetupPreview, WorkspaceSwitchChoice } from './protocol'
 import type { FeedbackItem } from './store'
 import type { AgentActivity, AgentsSnapshot, MainAgentActivity } from './model'
@@ -244,11 +244,11 @@ const needs = () => {
 const agentInboxKey = (id: string) => JSON.stringify(['agent', id])
 const total = () => inboxRows().length
 const projectCount = (id: string) => {
-  if (!renderCache) return pending(id).length + needs().filter(a => a.projectId === id).length
+  if (!renderCache) return new Set(pending(id).map(row => row.taskId)).size + needs().filter(a => a.projectId === id).length
   let count = renderCache.projectCounts.get(id)
   if (count === undefined) {
     cachedGroupedAttention(); needs()
-    count = (renderCache.pendingByProject!.get(id)?.length ?? 0) + (renderCache.needsByProject!.get(id)?.length ?? 0)
+    count = new Set(renderCache.pendingByProject!.get(id)?.map(row => row.taskId)).size + (renderCache.needsByProject!.get(id)?.length ?? 0)
     renderCache.projectCounts.set(id, count)
   }
   return count
@@ -319,6 +319,9 @@ function updateChildren(parent: HTMLElement, next: HTMLElement) {
   const keyed = new Map(old.flatMap(n => !(n instanceof HTMLElement && n.dataset.leaving !== undefined) && nodeKey(n) ? [[nodeKey(n), n] as const] : []))
   const loose = old.filter(n => !nodeKey(n))
   const remaining = new Set(old.filter(n => !(n instanceof HTMLElement && n.dataset.leaving !== undefined)))
+  // Keep outgoing slots in place until their grid track closes. Moving them
+  // behind retained rows would make the rest of the list jump immediately.
+  const nextKeys = parent.dataset.animate === 'row' ? new Set(Array.from(next.childNodes, nodeKey)) : null
   let cursor = parent.firstChild
   const queue = pendingAnimations
   const localAnimations: PendingAnimation[] | undefined = queue ? undefined : []
@@ -333,6 +336,8 @@ function updateChildren(parent: HTMLElement, next: HTMLElement) {
       updateNode(existing, incoming)
       n = existing
     }
+    while (nextKeys && cursor && (!nextKeys.has(nodeKey(cursor)) ||
+      cursor instanceof HTMLElement && cursor.hasAttribute('data-leaving'))) cursor = cursor.nextSibling
     if (n === cursor) cursor = n.nextSibling
     else if (n.parentNode === parent && move) move.call(parent, n, cursor)
     else parent.insertBefore(n, cursor)
@@ -352,21 +357,15 @@ function flushAnimations(list: PendingAnimation[]) {
     for (const item of list) if (!item.entering) item.node.remove()
     return
   }
-  // Batch all layout height reads before starting Web Animations to prevent layout thrashing.
-  const heights = list.map(item => item.kind === 'fade' ? 0 : item.node.offsetHeight)
-  for (let i = 0; i < list.length; i++) {
-    const { node, entering, kind } = list[i]
-    animateRemoval(node, entering, kind, heights[i])
+  for (const { node, entering, kind } of list) {
+    const full = kind === 'fade' ? { opacity: 1 } : { gridTemplateRows: '1fr', opacity: 1 }
+    const empty = kind === 'fade' ? { opacity: 0 } : { gridTemplateRows: '0fr', opacity: 0 }
+    const animation = node.animate(entering ? [empty, full] : [full, empty], {
+      duration: kind === 'fade' ? 150 : entering ? 200 : 180, fill: entering ? 'none' : 'forwards',
+      easing: 'cubic-bezier(0.22, 1, 0.36, 1)'
+    })
+    if (!entering) animation.onfinish = animation.oncancel = () => node.remove()
   }
-}
-function animateRemoval(node: HTMLElement, entering: boolean, kind: string, measuredHeight?: number) {
-  if (!entering) { node.dataset.leaving = ''; node.inert = true; node.setAttribute('aria-hidden', 'true') }
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { if (!entering) node.remove(); return }
-  const fade = kind === 'fade'
-  const full = fade ? { opacity: 1 } : { height: `${measuredHeight ?? node.offsetHeight}px`, opacity: 1 }
-  const empty = fade ? { opacity: 0 } : { height: '0', opacity: 0 }
-  const animation = node.animate(entering ? [empty, full] : [full, empty], { duration: fade ? 150 : entering ? 200 : 180, easing: fade ? 'ease-in' : 'cubic-bezier(0,0,.2,1)' })
-  if (!entering) animation.onfinish = () => node.remove()
 }
 function updateNode(old: Node, next: Node) {
   if (!(old instanceof HTMLElement) || !(next instanceof HTMLElement)) {
@@ -400,10 +399,11 @@ function projectTabs(projectId: string, views: Partial<Record<'inbox' | 'tasks' 
   return [tabButtons('项目页面', entries.map(([id, { count }]) => ({ id, name: names[id], count })), selected, id => { flushDrafts(); closeArtifactMenu(); tabsOf[projectId] = id; remember(); render() }),
     el('div', { role: 'tabpanel', id: active.key + '-tab', class: 'stack g3 fade', 'data-key': selected }, view.body())]
 }
-function dismiss() {
+function clearToast() {
   clearTimeout(toastTimer)
-  error = ''; notice = ''; toastText = ''; toastAction = undefined; render()
+  error = ''; notice = ''; toastText = ''; toastAction = undefined
 }
+function dismiss() { clearToast(); render() }
 async function act(work: () => Promise<void>, completionNotice = true) {
   if (busy) return
   busy = true; busyAction = clickedAction; dismiss()
@@ -468,8 +468,11 @@ async function loadPage(f = active, taskReads?: Map<string, Promise<FeedbackTask
   }
 }
 function animatePage(dir: string, prior?: Frame) {
-  direction = dir; leaving = prior
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+  direction = reduce ? '' : dir
+  leaving = reduce ? undefined : prior
   render()
+  if (reduce) return
   setTimeout(() => {
     if (leaving === prior && direction === dir) { leaving = undefined; direction = ''; render() }
   }, 180)
@@ -513,7 +516,7 @@ function back(toHome = false, preserveToast = false) {
   const previous = active, keep = toHome ? 1 : stack.length - 1
   const removed = stack.splice(keep)
   useFrame(stack.at(-1)!)
-  if (!preserveToast) dismiss()
+  if (!preserveToast) clearToast()
   remember(); animatePage(wideInbox && active === homeFrame ? 'fade' : 'back', previous)
   if (wideInbox && active === homeFrame) {
     const layer = root.querySelector<HTMLElement>('.home-layer')
@@ -527,7 +530,7 @@ function back(toHome = false, preserveToast = false) {
     notice = `「${titleOf(previous)}」的改动还没保存`
     toastAction = { label: '继续编辑', run: () => {
       if (active !== restored) return
-      dismiss(); stack.push(...removed); useFrame(previous); remember(); animatePage('fwd', restored); focusHeading()
+      clearToast(); stack.push(...removed); useFrame(previous); remember(); animatePage('fwd', restored); focusHeading()
     } }
     render()
   }
@@ -776,7 +779,7 @@ function agentRow(a: AgentActivity, projectName?: string) {
     a.state, a.state === 'need' ? '等你' : '工作中')
   const context = [projectName, a.taskTitle !== a.title && a.taskTitle].filter(Boolean).join(' · ')
   return projectName ? el('article', { class: 'aitem', 'data-st': a.state }, line,
-    el('span', { class: 'muted xs trunc', title: context }, context)) : line
+    el('span', { class: 'muted trunc', title: context }, context)) : line
 }
 function agentColumns<T extends AgentActivity>(list: T[], projectName: (a: T) => string) {
   return el('div', { class: 'agent-columns' }, [['need', '需要你'], ['work', '工作中']].map(([state, label]) => {
@@ -869,16 +872,35 @@ const inboxProjectName = (id: string, includeWorkspace = true) => {
   }
   return all.projects.find(p => p.ref.id === id)?.ref.name ?? all.hidden?.find(p => p.id === id)?.name ?? id
 }
-const inboxKey = (projectId: string | undefined, taskId: string | undefined, kind: string) => JSON.stringify([projectId, taskId, kind])
-const finishing = new Map<string, InboxRow>()
+// Remote project keys already include the peer ID. Keep the row stable when
+// one of several kinds of work clears, including across restore and retry.
+const inboxKey = (projectId: string, taskId: string) => JSON.stringify([projectId, taskId, 'task'])
+const finishing = new Map<string, { row: InboxRow; index: number }>()
 function matchesRow(d: Draft, row: InboxRow) {
-  return d.taskId === row.taskId && d.kind === (row.kind === 'review' ? 'acceptance' : row.kind)
+  return row.kind !== 'agent' && d.taskId === row.taskId
+}
+type DisplayRow = InboxRow & { details?: string[]; combined?: string }
+function rowStatus(row: DisplayRow): string {
+  return row.combined ?? (row.kind === 'review' ? `${row.count} 项成果` : row.kind === 'decision' ? '待决定' : row.replied ? '已答复，等项目处理' : '受阻')
+}
+function combineTaskRows(rows: DisplayRow[]) {
+  const grouped = new Map<string, DisplayRow>()
+  for (const row of rows) {
+    const prior = grouped.get(row.id)
+    if (!prior) { grouped.set(row.id, row); continue }
+    // Only pure reviews can be selected for quick approval.
+    const kind = prior.kind === 'decision' || row.kind === 'decision' ? 'decision' : 'blocked'
+    grouped.set(row.id, { ...prior, kind, combined: rowStatus(prior) + ' · ' + rowStatus(row),
+      ...(prior.details && { details: prior.details.concat(row.details ?? []) }),
+      ...(row.submittedAt && { submittedAt: latestTime([prior.submittedAt, row.submittedAt]) }) })
+  }
+  return [...grouped.values()]
 }
 function computeInboxRows(projectId?: string): InboxRow[] {
   const entries: InboxRow[] = [
     ...(projectId ? (renderCache ? (needs(), renderCache.needsByProject!.get(projectId) ?? []) : needs().filter(a => a.projectId === projectId)) : needs())
       .map(a => ({ id: agentInboxKey(a.id), kind: 'agent' as const, title: a.title, agent: a, projectId: a.projectId })),
-    ...pending(projectId).map(a => ({ ...a, id: inboxKey(a.projectId, a.taskId, a.kind) }))
+    ...pending(projectId).map(a => ({ ...a, id: inboxKey(a.projectId, a.taskId) }))
   ]
   for (const p of remoteProjects().filter(p => !projectId || p.key === projectId)) {
     const projectUpdatedAt = 'updatedAt' in p && typeof p.updatedAt === 'string' && p.updatedAt ? p.updatedAt : undefined
@@ -890,14 +912,18 @@ function computeInboxRows(projectId?: string): InboxRow[] {
           : kind === 'review' ? latestTime(t.acceptance.map(a => a.submittedAt)) : undefined,
         t.submittedAt, t.updatedAt, projectUpdatedAt
       )
-      entries.push({ id: inboxKey(p.key, t.id, kind), title: t.title, projectId: p.key, taskId: t.id, kind, count, replied: kind === 'blocked' && t.blockedStatus === 'replied', ...(submittedAt ? { submittedAt } : {}) })
+      entries.push({ id: inboxKey(p.key, t.id), title: t.title, projectId: p.key, taskId: t.id, kind, count, replied: kind === 'blocked' && t.blockedStatus === 'replied', ...(submittedAt ? { submittedAt } : {}) })
     }
   }
   for (const [id, receipt] of Object.entries(feedbackRequests)) if (!receipt.rejected && (!projectId || id === projectId)) for (const row of receipt.rows ?? []) {
-    if (!entries.some(r => r.id === row.id) && Object.values(choices(id)).some(d => matchesRow(d, row))) entries.push(row)
+    if (!row.taskId) continue
+    const key = inboxKey(id, row.taskId)
+    if (!entries.some(r => r.id === key) && Object.values(choices(id)).some(d => matchesRow(d, row))) entries.push({ ...row, id: key })
   }
-  for (const [id, row] of finishing) if ((!projectId || row.projectId === projectId) && !entries.some(x => x.id === id)) entries.push(row)
-  return entries
+  for (const [id, { row, index }] of finishing) {
+    if ((!projectId || row.projectId === projectId) && !entries.some(x => x.id === id)) entries.splice(index, 0, row)
+  }
+  return combineTaskRows(entries)
 }
 function inboxRows(projectId?: string): InboxRow[] {
   if (!renderCache) return computeInboxRows(projectId)
@@ -943,24 +969,23 @@ function openInbox(r: InboxRow, scope: string, keyboard = false, reveal = false)
 }
 function inboxBody(f: Frame) {
   const p = f.page
-  const rowKind = JSON.parse(p.inboxRow!)[2] as Attention['kind']
   if (p.projectId && isRemote(p.projectId)) {
     const task = remoteFeedback(p.projectId)?.tasks.find(t => t.id === p.id), reason = remoteUnavailable(p.projectId)
     if (reason) return [!page.pid ? callout(reason) : null,
-      rowKind === 'blocked' ? bodyText(task?.progress ?? '任务受阻') : rowKind === 'review' ? task?.acceptance.map(a => bodyText(a.title)) : task?.decisions.map(d => bodyText(d.question))]
-    return task ? feedbackCards(p.projectId, [task], '要你处理', rowKind) : bodyText(feedbackRequests[p.projectId]?.input && !feedbackRequests[p.projectId]?.rejected ? '待核对' : '这项已不在待处理清单')
+      task?.decisions.map(d => renderMarkdown(d.question)), task?.acceptance.map(a => bodyText(a.title)),
+      task?.blockedRevision !== undefined ? renderMarkdown(task.progress ?? '任务受阻') : null]
+    return task ? feedbackCards(p.projectId, [task], f.key) : bodyText(feedbackRequests[p.projectId]?.input && !feedbackRequests[p.projectId]?.rejected ? '待核对' : '这项已不在待处理清单')
   }
   const currentProject = active.data?.current
   const project = currentProject && currentProject.ref.id === p.projectId ? currentProject : f.data?.current
   const task = project ? project.tasks.find(t => t.id === p.id) : f.data?.task
   if (f.error) return loadIssue(f)
   if (!project && !f.data) return section('要你处理',
-    all.attention.filter(a => a.projectId === p.projectId && a.taskId === p.id && a.kind === rowKind).map(a => bodyText(a.summary)),
+    all.attention.filter(a => a.projectId === p.projectId && a.taskId === p.id && a.kind !== 'rework').map(a => renderMarkdown(a.summary)),
     skeleton())
   if (!task) return bodyText('这项已不在待处理清单')
-  return [feedbackCards(p.projectId!, [task], '要你处理', rowKind), button('任务详情', () => go({ kind: 'task', projectId: p.projectId, id: p.id, fromInbox: true }), 'task-details', false, '任务详情', 'chevron')]
+  return [feedbackCards(p.projectId!, [task], f.key), button('任务详情', () => go({ kind: 'task', projectId: p.projectId, id: p.id, fromInbox: true }), 'task-details', false, '任务详情', 'chevron')]
 }
-type DisplayRow = InboxRow & { details?: string[] }
 function renderInboxRow(r: DisplayRow, scope: string) {
   const k = scope + r.id, review = r.kind === 'review', inRail = scope === homeFrame.key && wideInbox
   const picked = inRail && page.inboxRow === r.id, open = !inRail && expandedRows.has(k)
@@ -973,17 +998,17 @@ function renderInboxRow(r: DisplayRow, scope: string) {
   const checked = checks.length ? checks.every(d => statusDrafts.some(saved => saved.result === 'passed' && draftIdentity(saved) === draftIdentity(d) && matchesFeedbackVersion(saved, d, d.reviewTotal))) :
     !!awaiting && statusDrafts.filter(d => d.result === 'passed').length === r.count
   const summary = r.kind === 'agent' && r.details ? 'Agent · 需要你' : r.agent ? `${agentName(r.agent.agent)} · ${relative(r.agent.since)}开始等待`
-    : `${review ? `${r.count} 项成果` : r.kind === 'decision' ? '待决定' : r.replied ? '已答复，等项目处理' : '受阻'} · ${inboxProjectName(r.projectId!, scope !== homeFrame.key)}${unavailable && scope === homeFrame.key ? ' · 暂不可提交' : ''}`
+    : `${rowStatus(r)} · ${inboxProjectName(r.projectId!, scope !== homeFrame.key)}${unavailable && scope === homeFrame.key ? ' · 暂不可提交' : ''}`
   const formattedTime = !r.agent ? formatCompactTime(r.submittedAt) : undefined
   const timeEl = submittedTimeEl(formattedTime, 'item-time')
-  const subtitle = timeEl ? el('span', { class: 'irow-meta' }, el('span', { class: 'irow-summary trunc muted xs' }, summary), timeEl) : small(summary)
+  const subtitle = timeEl ? el('span', { class: 'irow-meta' }, el('span', { class: 'irow-summary trunc muted' }, summary), timeEl) : mutedText(summary)
   const description = formattedTime ? `${summary} · ${formattedTime.text}` : summary
   const action = item(r.title, summary, () => {
     if (!r.details) return openInbox(r, scope)
     if (open) expandedRows.delete(k)
     else expandedRows.add(k)
     render()
-  }, review ? null : dot(r.kind === 'blocked' ? 'bad' : 'need'), subtitle, description)
+  }, review ? null : dot('need'), subtitle, description)
   action.dataset.inboxRow = r.id
   if (!r.agent) {
     action.setAttribute('aria-expanded', String(open || picked))
@@ -999,11 +1024,14 @@ function renderInboxRow(r: DisplayRow, scope: string) {
       checked, indeterminate: !checked && statusDrafts.length > 0, disabled: busy || !!awaiting || !!r.details || !!unavailable,
       onchange: (e: Event) => { selectReview(r, (e.target as HTMLInputElement).checked); render() } }) : null,
     action, r.agent ? button('去回答', () => openAgent(r.agent!), 'sm') : null),
-    inRail || r.agent ? null : expansion(open, r.details ? el('div', { id: `detail-${k}`, class: 'irow-b' }, open ? r.details.map(bodyText) : null) : inlineRows.has(k) ? el('div', { id: `detail-${k}`, class: 'irow-b', 'data-skip': !open ? '' : undefined },
+    inRail || r.agent ? null : expansion(open, r.details ? el('div', { id: `detail-${k}`, class: 'irow-b' }, r.details.map(renderMarkdown)) : inlineRows.has(k) ? el('div', { id: `detail-${k}`, class: 'irow-b', 'data-skip': !open ? '' : undefined },
       open ? inboxBody(inlineRows.get(k)!) : null) : null, k))
 }
+function animatedSlot(content: HTMLElement) {
+  return el('div', { class: 'row-slot', 'data-key': content.dataset.key }, content)
+}
 function inboxList(rows: DisplayRow[], scope: string) {
-  return el('div', { class: 'irows', 'data-animate': 'row' }, rows.map(r => renderInboxRow(r, scope)))
+  return el('div', { class: 'irows', 'data-animate': 'row' }, rows.map(r => animatedSlot(renderInboxRow(r, scope))))
 }
 const inboxGroupId = (peerId?: string) => peerId ? 'peer-' + peerId : 'local'
 function inboxGroups(entries: DisplayRow[]) {
@@ -1023,7 +1051,7 @@ function inboxGroups(entries: DisplayRow[]) {
     if (wideInbox || more || preview) group.rows.push(r)
   })
   let remaining = 0
-  const body = el('div', { class: 'inbox-groups' }, Array.from(groups, ([id, { name, count, previewCount, rows }]) => {
+  const body = el('div', { class: 'inbox-groups', 'data-animate': 'row' }, Array.from(groups, ([id, { name, count, previewCount, rows }]) => {
     const open = !collapsedInboxGroups.has(id), bodyId = 'inbox-workspace-' + id
     if (groups.size === 1 && id === 'local') {
       remaining += count - previewCount
@@ -1040,7 +1068,7 @@ function inboxGroups(entries: DisplayRow[]) {
         remember(); render()
       } }, icon('chevron', 'turn'), el('span', { class: 'grow trunc' }, name), el('span', { class: 'muted xs', 'aria-hidden': 'true' }, count)),
       expansion(open, el('div', { id: bodyId }, inboxList(rows, homeFrame.key))))
-  }))
+  }).map(animatedSlot))
   return { body, remaining }
 }
 function inbox(projectId?: string, entries: DisplayRow[] = inboxRows(projectId)) {
@@ -1487,13 +1515,14 @@ function summaryImageBlock(
     onclick: () => { void previewInlineImage(cacheKey, title, spec) }
   }, el('span', { class: 'summary-image-media' }, media)))
 }
-function plainTextDetails(detailKey: string, textValue: string, tagName: 'p' | 'h3' = 'p', cls = 'any') {
+function plainTextDetails(detailKey: string, textValue: string) {
   if (!textValue.trim()) return null
   const bodyId = `${active.key}-plain-${shortHash(detailKey)}`
   const { expanded, control } = detailsToggle('plain:' + detailKey, bodyId, '查看纯文字版 ▾', '收起纯文字版 ▴')
   return el('div', { class: 'card-details-wrap summary-plain-wrap', 'data-key': 'plain-' + detailKey },
     control,
-    expanded ? el(tagName, { id: bodyId, class: `${cls} card-details summary-plain-text` }, textValue) : null)
+    expansion(expanded, el('div', { id: bodyId, 'data-skip': expanded ? undefined : '' },
+      expanded ? el('div', { class: 'summary-plain-text' }, renderMarkdown(textValue)) : null)))
 }
 function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string, ids?: string[]) {
   const matched = t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired)
@@ -1554,14 +1583,27 @@ function shortHash(value: string) {
   for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619)
   return (hash >>> 0).toString(36)
 }
-function collapsibleDetails(detailKey: string, textValue: string, tagName: 'p' | 'h3' = 'p', cls = 'any') {
+function collapsibleDetails(detailKey: string, textValue: string, question = false) {
   if (!textValue) return null
-  if (!isLongDetails(textValue)) return el(tagName, { class: cls }, textValue)
+  const body = renderMarkdown(textValue)
+  if (question) {
+    body.classList.add('grow')
+    const first = body.firstElementChild
+    if (first?.matches('p')) {
+      first.classList.add('h2')
+      first.setAttribute('role', 'heading')
+      first.setAttribute('aria-level', '3')
+    }
+  }
+  if (!isLongDetails(textValue)) return body
   const bodyId = `${active.key}-details-${shortHash(detailKey)}`
   const { expanded, control } = detailsToggle(detailKey, bodyId, '展开说明', '收起')
   return el('div', { class: 'card-details-wrap', 'data-key': 'details-' + detailKey },
-    el(tagName, { id: bodyId, class: `${cls} card-details${expanded ? '' : ' clamped'}` }, textValue),
+    el('div', { id: bodyId, class: `card-details${expanded ? '' : ' clamped'}` }, body),
     control)
+}
+function formatFileLimit(bytes: number) {
+  return bytes >= 1024 * 1024 ? Math.round(bytes / 1024 / 1024) + ' MiB' : Math.round(bytes / 1024) + ' KiB'
 }
 const feedbackActions: Record<string, string> = { passed: '通过', changes_requested: '需要修改', discarded: '丢弃' }
 const feedbackNoteLabels: Record<string, string> = { passed: '通过留言（选填）', changes_requested: '修改意见', discarded: '丢弃原因（选填）' }
@@ -1593,7 +1635,7 @@ async function addFeedbackFiles(projectId: string, k: string, draft: Draft, file
     const unavailable = remote ? remoteUnavailable(projectId) : ''
     if (unavailable) throw Error(unavailable)
     let total = selectedChoices(projectId).flatMap(([, d]) => d.attachments ?? []).reduce((sum, f) => sum + f.size, 0)
-    for (const f of files) if (f.size > feedbackFileBytes) throw Error(`「${f.name}」超过 25 MiB`)
+    for (const f of files) if (f.size > feedbackFileBytes) throw Error(`「${f.name}」超过 ${formatFileLimit(feedbackFileBytes)}`)
     const staged: FeedbackAttachment[] = [], selected = current.attachments ?? []
     const target = { projectId, taskId: draft.taskId, itemId: draft.itemId, itemRevision: decision ? 1 : draft.itemRevision,
       fingerprint: decision ? await digest(draft.signature) : draft.fingerprint,
@@ -1605,8 +1647,8 @@ async function addFeedbackFiles(projectId: string, k: string, draft: Draft, file
         if ([...selected, ...staged].some(other => other.name === file.name && other.sha256 === file.sha256)) continue
         if (selected.length + staged.length >= feedbackFileCount) throw Error('每项反馈最多附上 10 个文件')
         total += file.size
-        if (remote && total > delegatedFeedbackFileBytes) throw Error('跨工作间附件总计最多 96 KiB')
-        if (total > feedbackBatchBytes) throw Error('本次反馈的附件总计最多 100 MiB')
+        if (remote && total > delegatedFeedbackFileBytes) throw Error('跨工作间附件总计最多 ' + formatFileLimit(delegatedFeedbackFileBytes))
+        if (total > feedbackBatchBytes) throw Error('本次反馈的附件总计最多 ' + formatFileLimit(feedbackBatchBytes))
         staged.push(file)
         for (let offset = 0; offset < Math.max(file.size, 1); offset += feedbackPartBytes) {
           const part = new Uint8Array(bytes, offset, Math.min(feedbackPartBytes, file.size - offset))
@@ -1626,7 +1668,7 @@ async function addFeedbackFiles(projectId: string, k: string, draft: Draft, file
     }
   }, false)
 }
-function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你处理', only?: Attention['kind']) {
+function feedbackCards(projectId: string, tasks: FeedbackTask[], frameKey = active.key) {
   const entries = Object.entries(choices(projectId)), remote = isRemote(projectId)
   const remoteProject = remote ? remoteSource(projectId).project : undefined
   const remoteProjectUpdatedAt = remoteProject && 'updatedAt' in remoteProject && typeof remoteProject.updatedAt === 'string' && remoteProject.updatedAt ? remoteProject.updatedAt : undefined
@@ -1686,17 +1728,17 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
     return node
   }
   return tasks.map(t => {
-    const acceptance = !only || only === 'review' ? pendingAcceptances(t) : []
-    const decisions = !only || only === 'decision' ? t.decisions.filter(d => d.answer === undefined) : []
+    const acceptance = pendingAcceptances(t)
+    const decisions = t.phase === 'paused' ? [] : t.decisions.filter(d => d.answer === undefined)
     const version = isRemote(projectId) ? t.blockedRevision : blockedRevision(t)
-    const blocked = (!only || only === 'blocked') && version !== undefined
+    const blocked = version !== undefined
     if (!acceptance.length && !decisions.length && !blocked) return null
     const base: Draft = { taskId: t.id, kind: 'blocked', itemId: t.id, itemRevision: version, title: t.title, signature: String(version) }
     const currentChoice = (base: Draft) => matchingChoice(entries, base, saved => validDraft(t, saved, remote))
     const [k, draft] = currentChoice(base) ?? [draftIdentity(base), undefined]
     const taskTime = firstValidTime(t.submittedAt, t.updatedAt, remoteProjectUpdatedAt)
     const blockedTime = submittedTimeEl(taskTime, 'card-time', '提交于 ')
-    const cards = section(title, acceptance.length > 1 ? button(`这 ${acceptance.length} 项全部通过`, () => {
+    const cards = section('要你处理', acceptance.length > 1 ? button(`这 ${acceptance.length} 项全部通过`, () => {
       choosePasses(projectId, acceptance.map(a => ({ ...acceptanceDraft(t.id, a), result: 'passed', reviewTotal: acceptance.length }))); render()
     }, 'sm') : null, decisions.map(d => {
       const base: Draft = { taskId: t.id, kind: 'decision', itemId: d.id, itemRevision: 1, title: d.question,
@@ -1712,18 +1754,18 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
         } else { choose(projectId, next); render() }
       }
       // Controls can also be mounted in an inline row of the same task.
-      const group = `${active.key}-${projectId}-${k}-${only ?? 'full'}`
+      const group = `${frameKey}-${projectId}-${k}`
       const hasSummary = hasCardSummaryImage(projectId, d)
-      const summaryTitle = d.question.split(/\r?\n/)[0].slice(0, 60) || '待决定说明图'
+      const summaryTitle = d.question.split(/\r?\n/, 1)[0].replace(/^#{1,6}\s+/, '') || '待决定说明图'
       const decisionTime = submittedTimeEl(firstValidTime(d.presentedAt, taskTime), 'card-time', '提交于 ')
       return feedbackCard(k, draft,
         hasSummary
           ? [
-              el('div', { class: 'card-head' }, el('h3', { class: 'h2 any grow' }, summaryTitle), decisionTime),
+              el('div', { class: 'card-head' }, el('h3', { class: 'h2 grow trunc decision-title', title: summaryTitle }, summaryTitle), decisionTime),
               summaryImageBlock(projectId, t.id, 'decision', d.id, summaryTitle, d.summaryImage, d.hasSummaryImage, String(d.presentationRevision ?? 1)),
-              plainTextDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'p', 'any')
+              plainTextDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question)
             ]
-          : el('div', { class: 'card-head' }, collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, 'h3', 'h2 any grow'), decisionTime),
+          : el('div', { class: 'card-head' }, collapsibleDetails(JSON.stringify([projectId, t.id, 'decision', d.id]), d.question, true), decisionTime),
         attentionArtifacts(projectId, t, `decision-${d.id}`, d.artifactIds),
         cardActions([...d.options, '其他'].map(option => check(option, option === '其他' ? draft?.answer !== undefined && !d.options.includes(draft.answer) : draft?.answer === option,
           () => answer(option === '其他' ? '' : option), { type: 'radio', name: group, value: option })),
@@ -1739,16 +1781,14 @@ function feedbackCards(projectId: string, tasks: FeedbackTask[], title = '要你
         hasSummary
           ? [
               summaryImageBlock(projectId, t.id, 'acceptance', a.id, a.title, a.summaryImage, a.hasSummaryImage, `${a.revision}:${a.fingerprint}`),
-              plainTextDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details, 'p', 'any')
+              plainTextDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details)
             ]
-          : collapsibleDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details, 'p', 'any'),
+          : collapsibleDetails(JSON.stringify([projectId, t.id, 'acceptance', a.id]), a.details),
         attentionArtifacts(projectId, t, `acceptance-${a.id}`, a.artifactIds),
         cardActions(row(...Object.keys(feedbackActions).map(result => resultButton(k, base, draft, result))), noteField(k, draft)))
     }), blocked ? feedbackCard(k, draft, blockedTime, (() => {
       const blockedText = t.progress || t.goal || '任务受阻'
-      return isLongDetails(blockedText)
-        ? callout(collapsibleDetails(JSON.stringify([projectId, t.id, 'blocked', t.id]), blockedText, 'p', 'any')!, 'danger')
-        : callout(blockedText, 'danger')
+      return callout(collapsibleDetails(JSON.stringify([projectId, t.id, 'blocked', t.id]), blockedText)!, 'danger')
     })(),
       cardActions(draft?.result === 'discarded' ? noteField(k, draft) : input(`${blockedNoteLabel} ${k}`, draft?.note ?? '', 'textarea', note => {
         const latest = choices(projectId)[k]
@@ -1935,13 +1975,13 @@ function recordConfirmedRemote(projectId: string, revision: number | undefined, 
   }
   pruneRemoteFeedbackLinks(all?.links)
 }
-function closeClearedDetail(origin: Frame, finishedRows: ReadonlySet<string>, submittedTasks: ReadonlySet<string>) {
+function closeClearedDetail(origin: Frame, finishedRows: ReadonlySet<string>) {
   const stillPending = new Set(inboxRows().map(r => r.id))
   for (const k of expandedRows) if ([...finishedRows].some(id => !stillPending.has(id) && k.endsWith(id))) expandedRows.delete(k)
   if (origin === active && active !== homeFrame && page.projectId && !openAttempt(page.projectId)) {
     if (page.inboxRow) {
       if (finishedRows.has(page.inboxRow) && !stillPending.has(page.inboxRow)) { back(false, true); return true }
-    } else if (page.kind === 'task' && page.id && submittedTasks.has(JSON.stringify([page.projectId, page.id])) &&
+    } else if (page.kind === 'task' && page.id && finishedRows.has(inboxKey(page.projectId, page.id)) &&
       (stack.at(-2) === homeFrame || !!stack.at(-2)?.page.inboxRow) &&
       !inboxRows(page.projectId).some(r => r.taskId === page.id)) {
       back(true, true)
@@ -1950,14 +1990,7 @@ function closeClearedDetail(origin: Frame, finishedRows: ReadonlySet<string>, su
   }
   return false
 }
-function submittedMeta(projectId: string, entries: Draft[]) {
-  const rows = new Set<string>(), tasks = new Set<string>()
-  for (const d of entries) {
-    rows.add(inboxKey(projectId, d.taskId, d.kind === 'acceptance' ? 'review' : d.kind))
-    tasks.add(JSON.stringify([projectId, d.taskId]))
-  }
-  return { rows, tasks }
-}
+const submittedRows = (projectId: string, entries: Draft[]) => new Set(entries.map(d => inboxKey(projectId, d.taskId)))
 const feedbackByPeer = new Map<string, Promise<unknown>>()
 function submitGroup(projectId: string, choices: [string, Draft][], rows: InboxRow[], previous?: Attempt, automatic = false) {
   const submit = () => writeFeedbackGroup(projectId, choices, rows, previous, automatic)
@@ -2008,8 +2041,9 @@ async function writeFeedbackGroup(projectId: string, selected: [string, Draft][]
   if (input && previous?.signature !== signature) throw Error('上次提交的选择与当前不同，请刷新后核对')
   if (!input) input = JSON.parse(JSON.stringify({ projectId: remote ? JSON.parse(projectId)[1] : projectId, revision, requestId: crypto.randomUUID(), items: await feedbackItems(entries) })) as DelegatedFeedback
   const attempt = { signature, input, keys, ...(remote ? { rows: rows.filter(row => entries.some(d => matchesRow(d, row))) } : {}), reason: previous?.reason || '上次提交尚未核实' }
-  // The persisted claim lets another panel recover if the submitting frame disappears.
-  await saveSubmission({ ...prepare, attempt: { version, value: remote ? { ...attempt, checkingUntil: Date.now() + 60_000 } : attempt } })
+  const timeoutMs = input.items.some(item => item.attachments?.length) ? 150_000 : 30_000
+  // Another panel may recover an abandoned request only after the entire transfer and receipt window.
+  await saveSubmission({ ...prepare, attempt: { version, value: remote ? { ...attempt, checkingUntil: Date.now() + timeoutMs + 30_000 } : attempt } })
   const changes = changesDuringFeedback
   let updated: Project | undefined
   let receiptChange = false
@@ -2017,7 +2051,7 @@ async function writeFeedbackGroup(projectId: string, selected: [string, Draft][]
     const expected = await digest(JSON.stringify(input))
     let proof: string | undefined
     if (remote) {
-      const reply = await req('workspace.linkFeedback', { id: JSON.parse(projectId)[0], ...input }, 30_000)
+      const reply = await req('workspace.linkFeedback', { id: JSON.parse(projectId)[0], ...input }, timeoutMs)
       if (reply.requestId !== input.requestId) throw Error('待核对：回执编号不匹配')
       if (reply.state !== 'submitted') { rejected = reply.state === 'rejected'; throw Error(reply.reason || '对端未确认提交') }
       proof = reply.fingerprint
@@ -2070,8 +2104,7 @@ async function reconcileFeedback() {
         const origin = active
         const sent = await submitGroup(id, attemptChoices(id, a), a.rows ?? [], a, true)
         notice = `已提交 ${sent.length} 条`
-        const meta = submittedMeta(id, sent)
-        closeClearedDetail(origin, meta.rows, meta.tasks)
+        closeClearedDetail(origin, submittedRows(id, sent))
       } catch { await readSheets() } // Another panel may already own or have resolved the attempt.
     }
   } catch (e) { error = (e as Error).message }
@@ -2100,8 +2133,7 @@ async function retryFeedback(id: string, attempt: Attempt) {
     try {
       const sent = await submitGroup(id, attemptChoices(id, attempt), attempt.rows ?? [], attempt)
       notice = `已提交 ${sent.length} 条`
-      const meta = submittedMeta(id, sent)
-      closeClearedDetail(origin, meta.rows, meta.tasks)
+      closeClearedDetail(origin, submittedRows(id, sent))
     } catch (e) { if (feedbackRequests[id]?.reason !== (e as Error).message) throw e }
   }, () => isRemote(id) || !!feedbackRequests[id]?.rejected)
 }
@@ -2119,18 +2151,17 @@ async function submitFeedback(only?: { projectId: string; key: string }) {
     await edits
     if (draftFailure) throw Error(draftFailure)
     const before = inboxRows()
-    const batchFinished = new Set<string>(), submittedTasks = new Set<string>()
+    const batchFinished = new Set<string>()
     const results = await Promise.all(groups.map(async ({ id: projectId, items }) => {
       try {
         const rows = before.filter(r => r.projectId === projectId)
         const sent = await submitGroup(projectId, items, rows)
-        for (const d of sent) {
-          batchFinished.add(inboxKey(projectId, d.taskId, d.kind === 'acceptance' ? 'review' : d.kind))
-          submittedTasks.add(JSON.stringify([projectId, d.taskId]))
-        }
-        for (const row of rows) if (sent.some(d => matchesRow(d, row))) {
-          finishing.set(row.id, row)
-          batchFinished.add(row.id)
+        const pending = new Set(inboxRows(projectId).map(row => row.id))
+        for (const key of submittedRows(projectId, sent)) {
+          if (pending.has(key)) continue
+          batchFinished.add(key)
+          const row = rows.find(row => row.id === key)
+          if (row) finishing.set(key, { row, index: before.indexOf(row) })
         }
         return { sent: sent.length }
       } catch (e) { return { sent: 0, rejected: { projectId, reason: (e as Error).message } } }
@@ -2145,7 +2176,7 @@ async function submitFeedback(only?: { projectId: string; key: string }) {
     } else if (sent) notice = `已提交 ${sent} 条`
     if (batchFinished.size) setTimeout(() => {
       for (const id of batchFinished) finishing.delete(id)
-      if (!closeClearedDetail(origin, batchFinished, submittedTasks)) render()
+      if (!closeClearedDetail(origin, batchFinished)) render()
     }, 700)
   }, () => groups.some(({ id }) => isRemote(id) || feedbackRequests[id]?.rejected))
 }
@@ -2183,7 +2214,7 @@ function projectPage() {
   const reason = workspaceTarget && 'error' in workspaceTarget ? workspaceTarget.error : !workspaceTarget ? '正在查找项目工作区…' : ''
   const roleAgents = projectLeadPanel?.roleAgents
   if (page.kind === 'project-settings') return [projectLeadSettings(p.ref.id), sectionCard('分工', null, ...(roleAgents?.length ? Object.entries(roles).map(([k, title]) => agentSelect(roleAgents, title, p.roles[k as keyof typeof roles])) : [bodyText(catalogIssue(roleAgents))]), button('保存', () => act(async () => { const s = await req('project.settings', { projectId: p.ref.id, revision: p.revision, roles: { design: form['设计'], code: form['代码'], review: form['审查'] } }); current = s.project; if (projectLeadPanel) projectLeadPanel.binding.revision = s.project.revision; markSaved(); notice = '已保存' }), 'primary', !roleAgents?.length || Object.values(roles).some(label => !form[label]))),
-    sectionCard('开放给了谁', null, peers().filter(peer => peer.state === 'active' && isProjectShared(p, peer)).map(peer => bodyText(peer.name))), small(`目录：${p.ref.path}`), button('导出记录', () => orca.files?.saveAs({ suggestedName: 'project-record.json', mimeType: 'application/json', data: JSON.stringify(p, null, 2) })),
+    sectionCard('开放给了谁', null, peers().filter(peer => peer.state === 'active' && isProjectShared(p, peer)).map(peer => bodyText(peer.name))), mutedText(`目录：${p.ref.path}`), button('导出记录', () => orca.files?.saveAs({ suggestedName: 'project-record.json', mimeType: 'application/json', data: JSON.stringify(p, null, 2) })),
     button(p.hidden ? '恢复显示' : '隐藏项目', () => act(async () => { await req('project.visibility', { projectId: p.ref.id, revision: p.revision, hidden: !p.hidden }); await go({ kind: 'home' }, true); await refresh() })),
     sectionCard('删除项目', null, callout('先导出记录，再从 Orca 移除项目并删除工作间记录，磁盘文件保留。有打开的会话时会拒绝。'), check('确认删除这个项目的全部工作间记录', !!form.delete, v => { form.delete = v; render() }), button('删除项目', () => act(async () => { const result = await req('project.delete', { projectId: p.ref.id, revision: p.revision, confirm: p.ref.id }); clearChoices(p.ref.id); await go({ kind: 'home' }, true); await refresh(); notice = `已删除，记录已导出：${result.exportPath}` }), 'danger', !form.delete))]
   if (page.kind === 'task') {
@@ -2192,8 +2223,10 @@ function projectPage() {
     const artifact = latestTaskArtifacts([t])[0]?.[1]
     const workers = projectAgents(p.ref.id).filter(a => a.taskId === t.id)
     const historyRow = (title: string, h: Acceptance['history'][number], result: string, item: Pick<FeedbackTarget, 'itemId' | 'kind'>, artifactIds?: string[], noteLabel?: string) => {
-      const summary = row(el('strong', { class: 'any' }, title), tag(result), h.source && bodyText(h.source), h.at && small(new Date(h.at).toLocaleString()))
-      const note = h.note ? el('p', { class: 'any' }, noteLabel ? noteLabel + '：' + h.note : h.note) : null
+      const decision = item.kind === 'decision'
+      const summary = row(decision ? renderMarkdown(title) : el('strong', { class: 'any' }, title),
+        decision ? renderMarkdown(result) : tag(result), h.source && bodyText(h.source), h.at && small(new Date(h.at).toLocaleString()))
+      const note = h.note ? el('div', {}, noteLabel ? el('strong', {}, noteLabel + '：') : null, renderMarkdown(h.note)) : null
       const files = h.attachments?.length ? row(h.attachments.map(f => button(f.name, () =>
         previewFeedbackFile({ projectId: p.ref.id, taskId: t.id, ...item, itemRevision: h.revision }, f), 'sm'))) : null
       return card(summary, note, files, artifactButtons(p.ref.id, t, artifactIds))
@@ -2208,10 +2241,10 @@ function projectPage() {
     })]
     return [row(tag(labels[taskState(t)], taskTone[taskState(t)]), small(`${p.ref.name} · ${relative(t.updatedAt)}更新`)),
       page.fromInbox ? null : feedbackCards(p.ref.id, [t]),
-      sectionCard('进展', null, el('p', { class: 'any' }, t.progress)),
+      sectionCard('进展', null, renderMarkdown(t.progress)),
       sectionCard('现在谁在做', null, !live.ok ? bodyText(agentStatusText()) : workers.length ? workers.map(a => agentRow(a)) : emptyState('暂无执行者'),
         live.ok && live.truncated ? bodyText('agent 状态未全部读取') : null),
-      fold(active.key + '-goal', '目标', () => el('p', { class: 'any' }, t.goal), { defaultOpen: true }),
+      fold(active.key + '-goal', '目标', () => renderMarkdown(t.goal), { defaultOpen: true }),
       artifact ? fold(active.key + '-artifacts', '成果', () => [
         artifactButton(p.ref.id, t.id, artifact, ''),
         page.fromInbox ? artifactButtons(p.ref.id, t, t.artifacts.filter(a => a.id !== artifact.id).map(a => a.id)) : null
@@ -2276,7 +2309,7 @@ function peerPage() {
     if (report.scope !== 'details') return [bodyText(`来自「${p.name}」，只读`), bodyText(`对方只开放了项目摘要 · ${Object.values(pr.counts).reduce((sum, n) => sum + n, 0)} 个任务 · 待处理 ${pr.pending} 项`)]
     const rows: DisplayRow[] = [...inboxRows(key)], agents = pr.activity?.agents.filter(isActiveAgent) ?? []
     const addReadOnly = (kind: DisplayRow['kind'], index: number, title: string, details: string[]) => {
-      rows.push({ id: JSON.stringify(['readonly', key, kind, index, title]), projectId: key, kind, title, details, count: details.length })
+      rows.push({ id: JSON.stringify(['readonly', key, kind === 'agent' ? 'agent' : 'task', index, title]), projectId: key, kind, title, details, count: details.length })
     }
     agents.forEach((agent, i) => {
       if (agent.state === 'need') addReadOnly('agent', i, agent.title, [agentName(agent.agent), agent.taskTitle ?? ''].filter(Boolean))
@@ -2288,11 +2321,12 @@ function peerPage() {
         if (t.acceptance.length) addReadOnly('review', i, t.title, t.acceptance)
       }
     })
+    const displayRows = combineTaskRows(rows)
     const readOnly = !pr.feedback && (report.feedbackTruncated ? '待处理内容超过同步上限，本项目暂时只读' : '对方未开放代为处理')
     const lead = mainAgentInfo(report.mainAgent)
     return [projectLeadRow('主 agent', lead.tone, lead.title), bodyText(`来自「${p.name}」，${pr.feedback ? '可代为处理' : '只读'}`),
       projectTabs(key, {
-        inbox: { count: rows.length, body: () => [readOnly ? bodyText(readOnly) : null, inbox(key, rows)] },
+        inbox: { count: displayRows.length, body: () => [readOnly ? bodyText(readOnly) : null, inbox(key, displayRows)] },
         tasks: { count: pr.tasks?.length ?? 0, body: () => taskList(pr.tasks ?? []) },
         ...(pr.feedback?.tasks.some(t => t.artifacts.length) && { artifacts: artifactTab(key, pr.feedback.tasks, pr.updatedAt) })
       })]
@@ -2639,7 +2673,7 @@ function mainPage() {
     setup?.error ? callout(setup.error, 'danger') : null,
     confirmation && setup ? sectionCard(w.runId ? '修复本机设置' : '首次设置', null,
       el('ul', { class: 'setup-paths' }, setup.paths.map(file => el('li', {}, file))),
-      small('备份与执行记录：' + setup.backupRoot),
+      mutedText('备份与执行记录：' + setup.backupRoot),
       w.runId ? button('确认修复', () => mainAction(() => req('workspace.setup', { confirmation }, 60_000)), 'primary', codexHomeChanged) : null) : null,
     (editing || confirmation || setup?.error) && setup?.codexHome !== undefined ? fold(frame.key + '-setup-options', '高级选项', () => card(
       input('CODEX_HOME', setup.codexHome, 'text', () => render(), '留空使用默认目录'),
@@ -2664,14 +2698,14 @@ function mainPage() {
     !w.runId ? hooks : null,
     w.runId ? fold(active.key + '-binding-' + (w.session?.handle ?? ''), '诊断与绑定详情', () => [
       w.bot?.soul ? bodyText('已写入职责说明' + (w.bot.soul.backup ? ' · 备份位置：' + w.bot.soul.backup : '')) : null,
-      hooks, setup?.backupRoot ? small('备份与执行记录：' + setup.backupRoot) : null,
+      hooks, setup?.backupRoot ? mutedText('备份与执行记录：' + setup.backupRoot) : null,
       el('dl', { class: 'kv' }, Object.entries({ Run: w.runId || '未绑定', 会话: w.session?.handle || '未知', 目录: w.session?.path || '未知', 绑定时间: w.boundAt || '未知', 授权边界: w.securityBoundary || '未知' }).map(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))
     ]) : null]
 }
 const connectionDirectoryIssue = (message: string) => [callout(message, 'danger'), button('重试', () => refresh(), 'sm')]
 function settingsPage() {
   return [
-    all.versionLabel ? small(all.versionLabel) : null,
+    all.versionLabel ? mutedText(all.versionLabel) : null,
     sectionCard('主 agent', null, mainAgentLine(all.workspace.session, () => go({ kind: 'main' }), !!all.workspace.runId, false)),
     sectionCard('外部连接', all.connectionsError ? null : button('添加连接', () => go({ kind: 'connection' }), 'sm'),
       all.connectionsError ? connectionDirectoryIssue(all.connectionsError) : all.connections?.length ? row(connectionChips()) : emptyState('暂无外部连接')),
@@ -2713,7 +2747,7 @@ function backButton() {
   const parent = stack.at(-2)!, title = wideInbox && parent === homeFrame ? '组织' : titleOf(parent)
   return returnButton(title, () => back(), !wideInbox && parent === homeFrame && all ? total() : 0)
 }
-const projectSettingsButton = () => page.kind === 'project' && !page.pid ? button('项目设置', () => go({ kind: 'project-settings', projectId: page.projectId }), 'sm') : null
+const projectSettingsButton = () => page.kind === 'project' && !page.pid ? button('项目设置', () => go({ kind: 'project-settings', projectId: page.projectId }), 'text sm') : null
 function layer(f: Frame, isTop: boolean) {
   const skip = !isTop && f.mounted
   const contents = skip ? null : isTop ? content() : null
@@ -2733,13 +2767,13 @@ function render() {
   try {
     beginRender()
     const atHome = active === homeFrame, depth = stack.length - 1, masked = !wideInbox && !atHome
-    const refreshButton = button('', () => refresh(true), `icon${refreshing ? ' spin' : ''}`, refreshing, '刷新', 'refresh')
-    const homeButton = !wideInbox && depth > 1 ? button('', () => back(true), 'sm', false, '回首页', 'home') : null
+    const refreshButton = button('', () => refresh(true), `text icon${refreshing ? ' spin' : ''}`, refreshing, '刷新', 'refresh')
+    const homeButton = !wideInbox && depth > 1 ? button('', () => back(true), 'text sm', false, '回首页', 'home') : null
     if (homeButton && total()) homeButton.append(pill(total())!)
     const header = toolbar(true, busy,
       masked ? backButton() : null, pageHeading('h1', masked ? active : homeFrame),
       masked ? projectSettingsButton() : null, homeButton, refreshButton,
-      !masked ? button('', () => go({ kind: 'settings' }, true), 'icon', false, '设置', 'settings') : null)
+      !masked ? button('', () => go({ kind: 'settings' }, true), 'text icon', false, '设置', 'settings') : null)
     const skipHome = masked && homeFrame.mounted
     const homeLayer = pageLayer(homeFrame.key, '组织首页', !masked, leaving === homeFrame, atHome ? direction : '', skipHome, skipHome ? null : home(), true)
     if (!masked) homeFrame.mounted = true
@@ -2850,12 +2884,14 @@ async function start() {
           if (p.kind === 'relation') return [{ kind: 'peer', id: p.id }]
           if (p.kind === 'peer-project') return [{ ...p, kind: 'project' }]
           if (p.kind === 'add-connection') return [{ kind: 'connection' }]
+          if (p.kind === 'task' && p.inboxRow && p.projectId && p.id) p.inboxRow = inboxKey(p.projectId, p.id)
           return routes.includes(p.kind) && p.kind !== 'home' ? [p] : []
         })
         stack.push(...pages.slice(-2).map(frameFor)); useFrame(stack.at(-1)!)
       }
       if (Array.isArray(saved.inlineInbox)) for (const p of saved.inlineInbox as Page[]) {
-        if (p?.kind !== 'task' || typeof p.inboxRow !== 'string') continue
+        if (p?.kind !== 'task' || typeof p.inboxRow !== 'string' || !p.projectId || !p.id) continue
+        p.inboxRow = inboxKey(p.projectId, p.id)
         lastInline = homeFrame.key + p.inboxRow
         expandedRows.add(lastInline)
         inlineRows.set(lastInline, frameFor(p))
