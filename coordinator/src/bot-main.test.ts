@@ -186,7 +186,7 @@ function botRuntime() {
     requestTakeover: async (target: string, body: string) => { env.sends.push({ target, body, type: 'control' }) },
     runBinding: async () => ({ owner: env.owner, generation: env.generation }),
     identify: async (handle: string) => env.sessions.find(s => s.handle === handle),
-    verifyRun: async () => {}, targets: async () => inventory(), installedAgents: async () => ['codex', 'claude'].map(id => ({ id, name: id, default: id === 'codex' })),
+    createRun: async () => { throw Error('unsupported') }, verifyRun: async () => {}, targets: async () => inventory(), installedAgents: async () => ['codex', 'claude'].map(id => ({ id, name: id, default: id === 'codex' })),
     launchMain: async (ws: string) => { env.launches.push(ws); return standby.handle },
     send: async (target: string, d: { body: string }) => { env.sends.push({ target, body: d.body, type: 'run' }); return {} }
   } as unknown as CoordinatorRuntime
@@ -210,7 +210,7 @@ async function setup(firstSetup?: WorkspaceSetup) {
     env.next = first
     const choice = await worker.request('workspace.agent.switch', { mode: 'bot', revision: 0, botId: initial.id })
     await worker.request('workspace.agent', { operation: 'bind', revision: choice.revision, requestId: 'bind', runId: 'run_bot',
-      currentRunId: 'run_bot', caller: first, token: /一次性接管凭据：([^\n]+)/.exec(env.sends[0].body)![1] })
+      currentRunId: 'run_bot', caller: first, token: /main-bind --auto ([\w-]+)/.exec(env.sends[0].body)![1] })
     await store.mutateMessaging(m => { m.feishu = { enabled: true, appId: 'fake', chatIds: ['owner'], senderIds: [] } })
     await poll()
     env.next = second
@@ -258,7 +258,7 @@ test('面板确认首次设置后才启动 bot，失败保留路径，绑定后�
     assert.match(await readFile(hooks, 'utf8'), /--agentboat-role-harness/)
     await assert.rejects(() => readFile(path.join(config.env.CODEX_HOME, 'hooks.json')), e => (e as NodeJS.ErrnoException).code === 'ENOENT')
     const result = await worker.request('workspace.agent', { operation: 'bind', revision: waiting.revision, requestId: 'setup-bind',
-      runId: 'run_bot', currentRunId: 'run_bot', caller: first, token: /一次性接管凭据：([^\n]+)/.exec(env.sends[0].body)![1] })
+      runId: 'run_bot', currentRunId: 'run_bot', caller: first, token: /main-bind --auto ([\w-]+)/.exec(env.sends[0].body)![1] })
     assert.equal(result.runId, 'run_bot')
     assert.equal(result.session?.handle, first)
     const drift = JSON.parse(await readFile(hooks, 'utf8'))
@@ -364,7 +364,7 @@ test('从原 bot 换到另一个 bot，正式接管通过才清理原职责', as
     env.sessions = [{ ...primary, handle: second }, standby]
     await worker.request('workspace.agent.switch', { mode: 'bot', botId: 'bot-2', revision: (await store.workspace()).revision })
     const input = { operation: 'bind' as const, revision: (await store.workspace()).revision, runId: 'run_two', currentRunId: 'run_two',
-      caller: second, requestId: 'second-bot', token: /一次性接管凭据：([^\n]+)/.exec(env.sends.at(-1)!.body)![1] }
+      caller: second, requestId: 'second-bot', token: /main-bind --auto ([\w-]+)/.exec(env.sends.at(-1)!.body)![1] }
     await worker.request('workspace.agent', { ...input, checkOnly: true })
     assert.ok(!env.soulActions.includes('remove bot-1'))
     env.soulError = '请核对旧 bot 的 SOUL.md 标记'
@@ -557,7 +557,7 @@ test('同名和改名按 ID 识别，额度恢复时间未知时等主人，面�
     assert.equal((await read()).bot?.name, initial.name)
     const choice = await worker.request('workspace.agent.switch', { mode: 'existing', handle: standby.handle, revision: (await read()).revision })
     await worker.request('workspace.agent', { operation: 'bind', revision: choice.revision, requestId: 'rollback', runId: 'run_old_session', currentRunId: 'run_old_session', caller: standby.handle,
-      token: /一次性接管凭据：([^\n]+)/.exec(env.sends.at(-1)!.body)![1] })
+      token: /main-bind --auto ([\w-]+)/.exec(env.sends.at(-1)!.body)![1] })
     assert.equal((await read()).bot, undefined)
     assert.ok(env.soulActions.includes('remove bot-1'))
     assert.equal((await store.workspace()).originalBot, undefined)
@@ -604,9 +604,32 @@ for (const [issue, reason] of [
     assert.deepEqual(env.launches, [])
     if (issue === '暂停') {
       const choice = await worker.request('workspace.agent.switch', { mode: 'existing', handle: standby.handle, revision: (await store.workspace()).revision })
-      const token = /一次性接管凭据：([^\n]+)/.exec(env.sends.at(-1)!.body)![1]
+      const token = /main-bind --auto ([\w-]+)/.exec(env.sends.at(-1)!.body)![1]
       await worker.request('workspace.agent', { operation: 'bind', revision: choice.revision, requestId: 'manual', runId: 'run_manual', caller: standby.handle, token })
       assert.equal(env.sends.find(s => s.body === '新事项')?.target, 'run_manual')
     }
+  } finally { await worker.deactivate() }
+})
+
+test('Bot 直绑不发口令，解绑失败保留绑定，重试清理职责与工作间状态', async () => {
+  const { worker, store, env, runtime } = await setup()
+  env.next = first
+  runtime.createRun = async (_, handle) => { assert.equal(handle, first); return 'run_direct' }
+  try {
+    const bound = await worker.request('workspace.agent.switch', { mode: 'bot', botId: initial.id, revision: 0 })
+    assert.equal(bound.runId, 'run_direct')
+    assert.equal(bound.bot?.id, initial.id); assert.equal(bound.session?.handle, first)
+    assert.equal(bound.takeover, undefined); assert.equal(env.sends.length, 1)
+    assert.match(env.sends[0].body, /run_direct.*overview --brief/)
+    assert.ok(!env.sends[0].body.includes('main-bind'))
+    env.soulError = 'SOUL.md 文件冲突'
+    const remove = () => worker.request('workspace.agent.unbind', { revision: bound.revision, closeTerminal: true })
+    await assert.rejects(remove, /SOUL.md/)
+    assert.equal((await store.workspace()).runId, 'run_direct')
+    env.soulError = ''
+    assert.match((await remove()).botNote!, /右键删除/)
+    assert.equal(env.soulActions.at(-1), 'remove ' + initial.id)
+    const w = await store.workspace()
+    assert.ok(!w.runId && !w.session && !w.bot && !w.boundAt && !w.retired && !w.backup && !w.takeover && !w.botStopped && !w.botQuota && !w.botSwitch)
   } finally { await worker.deactivate() }
 })

@@ -193,12 +193,12 @@ export function createPanelUI(context: UIContext) {
     const caption = feedback ? label.split(' ')[0] : label
     return el('label', { class: 'field' }, el('span', { class: 'lb' }, caption), e)
   }
-  function select(label: string, options: Record<string, string>, initial: string, change?: (v: string) => void, placeholder?: string) {
+  function select(label: string, options: Record<string, string>, initial: string, change?: (v: string) => void, placeholder?: string, badge?: HTMLElement) {
     const fields = context.form
     if (!(label in fields)) fields[label] = initial
     const s = el('select', { class: 'in', 'aria-label': label, 'data-focus': label, onchange: (e: Event) => { fields[label] = (e.target as HTMLSelectElement).value; if (fields === context.form) markDirty(); change?.(fields[label]) } }, placeholder ? el('option', { value: '', disabled: true }, placeholder) : null, Object.entries(options).map(([v, t]) => el('option', { value: v }, t))) as HTMLSelectElement
     s.value = fields[label]
-    return el('label', { class: 'field' }, el('span', { class: 'lb' }, label), el('span', { class: 'sel' }, s))
+    return el('label', { class: 'field' }, el('span', { class: badge ? 'lb row g2' : 'lb' }, label, badge), el('span', { class: 'sel' }, s))
   }
   function tabButtons(label: string, entries: { id: string; name: string; count?: number }[], selected: string, choose: (id: string) => void) {
     return el('div', { class: 'tabs', role: 'tablist', 'aria-label': label, style: `--n:${entries.length};--i:${entries.findIndex(({ id }) => id === selected)}`, onkeydown: (e: KeyboardEvent) => {

@@ -1,3 +1,4 @@
+import { readableArtifact } from './artifact-kind'
 import { reasonText } from './artifact-errors'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
@@ -152,21 +153,24 @@ async function openContainedChecked(root: string, file: string, options?: { maxB
   return { ...opened, declaredType, limit }
 }
 
-export async function readContainedImagePreview(root: string, file: string, offset?: number, expectedKey?: string):
+export async function readContainedPreview(root: string, file: string, offset?: number, expectedKey?: string, reader = false):
   Promise<{ name: string; type: string; size: number; key: string } | string> {
-  const { input, size, stat: pinned, declaredType } = await openContainedChecked(root, file,
-    { maxBytes: maxPreviewImageBytes, imageOnly: true, missingMessage: '成果文件不存在或无法访问' })
+  if (reader && !readableArtifact(file)) fail('此格式不支持在面板预览')
+  const { input, size, actual, stat: pinned, declaredType } = await openContainedChecked(root, file,
+    { imageOnly: !reader, missingMessage: '成果文件不存在或无法访问' })
+  const subject = reader ? '文件' : '图片'
   try {
+    if (fileType(actual) !== declaredType) fail(reasonText('type_mismatch'))
     const key = fingerprint([pinned.dev, pinned.ino, pinned.size, pinned.mtimeMs, pinned.ctimeMs])
     if (offset === undefined) {
       const [name] = safeNames([path.basename(file)])
       return { name, type: declaredType, size, key }
     }
-    if (expectedKey !== undefined && expectedKey !== key) fail('图片已变化，请重试')
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) fail('图片分块位置不正确')
+    if (expectedKey !== undefined && expectedKey !== key) fail(subject + '已变化，请重试')
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) fail(subject + '分块位置不正确')
     const bytes = Buffer.alloc(Math.min(previewImageChunkBytes, size - offset))
     const { bytesRead } = await input.read(bytes, 0, bytes.length, offset)
-    if (bytesRead !== bytes.length) fail('图片已变化，请重试')
+    if (bytesRead !== bytes.length) fail(subject + '已变化，请重试')
     return bytes.toString('base64')
   } finally { await input.close() }
 }

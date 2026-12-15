@@ -7,7 +7,6 @@ import { existsSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import { pathToFileURL } from 'node:url'
 import type { AgentSession, Delivery, InstalledAgent, ProjectRef } from './model'
 import { artifactUrl, fail, projectKey, text } from './store'
 import { readAgents, sessionTitle, type AgentsSnapshot } from './agents'
@@ -16,7 +15,7 @@ import type { HostApi } from 'orca/host'
 import { agentFlags, launchReceipt, validAgentId, type AgentLaunch } from '../../workspace/agent-launch.mjs'
 import { inboxLimit, openRunMail, questionMaxAge, type OrcaQuestion, type VerifiedOrcaQuestion, type OrcaWorkerRecord } from '../scripts/orca-questions.mjs'
 import { parseOrcaTime, workerReport, type WorkerReport } from '../scripts/worker-reports.mjs'
-import { activeUserDataPath, localOrcaClient, localOrcaRequest, ownerMessages, pluginKey, release } from '../scripts/orca-cli.mjs'
+import { activeUserDataPath, localOrcaRequest, ownerMessages, pluginKey, release } from '../scripts/orca-cli.mjs'
 
 export const readTimeout = 5000
 export async function projectArtifactLocation(host: HostApi<'worker'> | undefined, ref: ProjectRef, value: unknown, label = '成果') {
@@ -46,6 +45,8 @@ export async function projectArtifactLocation(host: HostApi<'worker'> | undefine
   }
 }
 const execute = promisify(execFile)
+export const canBrowseArtifact = (file: string, paths = path) =>
+  /^\.(?:html?|pdf|jpe?g|png|gif|webp|svg|avif|bmp|ico|tiff?|heic|txt|json|csv|log|mp4|webm)$/i.test(paths.extname(file))
 export async function openArtifactExternally(source: string, platform = process.platform,
   run: (command: string, args: string[], options: ExecFileOptions) => Promise<unknown> = execute) {
   const windows = platform === 'win32'
@@ -53,7 +54,7 @@ export async function openArtifactExternally(source: string, platform = process.
   const web = /^https?:\/\//i.test(source)
   if (!web && (!paths.isAbsolute(source) || /^[\\/]{2}/.test(source) || /["\0\r\n]/.test(source) ||
     windows && !/^[a-z]:[\\/][^:]+$/i.test(source) ||
-    !/^\.(?:html?|pdf|jpe?g|png|gif|webp|svg|avif|bmp|ico)$/i.test(paths.extname(source))))
+    !canBrowseArtifact(source, paths)))
     fail('此格式不能在系统中直接打开，请打开所在文件夹')
   const target = web ? new URL(source).href : source
   if (!windows) {
@@ -99,13 +100,15 @@ export interface CoordinatorRuntime {
   syncContacts(wanted: LeadContact[], workspaces?: string[]): Promise<ContactRoutes>
   installedAgents(workspace: string, fresh?: boolean): Promise<InstalledAgent[]>
   projectLeadQuota?(handle: string, runId: string): Promise<ReturnType<typeof projectLeadQuotaReceipt>>
+  createRun(objective: string, ownerHandle: string): Promise<string>
+  closeTerminal(handle: string): Promise<{ closed: boolean; warning?: string }>
+  openMainSession(session: AgentSession, botId?: string): Promise<void>
   verifyRun(id: string, caller?: string): Promise<void>
   targets(mode?: 'sample' | 'display'): Promise<TargetInventory>
   identify(handle: string, runId: string, currentRunId?: string): Promise<AgentSession>
   requestTakeover(handle: string, prompt: string, subject?: string): Promise<void>
   launchMain(workspace: string, agent: string, prompt: string, options?: Omit<AgentLaunch, 'agent'>): Promise<string>
   openOverview(): Promise<void>
-  openArtifactPage(workspace: string, file: string): Promise<void>
   openArtifactExternally?(source: string): Promise<void>
   revealArtifact(file: string, directory: boolean): Promise<void>
   removeProject(ref: ProjectRef, host: HostApi<'worker'>): Promise<void>
@@ -154,15 +157,10 @@ export function projectLeadQuotaReceipt(result: any, sessionId: string, runId: s
   return { completedAt: turn.completedAt as number, sourceBodies }
 }
 
-export function isSelectorNotFound(error: unknown) {
-  return (error as { code?: unknown } | null)?.code === 'selector_not_found'
-    || /selector_not_found/i.test(error instanceof Error ? error.message : String(error ?? ''))
-}
-
 export class OrcaRuntime implements CoordinatorRuntime {
   private cachedExecutable?: { value: string; until: number }
   private pendingExecutable?: Promise<string>
-  constructor(private executable: () => Promise<string>, private artifactClient = localOrcaClient) {}
+  constructor(private executable: () => Promise<string>) {}
   private async resolvedExecutable(): Promise<string> {
     const now = Date.now()
     if (this.cachedExecutable && this.cachedExecutable.until > now) return this.cachedExecutable.value
@@ -171,30 +169,6 @@ export class OrcaRuntime implements CoordinatorRuntime {
       return value
     }).finally(() => { this.pendingExecutable = undefined })
     return this.pendingExecutable
-  }
-  async openArtifactPage(workspace: string, file: string) {
-    const url = /^https?:\/\//i.test(file) ? new URL(file) : pathToFileURL(file)
-    if (url.protocol === 'file:' && url.hostname) fail('仅可预览本机磁盘上的成果')
-    let result
-    const executable = await this.resolvedExecutable()
-    try {
-      const client = this.artifactClient(executable, readTimeout)
-      const reply = await client.call('browser.tabCreate', { worktree: workspace, url: url.href, activate: true, navigation: 'all' }, { timeoutMs: readTimeout })
-      if (!reply.ok) {
-        const err = reply.error as { code?: string; message?: string } | undefined
-        const error = new Error(err?.message ?? 'Orca 未打开成果标签')
-        if (typeof err?.code === 'string' && err.code) Object.assign(error, { code: err.code })
-        throw error
-      }
-      result = reply.result as { browserPageId?: string } | undefined
-    } catch (e) {
-      const error = e as { code?: string; killed?: boolean } | null
-      if ((error?.code === 'ENOENT' || error?.code === 'EACCES') && this.cachedExecutable?.value === executable) this.cachedExecutable = undefined
-      if (error?.killed || error?.code === 'runtime_timeout' || error?.code === 'runtime_unavailable')
-        fail('Orca 未确认成果标签，请查看当前工作区的标签')
-      throw e
-    }
-    if (!result?.browserPageId) fail('Orca 未确认成果标签，请查看当前工作区的标签')
   }
   openArtifactExternally(source: string) { return openArtifactExternally(source) }
   revealArtifact(file: string, directory: boolean) { return revealArtifact(file, directory) }
@@ -264,6 +238,25 @@ export class OrcaRuntime implements CoordinatorRuntime {
       return { id: projectKey('local', p.id), repoId: p.id, hostId: 'local', name: p.name,
         path: p.path, workspace: w ? w.id.startsWith('identity:') ? w.id : `id:${w.id}` : '' }
     })
+  }
+  async createRun(objective: string, ownerHandle: string): Promise<string> {
+    const { run } = await this.call(['orchestration', 'run-create', '--objective', objective, '--from', ownerHandle])
+    if (typeof run?.id !== 'string' || !/^run_[\w-]+$/.test(run.id)) fail('Orca 未返回有效 Run')
+    const owner = run.coordinator_handle ?? run.coordinatorHandle
+    if (owner != null && owner !== ownerHandle) fail('Orca 未将 Run 交给目标会话')
+    return run.id
+  }
+  async closeTerminal(handle: string) {
+    if (!handle || handle.startsWith('orca_session_id:')) return { closed: false, warning: '原会话不是终端' }
+    try {
+      const result = await this.call(['terminal', 'close', '--terminal', handle])
+      if (result?.closed !== false) return { closed: true }
+    } catch { /* Closing a terminal is optional and happens after unbinding. */ }
+    return { closed: false, warning: '已解绑，原终端已关闭或无法关闭' }
+  }
+  async openMainSession(session: AgentSession, botId?: string) {
+    if (botId) await this.call(['bot', 'chats', 'open', session.handle.slice('orca_session_id:'.length), '--bot', botId, '--focus'])
+    else await this.call(['terminal', 'switch', '--terminal', session.handle])
   }
   async runBinding(id: string) {
     if (!/^run_[\w-]+$/.test(id)) fail('Run 编号格式不正确')

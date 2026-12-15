@@ -170,6 +170,12 @@ function commandAllowed(input, role) {
 }
 function primaryAllowed(name, args, cwd, bash) {
   if (name === 'node') return nodeAllowed(args, cwd, bash);
+  if (name === 'orca' && args[0] === 'bot' && args[1] === 'create') {
+    const options = args.slice(2);
+    if (options.at(-1) === '--json') options.pop();
+    return options.length === 5 && options[0] === '--offer' && options[1] === '--name' && options[3] === '--purpose' &&
+      [options[2], options[4]].every(value => value.trim() && !value.startsWith('-'));
+  }
   if (name === 'orca' && args[0] === 'bot') return args[1] === 'item' && ['list', 'show', 'add', 'set'].includes(args[2]) &&
     !args.slice(3).some(arg => /^--(?:for|bot|chat|environment|pairing-code|file)(?:=|$)/.test(arg));
   if (name === 'orca') return rules.orca.has(args[0]) || rules.orca.has(args.slice(0, 2).join(' '));

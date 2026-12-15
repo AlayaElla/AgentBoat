@@ -6,7 +6,8 @@ import { pluginDataPath, pluginKey } from './orca-cli.mjs';
 
 const limit = 1024 * 1024;
 const host = '127.0.0.1';
-const timeout = 30_000;
+// A lead change can launch a session, create a Run and send the handoff in sequence.
+const requestTimeout = name => ['workspace.manageProjectLead', 'workspace.projectLead', 'project.lead'].includes(name) ? 90_000 : 30_000;
 const endpoint = () => path.join(pluginDataPath(), 'cli-endpoint.json');
 
 export function cliBridge(orca) {
@@ -36,7 +37,7 @@ export function cliBridge(orca) {
       if (!handler) throw new Error('未知的 AgentBoat 请求');
       const result = await handler(input, {
         panel: { id: 'orca-cli', surface: 'panel', contributionId: 'project-coordinator' },
-        signal: AbortSignal.timeout(timeout),
+        signal: AbortSignal.timeout(requestTimeout(name)),
       });
       const body = JSON.stringify({ ok: true, result: { pluginKey, name, result: result ?? null } });
       if (Buffer.byteLength(body) > limit) throw new Error('回执超过 1 MiB');
@@ -90,7 +91,7 @@ export async function installedRequest(name, input) {
   const response = await new Promise((resolve, reject) => {
     const outgoing = request({ host, port, path: '/request', method: 'POST', agent: false,
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(timeout),
+      signal: AbortSignal.timeout(requestTimeout(name)),
     }, resolve);
     outgoing.on('error', reject);
     outgoing.end(body);

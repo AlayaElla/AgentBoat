@@ -4,14 +4,14 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { promptClientPath } from '../scripts/orca-cli.mjs'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
-import { defaultAgent, type AgentSession, type Delivery, type LeadSwitch, type MainTakeover, type Project, type StoredTakeover, type WorkspaceBinding } from './model'
+import { actingMain, defaultAgent, type AgentSession, type Delivery, type LeadSwitch, type MainTakeover, type Project, type StoredTakeover, type WorkspaceBinding } from './model'
 import type { CoordinatorRuntime } from './runtime'
 import type { AgentLaunch } from '../../workspace/agent-launch.mjs'
 import type { SetupPreview } from './protocol'
 import { ProjectStore, fail, fingerprint, takeoverActive, text, revision } from './store'
 import { roleReminder } from './role-registry'
 
-const mainSecurityBoundary = 'Run 归属由会话自报；替换授权来自面板一次性凭据。同一系统用户的本机程序可读写插件数据。'
+const mainSecurityBoundary = '优先由插件绑定目标会话，代建失败时由目标会话凭一次性凭据接管。同一系统用户的本机程序可读写插件数据。'
 
 export function takeoverView(t?: StoredTakeover): MainTakeover | undefined {
   if (!t) return
@@ -32,7 +32,11 @@ export async function switchLead(runtime: CoordinatorRuntime, input: LeadSwitch,
   mutate: (update: (binding: Binding) => void | Promise<void>, expected?: number) => Promise<unknown>
   changed: () => void
   role: keyof typeof roleReminder
-  prompt: (token: string, expiresAt: string) => string
+  objective: string
+  projectId?: string
+  context?: string
+  replace?: boolean
+  bind: (runId: string, session: AgentSession, token: string, id: string) => Promise<void>
   subject?: string
   launch?: AgentLaunch
   startOnly?: boolean
@@ -86,17 +90,21 @@ export async function switchLead(runtime: CoordinatorRuntime, input: LeadSwitch,
   await mutate(async w => {
     if (target.handle && (w.session?.handle ?? w.mainAgentHandle) === target.handle) fail('该会话已经是主会话')
     const prior = w.takeover
-    if (options.role === 'project' && prior?.state === 'sending') fail('正在启动项目主会话，请等启动回执')
+    if (options.role === 'project' && prior?.state === 'sending' && takeoverActive(prior)) fail('正在启动项目主会话，请等启动回执')
     if (options.startOnly && (takeoverActive(prior) || prior?.state === 'uncertain')) fail('项目主会话的接管请求已发起，请核对原会话')
-    if (prior && takeoverActive(prior) &&
+    if (!options.replace && prior && takeoverActive(prior) &&
       (bot ? prior.bot?.id === bot.id : existing ? prior.target.handle === target.handle : prior.mode === input.mode && prior.target.workspace === target.workspace && prior.target.agent === target.agent)) fail('该会话的接管请求已发起')
-    if (options.role === 'project' && input.mode === 'new' && (takeoverActive(prior) || prior?.state === 'uncertain')) fail('请先核对并取消上一次接管请求')
+    if (!options.replace && options.role === 'project' && input.mode === 'new' && (takeoverActive(prior) || prior?.state === 'uncertain')) fail('请先核对并取消上一次接管请求')
     await clearPendingSoul(w, bot?.id)
     let binding: WorkspaceBinding['bot']
     if (bot) {
       const priorBot = prior?.bot?.id === bot.id ? prior.bot : w.bot
       try {
         const soul = await runtime.bots!.writeSoul(bot, targets.workspaces, priorBot?.id === bot.id ? priorBot.soul : undefined)
+        const home = targets.workspaces.find(w => w.path === soul.home)
+        target.path = soul.home
+        target.workspace = home?.workspace ?? ''
+        target.workspaceName = home?.name ?? bot.name
         binding = { id: bot.id, name: bot.name, soul, side: true }
       } catch (e) {
         if (!prior || w.takeover) throw e
@@ -106,41 +114,75 @@ export async function switchLead(runtime: CoordinatorRuntime, input: LeadSwitch,
       }
     }
     w.takeover = { id, target, expiresAt, tokenHash: fingerprint(token), state: 'sending', mode: bot ? 'bot' : existing ? 'existing' : 'new',
-      ...(binding ? { bot: binding } : {}) }
+      ...(options.replace ? { replace: true } : {}), ...(binding ? { bot: binding } : {}) }
   }, expected)
   changed()
   if (preparationError) throw preparationError
-  const prompt = `${options.prompt(token, expiresAt)}\n\n${roleReminder[options.role]}`
-  let handle: string
-  let botChat: string | undefined
+  const role = options.role === 'project' ? '项目主会话' : '工作间主 agent'
+  const client = `node ${JSON.stringify(promptClientPath())}`
+  const read = options.projectId ? `read ${options.projectId}` : 'overview --brief'
+  let handle = target.handle
+  let stage: 'launch' | 'bind' | 'handoff' = 'launch'
   try {
     if (bot) {
-      botChat = await runtime.bots!.startChat(bot, target.agent)
-      if (!botHomeHandle(botChat)) fail('bot 对话的启动回执无效')
-      await mutate(w => {
-        if (w.takeover?.id !== id) fail('接管请求已变化')
-        w.takeover.target.handle = botChat!
-      })
+      handle = await runtime.bots!.startChat(bot, target.agent)
+      if (!botHomeHandle(handle)) fail('bot 对话的启动回执无效')
+    } else if (!existing) {
+      handle = await runtime.launchMain(target.workspace, target.agent, `正在配置${role}，请等待 AgentBoat 的交接消息。`,
+        options.launch?.agent === target.agent ? options.launch : undefined)
     }
-    handle = botChat ? (await runtime.botMail!(botChat, '请接管工作间主 agent', prompt, 'handoff')).recipient
-      : existing ? (await runtime.requestTakeover(target.handle, prompt, options.subject), target.handle)
-      : await runtime.launchMain(target.workspace, target.agent, prompt, options.launch?.agent === target.agent ? options.launch : undefined)
-    if (botChat && handle !== botChat) fail('未确认 bot 对话的收件地址')
-  } catch {
+    if (!handle) fail('未确认目标会话')
+    if (!existing) await mutate(w => {
+      if (w.takeover?.id !== id) fail('接管请求已变化')
+      w.takeover.target.handle = handle
+    })
+    const runId = await runtime.createRun(options.objective, handle).catch(() => undefined)
+    if (runId) {
+      stage = 'bind'
+      await options.bind(runId, { ...target, handle }, token, id)
+      stage = 'handoff'
+      changed()
+    }
+    const cmd = options.projectId ? `project-lead-bind --auto ${options.projectId}` : 'main-bind --auto'
+    const prompt = (runId
+      ? `你已成为${role}，已绑定 ${runId}。请用 ${client} ${read} 读取待办并接手。`
+      : `请在本会话执行一次：${client} ${cmd} ${token}\n凭据仅本次有效，勿保存或转发。完成后读取 ${read}。`)
+      + (options.context ?? '') + '\n' + roleReminder[options.role]
+    const subject = runId ? `已绑定${role}` : options.subject ?? `请接管${role}`
+    if (bot) {
+      const receipt = await runtime.botMail!(handle, subject, prompt, 'handoff')
+      if (receipt.recipient !== handle) fail('未确认 bot 对话的收件地址')
+    } else await runtime.requestTakeover(handle, prompt, subject)
+  } catch (e) {
+    if (stage === 'handoff') return '已绑定，交接消息送达待核对，请打开会话查看'
+    let current = false
     await mutate(w => {
       if (w.takeover?.id !== id) return
+      current = true
       w.takeover.state = 'uncertain'
-      w.takeover.error = bot && !botChat ? '职责说明已写入，bot 对话启动未确认。请在 Orca 核对该 bot 的对话' : '接管请求未能确认送达，请核对目标会话后重试'
+      w.takeover.error ??= bot && !handle ? '职责说明已写入，bot 对话启动未确认。请在 Orca 核对该 bot 的对话' : '接管请求未能确认送达，请核对目标会话后重试'
     })
     changed()
+    if (current && stage === 'bind') throw e
     return
   }
+  if (stage === 'handoff') return
   await mutate(w => {
-    if (w.takeover?.id !== id) return
-    w.takeover.target.handle = handle
-    w.takeover.state = 'waiting'
+    if (w.takeover?.id === id) w.takeover.state = 'waiting'
   })
   changed()
+}
+
+export async function authorizeWorkspace(store: ProjectStore, runtime: CoordinatorRuntime, input: { runId?: string; caller?: string }) {
+  const { runId, caller } = input, w = await store.workspace()
+  if (!runId || !caller || w.runId !== runId || actingMain(w)?.handle !== caller) fail('请使用已绑定的工作间主 agent Run')
+  const { owner } = await runtime.runBinding(runId)
+  if (owner !== caller && !(owner === null && caller.startsWith('orca_session_id:'))) fail('当前会话不是工作间 Run 的协调者')
+  return w
+}
+export async function closePrevious(runtime: CoordinatorRuntime, handle?: string, close?: boolean) {
+  if (!handle || close !== true || handle.startsWith('orca_session_id:')) return {}
+  return runtime.closeTerminal(handle).catch(() => ({ closed: false, warning: '已解绑，无法关闭原终端' }))
 }
 
 export type WorkspaceSetup = { preview: () => SetupPreview | Promise<SetupPreview>; apply: (confirmation: string) =>
@@ -200,7 +242,7 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
         if (!d) break
         const batch = d.informational ? w.retired!.filter(x => x.informational && x.targetRunId === d.targetRunId && eligible(x)).slice(0, 20) : [d]
         const ids = new Set(batch.map(x => x.id))
-        await store.mutateWorkspace(w => { for (const x of w.retired!) if (ids.has(x.id)) x.state = 'sending' })
+        await store.mutateWorkspace(w => { for (const x of w.retired ?? []) if (ids.has(x.id)) x.state = 'sending' })
         let state: 'sent' | 'uncertain' = 'sent'
         try {
           if (d.ownerAlert) {
@@ -215,8 +257,8 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
           else await deliver(d.targetRunId!, d.informational ? { ...d, subject: '工作间进展摘要', body: batch.map(x => x.subject).join('\n') } : d, true)
         } catch { state = 'uncertain' }
         await store.mutateWorkspace(w => {
-          for (const x of w.retired!) if (ids.has(x.id)) x.state = state
-          if (state === 'sent') w.retired = w.retired!.filter(x => !ids.has(x.id) || !x.id.startsWith('bot-mail:'))
+          for (const x of w.retired ?? []) if (ids.has(x.id)) x.state = state
+          if (state === 'sent' && w.retired) w.retired = w.retired.filter(x => !ids.has(x.id) || !x.id.startsWith('bot-mail:'))
         })
       }
     })().finally(() => { flushing = undefined })
@@ -264,6 +306,36 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
     changed()
     return { path }
   })
+  orca.panels.handle('workspace.agent.openMain', async input => {
+    const w = await store.workspace(), session = w.session
+    if (!session || w.revision !== input.revision) fail('工作间绑定已变化，请刷新')
+    if (!w.bot && session.handle.startsWith('orca_session_id:')) {
+      const { opened } = await orca.host.call('workspace.open', { workspaceId: session.workspace.replace(/^id:/, '') })
+      return { opened, workspaceOnly: true }
+    }
+    await runtime.openMainSession(session, w.bot?.id)
+    return { opened: true }
+  })
+  orca.panels.handle('workspace.agent.unbind', async (input, { panel }) => {
+    const cli = panel.id === 'orca-cli' || 'runId' in input
+    if (cli && (!('confirm' in input) || input.confirm !== true)) fail('解绑工作间主 agent 需要 --confirm')
+    const before = cli ? await authorizeWorkspace(store, runtime, 'runId' in input ? input : {}) : await store.workspace()
+    const expected = 'revision' in input ? revision(input.revision) : before.revision
+    await store.mutateWorkspace(async w => {
+      if (w.takeover?.state === 'sending') fail('正在发送接管请求，请稍后解绑')
+      const pending = w.takeover?.bot
+      if ((w.bot || pending) && !runtime.bots) fail('无法清理 Bot 职责说明，请检查 Orca 后重试')
+      if (pending?.soul && pending.id !== w.bot?.id) await runtime.bots!.removeSoul(pending)
+      if (w.bot) await runtime.bots!.removeSoul(w.bot, w.session?.path)
+      w.runId = ''
+      delete w.session; delete w.bot; delete w.boundAt; delete w.takeover; delete w.backup
+      delete w.botSwitch; delete w.botQuota; delete w.botStopped; delete w.retired; delete w.originalBot; delete w.botReceipt
+    }, expected)
+    changed()
+    const result = before.bot ? { botNote: '已解除工作间绑定并清理职责说明；如需彻底删除该 Bot 本体，请在 Orca 左侧 Bots 列表右键删除' }
+      : await closePrevious(runtime, before.session?.handle, input.closeTerminal)
+    return { ...await read(), ...result }
+  })
   orca.panels.handle('workspace.agent.switch', async (input, { panel }) => {
     const w = await store.workspace()
     const expected = revision(input.revision)
@@ -273,7 +345,7 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
       finally { await flushRetired() }
       return read()
     }
-    await switchLead(runtime, input, {
+    const warning = await switchLead(runtime, input, {
       role: 'workspace',
       prepare: setup && input.mode !== 'cancel' && (!w.runId || input.setupConfirmation !== undefined) ? async () => {
         if (input.setupConfirmation !== undefined) {
@@ -288,10 +360,16 @@ export function mainAgent(orca: OrcaWorkerApi, store: ProjectStore, runtime: Coo
         if (input.mode !== 'cancel' && pendingBotSwitch(row)) fail('请等当前工作间接管结束')
         return update(row)
       }, expected), changed,
-      prompt: (token, expiresAt) => `开启工作间管理。主人已在项目协作面板发起切换，请由当前会话接管工作间主 agent。自己创建新的协调 Run。接管脚本绝对路径：${JSON.stringify(promptClientPath())}\n用 node 调用此路径的 main-read，再以最新 revision 和唯一 requestId 调用 main-bind --check；检查通过后重读 main-read，以最新 revision 和新的 requestId 正式 main-bind。main-bind 从标准输入接收 JSON；caller 由脚本从当前 Orca 环境取得，不要填写别人的会话或 Run。一次性接管凭据：${token}\n有效至：${expiresAt}\n仅用于本次接管，不保存到文件或记忆，不转发。绑定成功后先读取 overview 补齐之前的待办；已经送达原主 agent 的通知不会补发。`
+      objective: '管理 AgentBoat 工作间',
+      bind: async (runId, session, token, id) => {
+        const current = await store.workspace()
+        if (current.takeover?.id !== id) fail('接管请求已变化')
+        await store.bindWorkspace(current.revision, runId, { id, input: { runId, session } }, session, token, false, runtime.bots)
+        bound()
+      }
     })
     await flushRetired()
-    return read()
+    return { ...await read(), ...(warning && { warning }) }
   })
   async function recover() {
     const w = await store.workspace()

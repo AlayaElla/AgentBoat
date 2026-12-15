@@ -50,13 +50,14 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     writeFileSync(registry, 'broken');
     assert.equal(run('claude_workspace', '{}').decision, null);
     writeFileSync(registry, JSON.stringify({ version: 1, sessions }));
-    for (const command of ['orca automations list', 'orca bot reply', 'orca computer list-apps',
+    for (const command of ['orca bot create --name test --purpose work', 'orca bot create --offer --name test --purpose work --on remote',
+      'orca automations list', 'orca bot reply', 'orca computer list-apps',
       'orca bot item add --title test --for bot:other', 'orca bot item set 1 --status needs-you --environment remote',
       'orca bot item list --bot other', 'orca bot item add --title test --chat elsewhere', 'orca bot item set 1 --file profile.json']) {
       assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000001'), 'deny');
       assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000002'), undefined);
     }
-    for (const command of ['orca bot item list --here --json', 'orca bot item show 1 --json',
+    for (const command of ['orca bot create --offer --name test --purpose "test workspace" --json', 'orca bot item list --here --json', 'orca bot item show 1 --json',
       'orca bot item add --title decision --done-means answered --json', 'orca bot item set 1 --status needs-you --ask "选择哪项?" --json']) {
       assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000001'), undefined);
       assert.equal(pre('Bash', { command }, 'codex_workspace'), undefined);

@@ -1,4 +1,4 @@
-import { BackupLeads, backupView, projectBackupBusy, projectBackupCanRecover } from './backup-lead'
+import { clearProjectBackup, BackupLeads, backupView, projectBackupBusy, projectBackupCanRecover } from './backup-lead'
 import { isDeepStrictEqual } from 'node:util'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,13 +10,13 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { takeoverActive, taskState, waitingForProjectLead, actingMain, type AgentSession, type Project, type ProjectLead, type ProjectRef, type Snapshot, type SourceEvent, type Delivery, type MessagingSnapshot } from './model'
 import type { ProjectLeadRequest } from './protocol'
 import { FeishuSources, notifyFeishu, verifyFeishuDecision, type MessageTransport } from './feishu'
-import { OrcaRuntime, defaultExecutable, isSelectorNotFound, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
+import { OrcaRuntime, defaultExecutable, canBrowseArtifact, projectArtifactLocation, readTimeout, targetOnline, type CoordinatorRuntime, type TargetInventory } from './runtime'
 import { ProjectStore, compareTaskTime, expireArtifact, fail, feedback, fingerprint, fresh, isCompletedTaskPinned, markDecisionReplied, markItemLocated, maxMessageLength, notifyWorkspace, object, overview, retainRecent, receiveEvent, recordSource, submitTask, submittedReports, strings, text, revision, mergeProjects, feishuConfig, verifyTakeover, workerFeedbackNotice } from './store'
 import { WorkspaceLinks, incompatibleLinksDirectory } from './links'
 import { fileErrorText, incomingHash } from './link-messages'
-import { feedbackAttachment, feedbackBytes, fileType, LinkFiles, readContainedImagePreview } from './link-files'
+import { feedbackAttachment, feedbackBytes, fileType, LinkFiles, readContainedPreview } from './link-files'
 import { attention, groupedAttention, isProjectShared, type OwnerQuestion } from './model'
-import { mainAgent, switchLead, takeoverView, recoverTakeover, type WorkspaceSetup } from './main-agent'
+import { authorizeWorkspace, closePrevious, mainAgent, switchLead, takeoverView, recoverTakeover, type WorkspaceSetup } from './main-agent'
 import { applySetup, previewSetup, validateCodexHome } from '../../workspace/install.mjs'
 import { projectAgentLaunch, projectLeadAgents, projectTemplate, templateLeadPreferences, type ProjectLeadAgents } from '../../workspace/agent-launch.mjs'
 import { promptClientPath, refreshReleaseSetup, pluginVersionLabel, release, roleRegistryPath } from '../scripts/orca-cli.mjs'
@@ -529,6 +529,25 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     await backups.verifyProjectPromotion(project.runId, backup, session)
     return session
   }
+  async function bindProjectSession(p: Project, runId: string, takeoverSession: AgentSession, token: unknown) {
+    const id = p.ref.id
+    const t = verifyTakeover(p.takeover, token, takeoverSession, p.runId, runId)
+    await checkProjectLeadTarget(id, takeoverSession.handle)
+    const workspace = await projectWorkspace(await requireProject(id), takeoverSession)
+    if (!('workspaceId' in workspace) || workspace.workspaceId !== workspaceId(takeoverSession.workspace)) fail('目标会话已经离开项目工作区')
+    if (!t.replace && projectBackupBusy(p.backup) && !await confirmProjectRecovery(p)) fail('原主会话仍可能接回 Run，请先核对项目主会话')
+    if (p.runId) p.deliveries.push({ id: `retired:${t.id}`, targetRunId: p.runId, subject: '项目主会话已切换',
+      body: `项目「${p.ref.name}」的主会话已换成「${takeoverSession.title || takeoverSession.handle}」。你不再是主会话。请停止派活，把进行中的情况交给新主会话。`, state: 'pending' })
+    for (const event of p.events.filter(e => e.worker && !e.taskId)) {
+      if (!p.deliveries.some(d => (d.id === event.id || d.id.startsWith(event.id + ':')) && d.state === 'pending' && !d.targetRunId))
+        p.deliveries.push(workerFeedbackNotice(p, event.textRef ? await store.archive.readSource(p, event) : event, `${event.id}:${t.id}`))
+    }
+    clearProjectBackup(p)
+    p.mainSession = takeoverSession
+    p.mainAgentHandle = takeoverSession.handle
+    delete p.takeover
+    p.runId = runId
+  }
   async function switchProjectLead(id: string, input: ProjectLeadRequest, ownerRun?: string) {
     const ref = await requireProject(id), p = await store.register(ref)
     if (input.startOnly && input.mode !== 'new') fail('自动启动需要新会话')
@@ -557,7 +576,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         project.mainSession = session
         if (project.leadAgents?.backup?.agent === session.agent) delete project.leadAgents.backup
         delete project.takeover
-        delete project.backup
+        clearProjectBackup(project)
       })
       changed(id)
       defer(id); deferBackupCheck()
@@ -565,22 +584,24 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     }
     const template = input.startOnly === true && input.template !== undefined && !p.leadAgents
       ? templateLeadPreferences(projectTemplate(input.template)) : undefined
-    const launch = input.mode === 'new' ? projectLeadAgents(p.leadAgents ?? template).primary : undefined
+    const preference = input.mode === 'new' ? projectLeadAgents(p.leadAgents ?? template).primary : undefined
+    const launch = input.model && preference ? projectAgentLaunch({ agent: input.agent ?? preference.agent, model: text(input.model, '模型', 200) }) : preference
     const goal = input.goal === undefined ? '' : text(input.goal, '项目目标', maxMessageLength)
     const introduction = input.introduction === undefined ? '' : text(input.introduction, '项目模板开场语', maxMessageLength)
-    await switchLead(runtime, { ...input, mode, revision: input.startOnly ? p.revision : input.revision, workspace: scoped?.workspace?.workspace,
+    const warning = await switchLead(runtime, { ...input, mode, revision: input.startOnly ? p.revision : input.revision, workspace: scoped?.workspace?.workspace,
       agent: input.startOnly ? undefined : input.agent }, {
       role: 'project',
       launch, startOnly: input.startOnly,
       targets: async () => ({ sessions: scoped?.sessions ?? [], workspaces: scoped?.workspaces ?? [] }),
       mutate: (update, expected) => store.mutate(id, expected, async project => {
-        await authorize()
+        // A revoked caller cannot initiate or commit a switch. Still settle an in-flight claim on failure.
+        if (expected !== undefined) await authorize()
         if (expected !== undefined && input.mode !== 'cancel') {
           if (project.hidden) fail('项目已隐藏，请先恢复显示')
           if (input.startOnly && project.runId) fail('项目已绑定主会话')
           const existing = input.mode === 'existing' && input.handle
           if (existing && existing !== project.backup?.handle) await checkProjectLeadTarget(id, existing)
-          if (projectBackupBusy(project.backup) && !await confirmProjectRecovery(project, scoped?.inventory)) fail('备用正在启动或处理，请等主用接回后再切换')
+          if (!input.replace && projectBackupBusy(project.backup) && !await confirmProjectRecovery(project, scoped?.inventory)) fail('备用正在启动或处理，请等主用接回后再切换')
           if (existing && existing === project.backup?.handle) fail('该会话已是当前项目的备用')
         }
         await update(project)
@@ -588,10 +609,20 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       }),
       changed: () => changed(id),
       subject: '【项目协作】请接管项目主会话',
-      prompt: (token, expiresAt) => `主人请当前会话接管项目「${ref.name}」（projectId: ${id}）。开启项目协作，先读 $orca-project-coordinator 和桥接说明，自己创建新的协调 Run。接管脚本绝对路径：${JSON.stringify(promptClientPath())}\n用 node 调用此脚本的 read ${id} 取得最新 revision，再调用 project-lead-bind，从标准输入传入 {projectId,revision,requestId,runId,token}。启动回执未确认时稍后重读再试。一次性接管凭据：${token}\n有效至：${expiresAt}\n凭据仅用于本次接管，不保存或转发。绑定成功后读该项目记录，接手任务、执行记录和待处理项；保留已有分工和用户决定。${introduction ? '\n' + introduction : ''}${goal ? '\n主人本次目标：' + goal : ''}`
+      objective: `管理项目「${ref.name}」${id}`, projectId: id, replace: input.replace === true,
+      context: (introduction ? '\n' + introduction : '') + (goal ? '\n主人本次目标：' + goal : ''),
+      bind: async (runId, session, token) => {
+        await store.mutate(id, undefined, async project => {
+          await authorize()
+          if (project.hidden) fail('项目已隐藏，请先恢复显示')
+          if ((await store.workspace()).runId === runId || (await store.all()).some(p => p.ref.id !== id && p.runId === runId)) fail('该 Run 已绑定其他主会话')
+          await bindProjectSession(project, runId, session, token)
+        })
+        deferBackupCheck()
+      }
     })
     defer(id)
-    return readProjectLead(id)
+    return { ...await readProjectLead(id), ...(warning && { warning }) }
   }
   function rememberProjectCaller(project: Project, input: { runId?: string; caller?: string }) {
     // Self-reported identity is display/navigation metadata, never authorization evidence.
@@ -755,13 +786,15 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
           try {
             const receipt = claimed.control ? await backups.send(id, claimed) : await sendDelivery(claimed, role)
             await store.mutate(id, undefined, p => {
-              const d = p.deliveries.find(x => x.id === delivery.id)!
+              const d = p.deliveries.find(x => x.id === delivery.id)
+              if (!d) return
               d.state = 'sent'; if ('requestId' in receipt && receipt.requestId) d.requestId = receipt.requestId
               if ('messageId' in receipt && d.external) d.external.messageId = receipt.messageId
             }, undefined, options)
           } catch {
             await store.mutate(id, undefined, p => {
-              const d = p.deliveries.find(x => x.id === delivery.id)!
+              const d = p.deliveries.find(x => x.id === delivery.id)
+              if (!d) return
               d.state = 'uncertain'; d.error = '通知结果待核对，请在主会话检查；原消息已保存'
             }, undefined, options)
             break
@@ -994,7 +1027,34 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     if (project.hidden) return null
     return project.tasks.find(t => t.id === taskId) ?? null
   })
-  orca.panels.handle('project.lead', input => {
+  orca.panels.handle('workspace.manageProjectLead', async input => {
+    const owner = await authorizeWorkspace(store, runtime, input)
+    const id = text(input.projectId, '项目编号', 200)
+    const p = await store.register(await requireProject(id))
+    if (p.runId && input.replace !== true) fail('项目已绑定主会话，如需更换请加 --replace')
+    if (input.mode !== 'new' && input.mode !== 'existing') fail('请选择新建或已有会话')
+    return switchProjectLead(id, { mode: input.mode, agent: input.agent, handle: input.handle, revision: p.revision,
+      goal: input.goal, replace: input.replace === true }, owner.runId)
+  })
+  orca.panels.handle('project.lead.unbind', async (input, { panel }) => {
+    const cli = panel.id === 'orca-cli' || 'runId' in input
+    const owner = cli ? await authorizeWorkspace(store, runtime, 'runId' in input ? input : {}) : undefined
+    const id = text(input.projectId, '项目编号', 200)
+    const before = await store.register(await requireProject(id))
+    const expected = 'revision' in input ? revision(input.revision) : before.revision
+    await store.mutate(id, expected, async p => {
+      if (owner && (await store.workspace()).runId !== owner.runId) fail('工作间绑定已变化')
+      if (p.takeover?.state === 'sending' && takeoverActive(p.takeover)) fail('正在启动项目主会话，请等启动回执')
+      clearProjectBackup(p)
+      p.runId = ''
+      delete p.mainSession; delete p.mainAgentHandle; delete p.takeover
+    })
+    changed(id); deferBackupCheck()
+    const result = await closePrevious(runtime, before.mainAgentHandle ?? before.mainSession?.handle, input.closeTerminal)
+    return { ...await readProjectLead(id), ...result }
+  })
+  orca.panels.handle('project.lead', (input, { panel }) => {
+    if (panel.id === 'orca-cli' && 'replace' in input && input.replace) fail('请使用已绑定工作间的主会话管理命令')
     const id = text(input.projectId, '项目编号', 200)
     return 'mode' in input ? switchProjectLead(id, input) : readProjectLead(id)
   })
@@ -1287,25 +1347,11 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       if ((await store.workspace()).runId === runId) fail('请在目标会话创建独立的项目 Run')
       if ((await store.all()).some(x => x.ref.id !== id && x.runId === runId)) fail('该主会话 Run 已绑定其他项目')
       if (takeoverSession) {
-        const t = verifyTakeover(p.takeover, input.token, takeoverSession, p.runId, runId)
-        await checkProjectLeadTarget(id, takeoverSession.handle)
-        const workspace = await projectWorkspace(await requireProject(id), takeoverSession)
-        if (!('workspaceId' in workspace) || workspace.workspaceId !== workspaceId(takeoverSession.workspace)) fail('目标会话已经离开项目工作区')
-        if (projectBackupBusy(p.backup) && !await confirmProjectRecovery(p)) fail('原主会话仍可能接回 Run，请先核对项目主会话')
-        if (p.runId) p.deliveries.push({ id: `retired:${t.id}`, targetRunId: p.runId, subject: '项目主会话已切换',
-          body: `项目「${p.ref.name}」的主会话已换成「${takeoverSession.title || takeoverSession.handle}」。你不再是主会话。请停止派活，把进行中的情况交给新主会话。`, state: 'pending' })
-        for (const event of p.events.filter(e => e.worker && !e.taskId)) {
-          if (!p.deliveries.some(d => (d.id === event.id || d.id.startsWith(event.id + ':')) && d.state === 'pending' && !d.targetRunId))
-            p.deliveries.push(workerFeedbackNotice(p, event.textRef ? await store.archive.readSource(p, event) : event, `${event.id}:${t.id}`))
-        }
-        delete p.backup
-        p.mainSession = takeoverSession
-        p.mainAgentHandle = takeoverSession.handle
-        delete p.takeover
+        await bindProjectSession(p, runId, takeoverSession, input.token)
       } else if (p.runId !== runId) {
         if (p.runId || takeoverActive(p.takeover) || p.takeover?.state === 'uncertain' || p.takeover?.state === 'sending') fail('请通过项目设置发起主会话切换，并使用本次接管凭据')
         if (input.caller) await checkProjectLeadTarget(id, text(input.caller, '调用会话', 500))
-        delete p.backup
+        clearProjectBackup(p)
         delete p.mainAgentHandle
         delete p.mainSession
         delete p.takeover
@@ -1491,76 +1537,39 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const info = await stat(file).catch(() => fail('成果文件不存在或无法访问'))
     return { root, file, info }
   }
-  const workspaceSelector = (value?: string) => !value ? '' : /^(?:id:|identity:|folder:)/.test(value) ? value : `id:${value}`
-  async function browseArtifactPage(source: string, context?: { workspaceId?: string; hostId?: string | null } | null, preferred?: string) {
-    const active = context?.workspaceId
-    const tried = new Set<string>()
-    const tryTarget = async (raw?: string) => {
-      const target = raw === 'active' ? 'active' : workspaceSelector(raw)
-      if (!target || tried.has(target)) return false
-      tried.add(target)
-      try {
-        await runtime.openArtifactPage(target, source)
-        return true
-      } catch (e) {
-        if (isSelectorNotFound(e)) return false
-        throw e
+  async function browseArtifactPage(source: string) {
+    // workspace.readContext can point at a background Git tab while a Bot panel is visible.
+    const web = /^https?:\/\//i.test(source)
+    if (runtime.openArtifactExternally && (web || canBrowseArtifact(source))) {
+      try { return await runtime.openArtifactExternally(source) }
+      catch (e) {
+        if (web) fail(`系统浏览器无法打开链接：${(e as Error).message}`)
       }
     }
-    const listed = await orca.host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
-    const matches = (listed?.workspaces ?? []).filter(w => active && w.id.replace(/^(?:id|folder):/, '') === active.replace(/^(?:id|folder):/, ''))
-    const remote = context?.hostId && context.hostId !== 'local' || matches.some(w => w.hostId && w.hostId !== 'local')
-    // Local selectors cannot disambiguate identical IDs across hosts. Never target a background Bot.
-    const ambiguous = remote && (active === 'active' || matches.some(w => (w.hostId ?? 'local') === 'local'))
-    if (!ambiguous && await tryTarget(active)) return
-    if (remote) {
-      if (!runtime.openArtifactExternally) fail('无法在本机打开成果')
-      return runtime.openArtifactExternally(source)
-    }
-    if (active && !/^(?:id:|identity:|folder:)/.test(active) && await tryTarget(`folder:${active}`)) return
-    if (await tryTarget('active')) return
-    if (await tryTarget(preferred)) return
-    const locals = (listed?.workspaces ?? []).filter(w => (w.hostId ?? 'local') === 'local')
-    locals.sort((a, b) => Number(a.kind !== 'worktree') - Number(b.kind !== 'worktree'))
-    for (const w of locals) if (await tryTarget(w.id)) return
-    const { refs } = await availableProjects().catch(() => ({ refs: [] as ProjectRef[] }))
-    for (const ref of refs) if (ref.hostId === 'local' && await tryTarget(ref.workspace)) return
-    fail('Orca 当前没有可打开成果的工作区')
+    if (web) fail('无法启动系统浏览器，请检查默认浏览器设置')
+    await runtime.revealArtifact(source, false)
   }
-  const canBrowseArtifact = (name: string) => /^\.(?:html?|jpe?g|png|gif|webp|svg|avif|bmp|ico|pdf|txt|json|csv|log|xml|ya?ml|mp4|webm)$/i.test(path.extname(name))
   orca.panels.handle('project.openArtifact', async input => {
-    const context = await orca.host.call('workspace.readContext', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
-    const active = context?.workspaceId
     if (input.connectionId !== undefined) {
       const source = await links.browserArtifact(text(input.connectionId, '连接编号', 64), input)
-      if (/^https?:\/\//i.test(source)) {
-        await browseArtifactPage(source, context)
-      } else if (isMarkdownArtifact(source)) {
-        await browseArtifactPage(await artifactMarkdownPage(path.dirname(source), source, exportDirectory), context)
-      } else if (canBrowseArtifact(source)) {
-        await browseArtifactPage(source, context)
-      } else {
-        await runtime.revealArtifact(source, false)
-      }
+      const markdown = !/^https?:\/\//i.test(source) && isMarkdownArtifact(source)
+      await browseArtifactPage(markdown ? await artifactMarkdownPage(path.dirname(source), source, exportDirectory) : source)
       return { opened: true }
     }
-    const { root: directory, workspace, url } = await registeredArtifact(input)
+    const { root: directory, url } = await registeredArtifact(input)
     if (/^https?:\/\//i.test(url)) {
-      await browseArtifactPage(url, context, workspace)
+      await browseArtifactPage(url)
       return { opened: true }
     }
     const { root, file, info } = await localArtifact(directory, url)
     if (!info.isFile()) fail('成果文件不存在或无法访问')
     if (isMarkdownArtifact(url)) {
       if (!isMarkdownArtifact(file)) fail('成果实际文件类型与登记不符')
-      await browseArtifactPage(await artifactMarkdownPage(root, file, exportDirectory), context, workspace)
+      await browseArtifactPage(await artifactMarkdownPage(root, file, exportDirectory))
     } else if (canBrowseArtifact(url)) {
       if (!canBrowseArtifact(file) || kindFromFilename(url) !== kindFromFilename(file)) fail('成果实际文件类型与登记不符')
-      await browseArtifactPage(file, context, workspace)
-    } else {
-      if (!active || !workspace || workspaceId(workspace) !== workspaceId(active)) fail('此格式无法跨工作区打开，可右键打开所在文件夹')
-      await orca.host.call('editor.open', { workspaceId: workspaceId(active), path: path.relative(root, file).split(path.sep).join('/') }, { signal: AbortSignal.timeout(readTimeout) })
-    }
+      await browseArtifactPage(file)
+    } else await runtime.revealArtifact(file, false)
     return { opened: true }
   })
   orca.panels.handle('project.openArtifactFolder', async input => {
@@ -1580,7 +1589,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const { root, url } = await registeredArtifact(ref, { allowExpired: false, allowHidden: false })
     if (/^https?:/i.test(url)) fail('仅支持预览本机图片成果')
     const key = input.key === undefined ? undefined : text(input.key, '图片校验键', 128)
-    return readContainedImagePreview(root, url, input.offset, key)
+    return readContainedPreview(root, url, input.offset, key, input.reader === true)
   })
   orca.panels.handle('project.summaryImagePreview', async input => {
     const kind = input.kind
@@ -1594,7 +1603,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
     const { root, url } = await registeredSummaryImage(ref)
     if (/^https?:/i.test(url)) fail('仅支持预览本机摘要图')
     const key = input.key === undefined ? undefined : text(input.key, '图片校验键', 128)
-    return readContainedImagePreview(root, url, input.offset, key)
+    return readContainedPreview(root, url, input.offset, key)
   })
 
   let lastInventory: { at: number; inventory: TargetInventory } | undefined

@@ -127,9 +127,10 @@ async function startProjectLead(p, templateId, goal) {
   initIfNeeded();
   const t = template(templateId), { ref, revision } = p;
   try {
-    const { binding, leadAgents } = await plugin('project.lead', { projectId: ref.id, revision, workspace: ref.workspace, mode: 'new', startOnly: true, template: templateId,
+    const { binding, leadAgents, warning } = await plugin('project.lead', { projectId: ref.id, revision, workspace: ref.workspace, mode: 'new', startOnly: true, template: templateId,
       introduction: t.firstMessage, goal: goal || '先开启项目协作，等待具体任务。' });
-    if (binding.runId) return alreadyBound(p);
+    if (binding.runId && !binding.session?.handle) return alreadyBound(p);
+    if (binding.runId) return { status: 'bound', projectName: ref.name, runId: binding.runId, handle: binding.session.handle, ...leadAgents?.primary, reused: false, ...(warning && { warning }) };
     const takeover = binding.takeover;
     if (takeover?.state !== 'waiting' || !takeover.target.handle) throw new Error(takeover?.error || '项目主会话启动回执待核对');
     return { status: 'awaiting-project-binding', projectName: ref.name, handle: takeover.target.handle, ...leadAgents.primary, reused: false };

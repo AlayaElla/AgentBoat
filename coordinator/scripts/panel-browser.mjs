@@ -306,8 +306,12 @@ async function setup(options = {}, hub) {
         p.revision++;
         return clone({ project: p });
       }
-      if (name === 'project.lead') {
+      if (name === 'project.lead' || name === 'project.lead.unbind') {
         const p = projects.find(p => p.ref.id === input.projectId);
+        if (name === 'project.lead.unbind') {
+          if (p.revision !== input.revision) throw Error('项目已更新');
+          p.runId = ''; p.revision++; delete p.activeSession; delete p.backup; delete p.takeover;
+        }
         const backupPrimaryUnavailable = () => p.backup?.phase === 'active' && p.activeSession?.online === 'offline';
         if (input.mode) {
           if (p.revision !== input.revision) throw Error('项目已更新');
@@ -323,7 +327,11 @@ async function setup(options = {}, hub) {
             delete p.backup;
             delete p.takeover;
           }
-          else p.takeover = { id: String(p.revision), target: input.mode === 'new' ? { title: '新的 ' + input.agent + ' 会话' } : projectSessions.find(s => s.handle === input.handle),
+          else if (options.direct) {
+            p.runId = 'run_direct'; delete p.takeover; delete p.backup;
+            p.activeSession = input.mode === 'new' ? { ...projectSessions[1], agent: input.agent || 'codex' } : projectSessions.find(s => s.handle === input.handle);
+          }
+          else p.takeover = { id: String(p.revision), target: input.mode === 'new' ? { title: '新的 ' + (input.agent || 'codex') + ' 会话' } : projectSessions.find(s => s.handle === input.handle),
             state: 'waiting', backupAgent: options.backupAgent, expiresAt: new Date(Date.now() + 600000).toISOString() };
         }
         const workspaceError = window.fixture.workspaceTarget.error;
@@ -498,10 +506,23 @@ async function setup(options = {}, hub) {
         Object.assign(setup, { codexHooks: newHooks, codexHome: input.path, confirmation: 'c'.repeat(64) });
         return { path: input.path };
       }
+      if (name === 'workspace.agent.openMain') return { opened: true };
+      if (name === 'workspace.agent.unbind') {
+        if (input.revision !== workspace.revision) throw Error('工作间已更新');
+        workspace.revision++; workspace.runId = '';
+        delete workspace.session; delete workspace.bot; delete workspace.takeover;
+        return clone(workspace);
+      }
       if (name === 'workspace.agent.switch') {
         if (input.revision !== workspace.revision) throw Error('工作间已更新');
         if (input.mode !== 'cancel' && !workspace.runId && window.fixture.setup?.confirmation) applyFixtureSetup(input.setupConfirmation);
         workspace.revision++;
+        if (options.direct && input.mode !== 'cancel') {
+          workspace.runId = 'run_direct';
+          workspace.session = { ...sessions[0], agent: input.agent || 'claude', title: '统筹会话' };
+          if (input.mode === 'bot') workspace.bot = { id: input.botId, name: '工作管家' };
+          return clone(workspace);
+        }
         if (input.mode === 'bot') workspace.takeover = { id: 'selection', target: { title: '工作管家', workspace: '', agent: input.agent }, state: 'waiting', expiresAt: new Date(Date.now() + 600000).toISOString() };
         else if (input.mode === 'cancel') delete workspace.takeover;
         else workspace.takeover = { id: String(workspace.revision), target: input.mode === 'new' ? { title: '新的 ' + input.agent + ' 会话' } : sessions.find(s => s.handle === input.handle), state: 'waiting', expiresAt: new Date(Date.now() + 600000).toISOString() };
@@ -574,7 +595,95 @@ async function capture(name) {
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: path.join(process.env.PANEL_EVIDENCE_DIR, name + '.png'), animations: 'disabled' });
 }
+async function leadCapture(name) {
+  const directory = process.env.LEAD_EVIDENCE_DIR;
+  if (!directory) return;
+  await fs.mkdir(directory, { recursive: true });
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: path.join(directory, name + '.png'), animations: 'disabled' });
+}
 try {
+  for (const theme of ['light', 'dark']) {
+    await test('提交栏与底板分色、顶部投影 · ' + theme, async () => {
+      await setup({ width: 400, inboxBatch: true });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.evaluate(theme => { document.documentElement.className = theme; }, theme);
+      await row('设计决定').click();
+      await rail().getByRole('radio', { name: '方案一' }).check();
+      await dock().getByRole('button', { name: /已选 1 条/ }).click();
+      await dock().getByRole('button', { name: '提交 1 条' }).waitFor();
+      const tray = page.locator('.dock>.xp.open').filter({ has: dock() });
+      assert.ok(await tray.evaluate(node => {
+        const style = getComputedStyle(node);
+        return style.backgroundColor !== getComputedStyle(document.body).backgroundColor &&
+          style.backgroundImage === 'none' && style.borderWidth === '0px' && style.boxShadow.includes('inset') && style.boxShadow.includes('-5px');
+      }));
+      await leadCapture('dock-submit-' + theme);
+    });
+    for (const width of [320, 400, 1040]) await test(`主 agent 和项目主会话 · ${theme} · ${width}`, async () => {
+      const open = async options => {
+        await setup({ width, direct: true, ...options });
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await page.evaluate(theme => { document.documentElement.className = theme; }, theme);
+      };
+      const main = async () => {
+        await page.getByRole('button', { name: '设置', exact: true }).click();
+        await page.getByRole('button', { name: '管理主 agent' }).click();
+      };
+      const verify = async name => {
+        await checkFlatSurfaces();
+        assert.ok(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth));
+        if (width === 400 && name) await leadCapture(name + '-' + theme);
+      };
+      const button = name => currentLayer().getByRole('button', { name, exact: true });
+      await open({ unbound: true, firstSetup: true, availableBot: true });
+      await main();
+      await button('设为主 agent').waitFor();
+      assert.equal(await currentLayer().getByRole('tab').count(), 3);
+      assert.equal(await button('首次配置与高级选项').getAttribute('aria-expanded'), 'false');
+      assert.ok(await button('设为主 agent').evaluate(e => e.getBoundingClientRect().bottom <= innerHeight));
+      await verify(theme === 'light' && 'main-unbound');
+      await button('设为主 agent').click();
+      await button('打开会话').waitFor();
+      await verify(theme === 'light' && 'main-bound');
+      await button('打开会话').click();
+      await page.waitForFunction(() => fixture.calls.some(c => c.name === 'workspace.agent.openMain'));
+      await button('更换').click();
+      await currentLayer().getByRole('tab', { name: '已有会话' }).click();
+      await currentLayer().getByText('甲会话').waitFor();
+      await button('取消更换').click();
+      await button('解绑').click();
+      assert.equal(await currentLayer().getByRole('checkbox').count(), 0);
+      await button('取消').click();
+      await open({});
+      await main();
+      await button('解绑').click();
+      const close = () => currentLayer().getByRole('checkbox', { name: '同时关闭原会话终端' });
+      assert.equal(await close().isChecked(), false);
+      await verify(theme === 'dark' && 'main-unbind-confirm');
+      await close().check();
+      await button('确认解绑').click();
+      await button('创建并绑定').waitFor();
+      assert.equal(await page.evaluate(() => fixture.calls.find(c => c.name === 'workspace.agent.unbind').input.closeTerminal), true);
+      await open({ projectLead: true });
+      await project();
+      await verify(theme === 'light' && 'project-lead');
+      await button('解绑主会话').click();
+      assert.equal(await close().isChecked(), false);
+      await verify();
+      await button('确认解绑').click();
+      await button('新建主会话').click();
+      await button('重开主会话').waitFor();
+      await button('换代理或模型').click();
+      await currentLayer().getByLabel('新会话代理').selectOption('claude');
+      await currentLayer().getByLabel('模型（可选）').fill('test-model');
+      await button('创建并绑定').click();
+      await page.waitForFunction(() => fixture.calls.some(c => c.name === 'project.lead' && c.input.model === 'test-model' && c.input.replace));
+      await button('绑定已有会话').click();
+      await button('换成它').first().click();
+      await page.waitForFunction(() => fixture.calls.some(c => c.name === 'project.lead' && c.input.mode === 'existing'));
+    });
+  }
   for (const theme of ['light', 'dark']) {
     await setup({ width: 1040, visualV3: true, connected: true, hermes: true, versionLabel: '版本 v0.3.0' });
     await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -1745,48 +1854,50 @@ try {
     const manage = page.getByRole('button', { name: '管理主 agent' });
     assert.match(await manage.innerText(), /当前 bot · Codex.*预计恢复/);
     await manage.click();
-    const change = currentLayer().getByRole('button', { name: '更换主 agent' });
+    const change = currentLayer().getByRole('button', { name: '更换' });
     await change.waitFor();
     assert.equal(await currentLayer().locator('select,.kv,[role=tab]').count(), 0);
     assert.doesNotMatch(await currentLayer().innerText(), /已写入职责说明|hooks|在线会话/);
     await currentLayer().getByRole('button', { name: '诊断与绑定详情' }).click();
     await currentLayer().getByText('已写入职责说明', { exact: false }).waitFor();
     assert.match(await currentLayer().innerText(), /备份位置：\/fixture\/plugin-data\/bot-soul-backups\/original.md/);
-    await currentLayer().getByRole('button', { name: '更换主 agent' }).click();
-    const layer = currentLayer(), botTab = layer.getByRole('tab', { name: 'bot', exact: true });
+    await currentLayer().getByRole('button', { name: '更换' }).click();
+    const layer = currentLayer(), botTab = layer.getByRole('tab', { name: '本机 Bot', exact: true });
     assert.equal(await botTab.getAttribute('aria-selected'), 'true');
     await layer.getByLabel('Bot', { exact: true }).waitFor();
     for (const label of ['工作区', '待命工作区', 'Agent']) assert.equal(await layer.getByLabel(label, { exact: true }).count(), 0);
-    assert.equal(await layer.getByRole('button', { name: '新开一个主 agent' }).count(), 0);
-    await layer.getByRole('tab', { name: '新会话' }).click();
+    assert.equal(await layer.getByRole('button', { name: '创建并绑定' }).count(), 0);
+    await layer.getByRole('tab', { name: '新建会话' }).click();
     await layer.getByLabel('工作区', { exact: true }).waitFor();
     await layer.getByLabel('Agent', { exact: true }).waitFor();
-    await layer.getByRole('button', { name: '新开一个主 agent' }).waitFor();
+    await layer.getByRole('button', { name: '创建并绑定' }).waitFor();
     assert.equal(await layer.getByLabel('Bot', { exact: true }).count(), 0);
-    assert.equal(await layer.getByRole('button', { name: '设为主 bot' }).count(), 0);
+    assert.equal(await layer.getByRole('button', { name: '设为主 agent' }).count(), 0);
     await botTab.click();
     assert.equal(await layer.getByLabel('Bot 代理').inputValue(), 'antigravity');
     assert.deepEqual(await layer.getByLabel('Bot 代理').locator('option').evaluateAll(options => options.map(o => o.value)), ['antigravity', 'grok']);
-    await layer.getByRole('button', { name: '设为主 bot' }).click();
+    await layer.getByRole('button', { name: '设为主 agent' }).click();
     await currentLayer().getByText(/等待接管绑定 · 工作管家/).waitFor();
     const choice = await page.evaluate(() => fixture.calls.find(c => c.name === 'workspace.agent.switch').input);
     assert.deepEqual(choice, { revision: 1, mode: 'bot', botId: 'new-bot', agent: 'antigravity' });
     await setup({ availableBot: true });
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '管理主 agent' }).click();
-    await currentLayer().getByRole('button', { name: '更换主 agent' }).click();
-    assert.equal(await currentLayer().getByRole('tab', { name: '新会话' }).getAttribute('aria-selected'), 'true');
-    assert.equal(await currentLayer().getByRole('button', { name: '设为主 bot' }).count(), 0);
+    await currentLayer().getByRole('button', { name: '更换' }).click();
+    assert.equal(await currentLayer().getByRole('tab', { name: '新建会话' }).getAttribute('aria-selected'), 'true');
+    assert.equal(await currentLayer().getByRole('button', { name: '设为主 agent' }).count(), 0);
   });
   await test('首次 bot 设置预览、错误和一键绑定，Codex 提示按需显示，绑定后修复 hooks', async () => {
     await setup({ unbound: true, availableBot: true, firstSetup: true });
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '管理主 agent' }).click();
-    const layer = currentLayer(), tab = layer.getByRole('tab', { name: 'bot', exact: true });
-    const confirm = layer.getByRole('button', { name: '完成首次设置并设为主 bot' });
+    const layer = currentLayer(), tab = layer.getByRole('tab', { name: '本机 Bot', exact: true });
+    const confirm = layer.getByRole('button', { name: '设为主 agent' });
     const hookPath = '/fixture/custom-codex/hooks.json';
     await confirm.waitFor();
     assert.equal(await tab.getAttribute('aria-selected'), 'true');
+    assert.equal(await layer.locator('.setup-paths').count(), 0);
+    await layer.getByRole('button', { name: '首次配置与高级选项' }).click();
     await layer.getByText('/fixture/.agents/skills/agentboat-workspace', { exact: true }).waitFor();
     await layer.getByText(hookPath, { exact: true }).waitFor();
     assert.equal(await layer.getByText(/输入 \/hooks/).count(), 0);
@@ -1835,9 +1946,10 @@ try {
       await page.getByRole('button', { name: '设置', exact: true }).click();
       await page.getByRole('button', { name: '管理主 agent' }).click();
       const layer = currentLayer();
-      const action = layer.getByRole('button', { name: mode === 'existing' ? '完成首次设置并绑定' : '完成首次设置并新开主 agent', exact: true }).first();
+      if (mode === 'existing') await layer.getByRole('tab', { name: '已有会话' }).click();
+      const action = layer.getByRole('button', { name: mode === 'existing' ? '设为主 agent' : '创建并绑定', exact: true }).first();
       await action.waitFor();
-      await layer.getByRole('button', { name: '高级选项' }).click();
+      await layer.getByRole('button', { name: '首次配置与高级选项' }).click();
       const field = layer.getByLabel('CODEX_HOME'), save = layer.getByRole('button', { name: '保存 Codex 目录' });
       assert.equal(await field.inputValue(), '/fixture/custom-codex');
       await field.fill('../relative');
@@ -1872,7 +1984,8 @@ try {
     await finish(false);
     await detail.getByText('在线会话暂时无法读取').waitFor();
     await detail.getByRole('button', { name: '重试' }).click();
-    await currentLayer().getByRole('button', { name: '更换主 agent' }).click();
+    await currentLayer().getByRole('button', { name: '更换' }).click();
+    await detail.getByRole('tab', { name: '已有会话' }).click();
     await detail.getByText('甲会话').waitFor();
     await back();
     await hold('workspace.connections');
@@ -2206,7 +2319,18 @@ try {
     await body.getByRole('button', { name: '需要修改', exact: true }).click();
     const note = body.getByRole('textbox', { name: '修改意见' });
     await note.fill('保持当前卡片草稿');
+    await page.evaluate(data => { fixture.previewFiles = { md: { name: 'design.md', type: 'text/markdown', data } }; },
+      Buffer.from('# 设计文档\n**内容**\n<script>bad()</script>').toString('base64'));
+    const reader = page.locator('dialog.artifact-preview[open]');
     await entry.click();
+    await reader.locator('.md h1').filter({ hasText: '设计文档' }).waitFor();
+    assert.equal(await reader.locator('.md strong').textContent(), '内容');
+    assert.equal(await reader.locator('script,iframe,object').count(), 0);
+    assert.deepEqual(await calls(), [expected('web')]);
+    await page.keyboard.press('Escape');
+    await reader.waitFor({ state: 'detached' });
+    await entry.click();
+    await reader.getByRole('button', { name: '在系统浏览器打开' }).click();
     assert.equal(await note.inputValue(), '保持当前卡片草稿');
     await page.evaluate(() => { fixture.artifactError = '成果文件不存在或无法访问'; });
     await htmlEntry.click();
@@ -2228,6 +2352,7 @@ try {
     await rightClickArtifact(taskEntry);
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');
+    await reader.getByRole('button', { name: '在系统浏览器打开' }).click();
     assert.deepEqual(await calls(), ['web', 'md', 'html', 'html', 'html', 'md'].map(expected));
     await page.setViewportSize({ width: 400, height: 900 });
     assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
@@ -2471,7 +2596,7 @@ try {
     await page.waitForFunction(() => fixture.project.leadAgents?.primary.agent === 'claude');
     assert.deepEqual(await page.evaluate(() => fixture.project.leadAgents), { primary: { agent: 'claude' } });
   });
-  await test('waiting project offers only cancellation in both lead views and restores actions after cancellation or expiry', async () => {
+  await test('waiting project can be cancelled or reopened immediately from the project page', async () => {
     await setup({ projectUnbound: true, clock: true, backupAgent: 'codex' });
     await page.getByRole('button', { name: /^还没有任务的项目/ }).click();
     await project();
@@ -2486,7 +2611,7 @@ try {
       await layer.getByText('接管后会自动配一个 Codex 备用', { exact: true }).waitFor();
       assert.equal(await cancel.count(), 1);
       assert.equal(await layer.getByText(/还没有主会话/).count(), 0);
-      assert.equal(await layer.getByRole('button', { name: /新建主会话|绑定已有会话|新开一个主会话|换成它/ }).count(), 0);
+      assert.equal(await layer.getByRole('button', { name: /重开主会话|新开一个主会话/ }).count(), 1);
     };
     await create();
     await checkWaiting();
@@ -2499,9 +2624,9 @@ try {
     await layer.getByRole('button', { name: '新建主会话', exact: true }).waitFor();
     assert.equal(await layer.getByRole('button', { name: '绑定已有会话' }).first().isEnabled(), true);
     await layer.getByRole('button', { name: '新建主会话' }).first().click();
-    await create();
     await checkWaiting();
-    await back();
+    await layer.getByRole('button', { name: '重开主会话' }).click();
+    await checkWaiting();
     await page.evaluate(() => {
       delete fixture.project.takeover.backupAgent;
       fixture.project.takeover.expiresAt = new Date(Date.now() + 60000).toISOString();
@@ -2512,8 +2637,7 @@ try {
     await page.clock.fastForward(90000);
     await layer.getByRole('button', { name: '新建主会话', exact: true }).waitFor();
     await layer.getByRole('button', { name: '新建主会话' }).first().click();
-    await layer.getByRole('button', { name: '新开一个主会话' }).waitFor();
-    await layer.getByRole('button', { name: '换成它' }).first().waitFor();
+    await checkWaiting();
   });
   await test('bound project displays backup startup through the opening phase', async () => {
     await setup({ projectLead: true });
@@ -2566,18 +2690,19 @@ try {
     await page.getByRole('button', { name: '管理主 agent', exact: true }).click();
     await currentLayer().getByText(/原接管正在处理/).waitFor();
     assert.equal(await currentLayer().getByRole('button', { name: '重新开备用' }).count(), 0);
-    assert.equal(await currentLayer().getByRole('button', { name: '新开一个主 agent' }).count(), 0);
+    assert.equal(await currentLayer().getByRole('button', { name: '创建并绑定' }).count(), 0);
     await page.evaluate(() => { delete fixture.workspace.backup; fixture.emit(); });
     await currentLayer().getByText(/原接管正在处理/).waitFor({ state: 'detached' });
-    await currentLayer().getByRole('button', { name: '更换主 agent' }).click();
+    await currentLayer().getByRole('button', { name: '更换' }).click();
   });
   await setup({ unbound: true, emptyBots: true, width: 300 });
   await test('main agent one-click set/replace, pending cancel/reselect, expiry/failure and new Claude/Codex', async () => {
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '管理主 agent', exact: true }).click();
     assert.equal(await page.getByRole('checkbox').count(), 0);
-    await currentLayer().getByRole('button', { name: '新开一个主 agent' }).waitFor();
-    assert.equal(await page.getByLabel('切换方式', { exact: true }).count(), 0);
+    await currentLayer().getByRole('button', { name: '创建并绑定' }).waitFor();
+    assert.equal(await page.getByLabel('切换方式', { exact: true }).count(), 1);
+    await currentLayer().getByRole('tab', { name: '已有会话' }).click();
     assert.equal(await currentLayer().getByLabel('Bot', { exact: true }).count(), 0);
     await page.evaluate(() => { fixture.delaySwitch = true; });
     await page.getByRole('button', { name: '设为主 agent', exact: true }).nth(0).click();
@@ -2585,19 +2710,19 @@ try {
     assert.equal(await currentLayer().getByRole('tab').count(), 0);
     assert.equal(await page.getByRole('button', { name: '刷新', exact: true }).count(), 1);
     assert.equal(await currentLayer().getByRole('button', { name: '设为主 agent' }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: '取消', exact: true }).isEnabled(), true);
     await page.evaluate(() => fixture.finishSwitch());
     await page.getByRole('button', { name: '取消', exact: true }).click();
     await page.getByRole('button', { name: '设为主 agent', exact: true }).nth(1).click();
     await page.getByText('等待接管绑定 · 乙会话，还剩 10 分钟', { exact: true }).waitFor();
     await page.getByRole('button', { name: '取消', exact: true }).click();
     await page.getByRole('button', { name: '取消', exact: true }).waitFor({ state: 'detached' });
-    await page.getByRole('button', { name: '新开一个主 agent', exact: true }).click();
+    await currentLayer().getByRole('tab', { name: '新建会话' }).click();
+    await page.getByRole('button', { name: '创建并绑定', exact: true }).click();
     await page.getByText('等待接管绑定 · 新的 claude 会话，还剩 10 分钟', { exact: true }).waitFor();
     await page.getByRole('button', { name: '取消', exact: true }).click();
     assert.equal(await page.getByLabel('Agent', { exact: true }).inputValue(), 'claude');
     await page.getByLabel('Agent', { exact: true }).selectOption('codex');
-    await page.getByRole('button', { name: '新开一个主 agent', exact: true }).click();
+    await page.getByRole('button', { name: '创建并绑定', exact: true }).click();
     await page.getByText('等待接管绑定 · 新的 codex 会话，还剩 10 分钟', { exact: true }).waitFor();
     await page.evaluate(() => { fixture.workspace.takeover.error = '接管请求未能确认送达，请核对目标会话后重试'; fixture.workspace.takeover.state = 'uncertain'; fixture.emit(); });
     await page.getByRole('alert').filter({ hasText: '未能确认送达' }).waitFor();
@@ -2611,7 +2736,8 @@ try {
     await setup({ unbound: false, emptyBots: false, width: 300 });
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '管理主 agent', exact: true }).click();
-    await currentLayer().getByRole('button', { name: '更换主 agent' }).click();
+    await currentLayer().getByRole('button', { name: '更换' }).click();
+    await currentLayer().getByRole('tab', { name: '已有会话' }).click();
     await page.getByRole('button', { name: '换成它', exact: true }).first().waitFor();
   });
   await setup();
@@ -2777,8 +2903,15 @@ try {
     assert.equal(await artifacts.getByText('设计原稿 · v1', { exact: true }).count(), 1);
     assert.equal(await artifacts.getByRole('button', { name: /旧版本|标为过期/ }).count(), 0);
     const remoteFile = artifacts.getByRole('button', { name: '设计原稿 · v1' });
+    await page.evaluate(data => { fixture.peerFile = { name: 'shared.md', type: 'text/markdown', data }; },
+      Buffer.from('# 共享文档\n[链接](javascript:alert)').toString('base64'));
     await remoteFile.click();
-    assert.equal(await page.locator('dialog').count(), 0);
+    const reader = page.locator('dialog.artifact-preview[open]');
+    await reader.locator('.md h1').filter({ hasText: '共享文档' }).waitFor();
+    assert.equal(await reader.locator('.md a,iframe,object').count(), 0);
+    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.openArtifact')), false);
+    await reader.getByRole('button', { name: '在系统浏览器打开' }).click();
+    await reader.waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => fixture.calls.find(c => c.name === 'project.openArtifact')?.input.connectionId), 'up');
     const preview = async () => {
       await page.locator('#panel[aria-busy="false"]').waitFor();

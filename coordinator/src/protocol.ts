@@ -2,8 +2,10 @@ import type { Snapshot, Project, ProjectRef, Overview, WorkspaceBinding, Messagi
 import type { DelegatedFeedback, FeedbackReply, LinksSnapshot, Sharing } from './links'
 import type { FeedbackAttachment, FeedbackTarget } from './feedback-drafts'
 export type ProjectLeadSwitch = Omit<LeadSwitch, 'mode'> & { mode: Exclude<LeadSwitch['mode'], 'bot'> | 'promote' }
-export type ProjectLeadRequest = ProjectLeadSwitch & { startOnly?: boolean; template?: string; goal?: string; introduction?: string }
+export type ProjectLeadRequest = ProjectLeadSwitch & { replace?: boolean; model?: string; startOnly?: boolean; template?: string; goal?: string; introduction?: string }
 export type SetupPreview = { paths: string[]; backupRoot: string; codexHooks: string; codexHome?: string; confirmation?: string; error?: string }
+type Owner = { runId: string; caller: string }
+type Unbind = { revision: number; closeTerminal?: boolean } | (Owner & { closeTerminal?: boolean; confirm?: boolean })
 export type WorkspaceSwitchChoice = Omit<LeadSwitch, 'revision'> & { setupConfirmation?: string }
 export type ProjectArtifactRef = import('./link-artifacts').ArtifactRef
 export type SummaryImageRef = { projectId: string; taskId: string; kind: 'acceptance' | 'decision'; itemId: string }
@@ -32,6 +34,10 @@ declare module 'orca' {
     'lead.retry': { input: { projectId?: string; revision: number; confirm: boolean }; output: { accepted: boolean } }
     'lead.control': { input: { runId: string; action: import('./model').LeadAction; caller: string; token: string; confirm?: boolean; currentRunId?: string; generation?: number; standbyRunId?: string; note?: string }; output: { useRun?: string; checkRun?: string; park?: string; done?: boolean } }
     'workspace.agent.targets': { input: { workspace?: string } | undefined; output: { agentWorkspace: string; availableAgents: import('./model').InstalledAgent[] | null; bots?: import('./model').BotTarget[]; sessions: import('./model').AgentSession[]; workspaces: { workspace: string; name: string; path: string }[]; setup?: SetupPreview; projectUsesCodex?: boolean } }
+    'workspace.agent.openMain': { input: { revision: number }; output: { opened: boolean; workspaceOnly?: boolean } }
+    'workspace.agent.unbind': { input: Unbind; output: WorkspaceBinding }
+    'project.lead.unbind': { input: Unbind & { projectId: string }; output: ProjectLead }
+    'workspace.manageProjectLead': { input: Owner & { projectId: string; mode: 'new' | 'existing'; agent?: string; goal?: string; handle?: string; replace?: boolean }; output: ProjectLead }
     'workspace.agent.switch': { input: WorkspaceSwitchChoice & { revision: number }; output: WorkspaceBinding }
     'workspace.setup': { input: { confirmation: string }; output: { completed: string[]; backup?: string } }
     'workspace.setup.codexHome': { input: { path: string }; output: { path: string } }
@@ -48,7 +54,7 @@ declare module 'orca' {
     'project.expireArtifact': { input: { projectId: string; revision: number; taskId: string; artifactId: string }; output: Snapshot }
     'project.openArtifact': { input: ProjectArtifactRef & { connectionId?: string }; output: { opened: boolean } }
     'project.openArtifactFolder': { input: ProjectArtifactRef; output: { opened: boolean } }
-    'project.artifactPreview': { input: ProjectArtifactRef & { offset?: number; key?: string }; output: ArtifactPreviewInfo | string }
+    'project.artifactPreview': { input: ProjectArtifactRef & { reader?: boolean; offset?: number; key?: string }; output: ArtifactPreviewInfo | string }
     'project.summaryImagePreview': { input: SummaryImageRef & { offset?: number; key?: string }; output: ArtifactPreviewInfo | string }
     'project.bind': { input: { operation: 'bind'; projectId: string; revision: number; requestId: string; runId: string; caller?: string; currentRunId?: string; token?: string }; output: Snapshot }
     'project.agent.read': { input: { projectId: string; taskId?: string; sourceId?: string; full?: boolean }; output: import('./cli-projection.mjs').ProjectRead | import('./cli-projection.mjs').TaskRead | Snapshot | { source: import('./model').SourceEvent } }

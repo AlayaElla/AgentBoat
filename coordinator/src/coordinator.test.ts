@@ -7,7 +7,7 @@ import { notifyFeishu } from './feishu'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash, randomUUID } from 'node:crypto'
@@ -859,9 +859,9 @@ test('local artifact actions validate registered paths and archived tasks before
   const remote = { ...ref, id: 'remote', hostId: 'remote-host' }
   const files = ['设计稿.md', '样稿 v9.HTML', 'missing.md', '图片.png', '评审.pdf', '包.zip', '网页.htm']
   const docs = path.join(dir, '设计 design files')
-  const link = path.join(dir, 'outside-link'), revealed: [string, boolean][] = [], browsed: [string, string][] = []
+  const link = path.join(dir, 'outside-link'), revealed: [string, boolean][] = [], browsed: string[] = []
   const presentation = 'folder:bot-current'
-  let c!: ReturnType<typeof createCoordinator>, workspace = ref.workspace, active: string | undefined = presentation, editorDenied = false
+  let c!: ReturnType<typeof createCoordinator>, workspace = ref.workspace, active: string | undefined = presentation
   try {
     await mkdir(docs, { recursive: true })
     await mkdir(outside)
@@ -890,19 +890,18 @@ test('local artifact actions validate registered paths and archived tasks before
     const host = mockHost({ storage: { 'project:p2': p as any }, results: {
       'workspace.list': { workspaces: [], truncated: false },
       'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Current', branch: '', terminals: [] } : null,
-      'editor.open': async () => { if (editorDenied) throw Error('编辑器权限不足'); return { opened: true } }
+      'editor.open': { opened: true }
     } })
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
       projects: async () => [refs[0], { ...ref, workspace }, remote],
-      openArtifactPage: async (workspaceId, file) => { browsed.push([workspaceId, file]) },
+      openArtifactExternally: async file => { browsed.push(file) },
       revealArtifact: async (file, directory) => { revealed.push([file, directory]) }
     }, undefined, path.join(dir, 'exports')) } }, { host })
     try {
       const open = (artifactId: string, projectId = ref.id) => worker.request('project.openArtifact', { projectId, taskId: deliverable.id, artifactId })
       const reveal = (artifactId: string, projectId = ref.id) => worker.request('project.openArtifactFolder', { projectId, taskId: deliverable.id, artifactId })
       assert.deepEqual(await open('a0'), { opened: true })
-      const [[markdownWorkspace, previewFile]] = browsed.splice(0)
-      assert.equal(markdownWorkspace, presentation)
+      const [previewFile] = browsed.splice(0)
       assert.equal(path.dirname(previewFile), path.join(dir, 'exports', 'markdown-previews'))
       const html = await readFile(previewFile, 'utf8')
       assert.match(html, /<h1>中文设计稿<\/h1>/)
@@ -914,17 +913,11 @@ test('local artifact actions validate registered paths and archived tasks before
       assert.equal(/<script|<img\s+src="file:|href="(?:file:|https?:|javascript:)|id="image-2"|private-image-bytes/.test(html), false)
       assert.deepEqual(await open('a1'), { opened: true })
       for (const id of ['a3', 'a4', 'a6', 'web']) assert.deepEqual(await open(id), { opened: true })
-      await assert.rejects(() => open('a5'), /无法跨工作区打开/)
-      active = ref.workspace.slice(3)
       assert.deepEqual(await open('a5'), { opened: true })
-      assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: ref.workspace.slice(3), path: '设计 design files/包.zip' }])
-      editorDenied = true
-      await assert.rejects(() => open('a5'), /编辑器权限不足/)
-      editorDenied = false
+      assert.deepEqual(revealed.splice(0), [[await realpath(path.join(docs, files[5])), false]])
       active = undefined
-      await assert.rejects(() => open('a5'), /无法跨工作区打开/)
       assert.deepEqual(await open('a1'), { opened: true })
-      assert.deepEqual(browsed.pop(), ['active', await realpath(path.join(docs, files[1]))])
+      assert.equal(browsed.pop(), await realpath(path.join(docs, files[1])))
       active = presentation
       await assert.rejects(() => open('a2'), /成果文件不存在或无法访问/)
       await assert.rejects(() => open('a0', refs[0].id), /请选择本项目的本机成果/)
@@ -943,9 +936,9 @@ test('local artifact actions validate registered paths and archived tasks before
       workspace = ref.workspace
       await assert.rejects(() => worker.request('project.openArtifact', { projectId: ref.id, taskId: 'missing', artifactId: 'a1' }), /请选择本项目的本机成果/)
       const file = await realpath(path.join(docs, files[1]))
-      assert.deepEqual(browsed, [...await Promise.all([1, 3, 4, 6].map(i => realpath(path.join(docs, files[i])))), 'https://example.com/preview', file].map(source => [presentation, source]))
+      assert.deepEqual(browsed, [...await Promise.all([1, 3, 4, 6].map(i => realpath(path.join(docs, files[i])))), 'https://example.com/preview', file])
       assert.equal(host.calls.some(c => c.method === 'workspace.open'), false)
-      assert.equal(host.callsOf('editor.open').length, 2)
+      assert.equal(host.callsOf('editor.open').length, 0)
       assert.deepEqual(revealed, [[file, false], [await realpath(docs), true]])
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
@@ -1008,6 +1001,7 @@ test('local artifactPreview streams whitelisted images and rejects unsafe, expir
       artifact('huge', path.join(docs, 'huge.png')),
       artifact('expired', path.join(docs, 'old.png')),
       artifact('md', path.join(docs, 'notes.md')),
+      artifact('html', path.join(docs, 'index.html')),
       artifact('pdf', path.join(docs, 'report.pdf')),
       artifact('bmp', path.join(docs, 'raw.bmp')),
       artifact('missing', path.join(docs, 'missing.png')),
@@ -1020,10 +1014,17 @@ test('local artifactPreview streams whitelisted images and rejects unsafe, expir
     const host = mockHost({ storage: { [`project:${ref.id}`]: p as any }, results: { 'workspace.list': { workspaces: [], truncated: false } } })
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [refs[0], ref, remote] }, undefined, path.join(temp, 'exports')) } }, { host })
     try {
-      const preview = (artifactId: string, extra?: { offset?: number; key?: string; projectId?: string; taskId?: string }) =>
-        worker.request('project.artifactPreview', { projectId: extra?.projectId ?? ref.id, taskId: extra?.taskId ?? deliverable.id, artifactId,
+      const preview = (artifactId: string, extra?: { offset?: number; key?: string; projectId?: string; taskId?: string; reader?: boolean }) =>
+        worker.request('project.artifactPreview', { reader: extra?.reader, projectId: extra?.projectId ?? ref.id, taskId: extra?.taskId ?? deliverable.id, artifactId,
           ...(extra?.offset !== undefined ? { offset: extra.offset } : {}), ...(extra?.key !== undefined ? { key: extra.key } : {}) })
       const readAll = (artifactId: string) => readPreviewAll(temp, dir, extra => preview(artifactId, extra))
+      const readDocument = (id: string) => readPreviewAll(temp, dir, extra => preview(id, { ...extra, reader: true }))
+      const md = await readDocument('md')
+      assert.equal(md.info.type, 'text/markdown')
+      assert.equal(md.bytes.toString(), '# markdown')
+      assert.equal((await readDocument('pdf')).bytes.toString(), '%PDF-1.4')
+      await assert.rejects(() => readDocument('html'), /不支持在面板预览/)
+      for (const id of ['outside', 'link', 'expired', 'web']) await assert.rejects(() => readDocument(id))
       const png = await readAll('png')
       assert.equal(png.info.name, 'shot.png')
       assert.equal(png.info.type, 'image/png')
@@ -1067,7 +1068,7 @@ test('artifact actions retain old child files only through authoritative local r
   const root = path.join(temp, 'official'), child = path.join(temp, 'old-child'), outside = child + '\u00a0'
   const repoId = 'artifact-repo', id = projectKey('local', repoId), childId = `${repoId}::${child}`
   const ref = { ...refs[0], id, repoId, path: child, workspace: `id:${childId}` }, project = fresh(ref)
-  const browsed: [string, string][] = [], revealed: [string, boolean][] = []
+  const browsed: string[] = [], revealed: [string, boolean][] = []
   let currentRoot = child, active = 'folder:current', truncated = false, c!: ReturnType<typeof createCoordinator>
   let spaces = [{ id: childId, projectId: repoId, path: child, hostId: 'local', kind: 'worktree', name: 'Old child', branch: null }]
   try {
@@ -1089,7 +1090,7 @@ test('artifact actions retain old child files only through authoritative local r
     const runtime = new OrcaRuntime(async () => 'unused')
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
       projects: host => runtime.projects(host),
-      openArtifactPage: async (workspace, file) => { browsed.push([workspace, file]) },
+      openArtifactExternally: async file => { browsed.push(file) },
       revealArtifact: async (file, directory) => { revealed.push([file, directory]) }
     }, undefined, path.join(temp, 'exports')) } }, { host })
     try {
@@ -1099,19 +1100,17 @@ test('artifact actions retain old child files only through authoritative local r
       await open('md')
       currentRoot = root
       await open('md'); await open('web'); await reveal('zip'); await reveal('folder')
-      assert.match(await readFile(browsed.at(-2)![1], 'utf8'), /old child result/)
-      assert.equal(browsed.at(-1)![1], await realpath(path.join(child, 'preview.html')))
-      assert.ok(browsed.every(([workspace]) => workspace === 'folder:current'))
+      assert.match(await readFile(browsed.at(-2)!, 'utf8'), /old child result/)
+      assert.equal(browsed.at(-1)!, await realpath(path.join(child, 'preview.html')))
+      assert.equal(host.callsOf('workspace.readContext').length, 0)
       assert.deepEqual(revealed, [[await realpath(path.join(child, 'archive.zip')), false], [await realpath(path.join(child, 'docs')), true]])
       const current = await worker.request('project.agent.read', { projectId: id })
       assert.ok('project' in current && current.project)
       assert.equal(current.project.ref.path, root)
       assert.equal(current.project.ref.workspace, '')
-      await assert.rejects(() => open('zip'), /无法跨工作区打开/)
-      active = childId
       await open('zip')
-      assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: childId, path: 'archive.zip' }])
-      active = 'folder:current'
+      assert.equal(host.callsOf('editor.open').length, 0)
+      assert.deepEqual(revealed.at(-1), [await realpath(path.join(child, 'archive.zip')), false])
       for (const workspaces of [[], [{ ...spaces[0], projectId: 'another-repo' }], [{ ...spaces[0], hostId: 'runtime:other-host' }]]) {
         const saved = spaces; spaces = workspaces
         await assert.rejects(() => open('web'), /不属于当前项目/)
@@ -1148,48 +1147,12 @@ test('artifact categories prefer trusted metadata, then recognized filenames', (
   assert.equal(artifactKind({ url: '', label: '旧登记' }), 'file')
 })
 
-test('artifact page asks Orca to display an encoded local file URL in the target worktree', async () => {
-  const file = path.resolve('设计资料 space', '页面 #1.htm'), url = pathToFileURL(file).href
-  let loads = 0, requests = 0, missing = false, timeout = false, unavailable = false, selectorMissing = false
-  const runtime = new OrcaRuntime(async () => 'unused', cli => {
-    assert.equal(cli, 'unused')
-    loads++
-    if (unavailable) throw Error('Client missing on this host')
-    return { async call(method: string, params: unknown) {
-      requests++
-      assert.equal(method, 'browser.tabCreate')
-      assert.deepEqual(params, { worktree: 'id:target', url, activate: true, navigation: 'all' })
-      if (timeout) throw Object.assign(Error('Timed out'), { code: 'runtime_timeout' })
-      if (selectorMissing) return { ok: false, error: { code: 'selector_not_found', message: 'Worktree not found' } }
-      return { ok: true, result: missing ? {} : { browserPageId: 'browser-tab' } }
-    } }
-  })
-  assert.ok(url.endsWith('/%E8%AE%BE%E8%AE%A1%E8%B5%84%E6%96%99%20space/%E9%A1%B5%E9%9D%A2%20%231.htm'))
-  await runtime.openArtifactPage('id:target', file)
-  selectorMissing = true
-  await assert.rejects(() => runtime.openArtifactPage('id:target', file),
-    (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'selector_not_found' && /Worktree not found/.test(e.message))
-  selectorMissing = false
-  missing = true
-  await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Orca 未确认成果标签/)
-  timeout = true
-  await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Orca 未确认成果标签/)
-  assert.deepEqual([loads, requests], [4, 4])
-  unavailable = true
-  await assert.rejects(() => runtime.openArtifactPage('id:target', file), /Client missing on this host/)
-  assert.deepEqual([loads, requests], [5, 4])
-})
-
-test('openArtifact falls back from Bot chat or missing active workspace on selector_not_found', async () => {
+test('本机成果始终交给系统打开，Bot 面板不会误用后台工作区', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'agentboat-open-fallback-'))
   const dir = path.join(temp, 'project'), html = path.join(dir, 'review.html'), md = path.join(dir, 'notes.md')
   const ref = { ...refs[1], path: dir, workspace: 'id:proj-wt' }, p = fresh(ref)
-  const attempts: [string, string][] = []
-  const external: string[] = []
-  let active: string | undefined = 'bot-chat-ctx', projectWorkspace = ref.workspace, otherWorkspace = 'id:other-wt'
-  let listed: { id: string; kind: 'worktree' | 'folder'; name: string; path: string; branch: string | null; hostId: string | null }[] = []
-  let rejectTargets = new Set<string>(['id:bot-chat-ctx'])
-  let hardError = ''
+  const external: string[] = [], revealed: string[] = []
+  let active: string | undefined = 'bot-chat-ctx', reject = false
   let c!: ReturnType<typeof createCoordinator>
   try {
     await mkdir(dir, { recursive: true })
@@ -1202,75 +1165,34 @@ test('openArtifact falls back from Bot chat or missing active workspace on selec
     ], acceptance: [] })
     const host = mockHost({ storage: { 'project:p2': p as any }, results: {
       'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Bot', branch: '', terminals: [] } : null,
-      'workspace.list': async () => ({ workspaces: listed, truncated: false }),
+      'workspace.list': { workspaces: [], truncated: false },
       'workspace.open': { opened: true }
     } })
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
-      projects: async () => [{ ...refs[0], workspace: otherWorkspace }, { ...ref, workspace: projectWorkspace }],
-      openArtifactExternally: async source => { external.push(source) },
-      openArtifactPage: async (workspace, file) => {
-        attempts.push([workspace, file])
-        if (hardError) throw Error(hardError)
-        if (rejectTargets.has(workspace)) throw Object.assign(Error('selector_not_found'), { code: 'selector_not_found' })
-      }
+      projects: async () => [ref],
+      openArtifactExternally: async source => {
+        if (reject) throw Error('没有默认应用')
+        external.push(source)
+      },
+      revealArtifact: async file => { revealed.push(file) }
     }, undefined, path.join(temp, 'exports')) } }, { host })
     try {
       const open = (artifactId: string) => worker.request('project.openArtifact', { projectId: ref.id, taskId: deliverable.id, artifactId })
       const realHtml = await realpath(html)
 
-      // 1. Bare Bot chat / folder workspaceId failing as id:<uuid> retries folder:<uuid> directly in the SAME window without switching workspaces.
-      assert.deepEqual(await open('html'), { opened: true })
-      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', realHtml], ['folder:bot-chat-ctx', realHtml]])
+      for (active of ['bot-chat-ctx', 'remote-bot', 'id:background-git', undefined]) {
+        for (const id of ['html', 'web', 'md']) assert.deepEqual(await open(id), { opened: true })
+        assert.deepEqual(external.slice(0, 2), [realHtml, 'https://example.com/review'])
+        assert.match(external[2], /\.html$/)
+        assert.equal(external.splice(0).length, 3)
+      }
+      assert.equal(host.callsOf('workspace.readContext').length, 0)
       assert.equal(host.callsOf('workspace.open').length, 0)
-      assert.equal(host.callsOf('workspace.list').length, 1)
-
-      // 2. If folder:<uuid> also returns selector_not_found, tries Orca's native 'active' selector next (still in current window).
-      rejectTargets = new Set(['id:bot-chat-ctx', 'folder:bot-chat-ctx'])
-      assert.deepEqual(await open('web'), { opened: true })
-      assert.deepEqual(attempts.splice(0), [['id:bot-chat-ctx', 'https://example.com/review'], ['folder:bot-chat-ctx', 'https://example.com/review'], ['active', 'https://example.com/review']])
-      assert.equal(host.callsOf('workspace.open').length, 0)
-
-      // 3. Only if current window selectors all return selector_not_found, falls back to owning project worktree (never calling workspace.open).
-      rejectTargets = new Set(['id:bot-chat-ctx', 'folder:bot-chat-ctx', 'active'])
-      assert.deepEqual(await open('md'), { opened: true })
-      assert.equal(attempts.splice(0).at(-1)![0], 'id:proj-wt')
-      assert.equal(host.callsOf('workspace.open').length, 0)
-
-      // 4. If owning project worktree also returns selector_not_found, falls back to local worktree in workspace.list (preferring worktree over folder, skipping remote).
-      rejectTargets = new Set(['id:bot-chat-ctx', 'folder:bot-chat-ctx', 'active', 'id:proj-wt'])
-      listed = [
-        { id: 'remote-wt', kind: 'worktree', name: 'Remote', path: '/remote', branch: 'main', hostId: 'ssh:box' },
-        { id: 'local-folder', kind: 'folder', name: 'Folder', path: dir, branch: null, hostId: 'local' },
-        { id: 'local-wt', kind: 'worktree', name: 'Local WT', path: dir, branch: 'main', hostId: 'local' }
-      ]
-      assert.deepEqual(await open('html'), { opened: true })
-      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx', 'folder:bot-chat-ctx', 'active', 'id:proj-wt', 'id:local-wt'])
-      assert.equal(host.callsOf('workspace.open').length, 0)
-
-      // 5. Non-selector_not_found errors stop immediately without trying other worktrees.
-      hardError = 'Orca 未确认成果标签，请查看当前工作区的标签'
-      await assert.rejects(() => open('html'), /Orca 未确认成果标签/)
-      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['id:bot-chat-ctx'])
-      hardError = ''
-
-      // The local 'active' alias can point to a different Bot while a paired Bot is in front.
-      active = 'remote-wt'
-      rejectTargets = new Set(['id:remote-wt'])
-      for (const id of ['html', 'web', 'md']) assert.deepEqual(await open(id), { opened: true })
-      assert.deepEqual(attempts.splice(0).map(([w]) => w), Array(3).fill('id:remote-wt'))
-      assert.deepEqual(external.slice(0, 2), [realHtml, 'https://example.com/review'])
-      assert.match(external[2], /\.html$/)
-      assert.equal(host.callsOf('workspace.open').length, 0)
-      listed.push({ ...listed[0], hostId: 'local' })
-      rejectTargets.clear()
-      assert.deepEqual(await open('html'), { opened: true })
-      assert.equal(attempts.length, 0)
-      assert.equal(external.at(-1), realHtml)
-
-      // Missing active + rejected 'active' + empty project/list/catalog worktrees -> clear error.
-      active = undefined; projectWorkspace = ''; otherWorkspace = ''; listed = []; rejectTargets = new Set(['active'])
-      await assert.rejects(() => open('html'), /当前没有可打开成果的工作区/)
-      assert.deepEqual(attempts.splice(0).map(([w]) => w), ['active'])
+      assert.deepEqual(revealed, [])
+      reject = true
+      await open('html')
+      assert.deepEqual(revealed, [realHtml])
+      await assert.rejects(() => open('web'), /系统浏览器无法打开链接.*没有默认应用/)
     } finally { c.stop(); await worker.deactivate() }
   } finally { await rm(temp, { recursive: true, force: true }) }
 })
@@ -1284,10 +1206,11 @@ test('external artifact launches keep shell metacharacters in one argument and r
       assert.equal(options.shell, false)
       calls.push(args)
     }
-    for (const source of [url, file]) await openArtifactExternally(source, platform, run)
+    const allowed = [url, file, ...['html', 'htm', 'png', 'json', 'txt', 'csv', 'log', 'mp4', 'webm'].map(ext => file + '.' + ext)]
+    for (const source of allowed) await openArtifactExternally(source, platform, run)
     for (const source of ['javascript:alert(1)', file + '.exe', '//server/share/a.html'])
       await assert.rejects(() => openArtifactExternally(source, platform, run), /不能在系统中直接打开/)
-    assert.deepEqual(calls, [url, file].map(value => [platform === 'win32' ? `"${value}"` : value]))
+    assert.deepEqual(calls, allowed.map(value => [platform === 'win32' ? `"${value}"` : value]))
   }
 })
 

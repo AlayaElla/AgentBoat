@@ -444,7 +444,7 @@ export class ProjectStore {
       if ((await this.all()).some(p => p.runId === runId)) fail('该 Run 已绑定项目；请在当前会话创建独立的工作间主 agent Run')
       if (w.runId || w.takeover || token) {
         const t = verifyTakeover(w.takeover, token, session, w.runId, runId)
-        if (w.botSwitch) fail('请等当前工作间接管结束')
+        if (w.botSwitch && !w.botStopped) fail('请等当前工作间接管结束')
         if (checkOnly) return w
         if (w.bot && w.bot.id !== t.bot?.id) {
           try {
@@ -458,6 +458,7 @@ export class ProjectStore {
           }
         }
         w.retired ??= []
+        w.retired = w.retired.filter(d => !d.control && !d.id.startsWith('lead-notice:'))
         for (const d of w.retired) {
           if (d.id.startsWith('bot-mail:') && d.state === 'pending' && d.targetRunId === w.runId) d.targetRunId = runId
         }

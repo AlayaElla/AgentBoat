@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { defaultAgent } from './model'
 
 const session: AgentSession = { handle: 'orca_session_id:test-next', title: '测试接管会话', workspace: 'identity:test-workspace', workspaceName: '测试工作区', path: '/test/workspace', agent: 'claude', online: 'online' }
-const tokenFrom = (prompt: string) => /一次性接管凭据：([^\n]+)/.exec(prompt)![1]
+const tokenFrom = (prompt: string) => /(?:main-bind --auto|project-lead-bind --auto \S+) ([\w-]+)/.exec(prompt)![1]
 
 const projectWorkspaceId = 'identity:wt2:local:project'
 const projectRef = { ...refs[0], workspace: projectWorkspaceId }
@@ -160,7 +160,7 @@ for (const mode of ['new', 'existing'] as const) test(`离线主用由备用代�
     requestTakeover: async (handle, prompt) => { assert.equal(handle, projectSession.handle); requests.push(prompt) },
     launchMain: async (workspace, agent, prompt) => {
       assert.equal(workspace, projectSession.workspace); assert.equal(agent, projectSession.agent)
-      requests.push(prompt)
+      assert.match(prompt, /等待 AgentBoat/)
       return projectSession.handle
     },
     send: async (run, d) => { notices.push({ run, recipient: owner(run), id: d.id, body: d.body }); return {} }
@@ -229,7 +229,7 @@ test('project roles and new leads use the current workspace catalog and Orca lau
   let installed = ['claude', 'codex', 'antigravity', 'qoder']
   const freshFlags: boolean[] = []
   const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
-    projects: async () => [ref], launchMain: fakeCli.launchMain.bind(fakeCli),
+    projects: async () => [ref], requestTakeover: async () => {}, launchMain: fakeCli.launchMain.bind(fakeCli),
     installedAgents: async (workspace, fresh) => { assert.equal(workspace, projectWorkspaceId); freshFlags.push(fresh === true); return installed.map(id => ({ id, name: id, default: id === 'qoder' })) },
     targets: async () => ({ sessions: [], workspaces: [{ workspace: projectWorkspaceId, name: '本项目', path: ref.path }] })
   }) } }, { host })
@@ -254,7 +254,7 @@ test('project roles and new leads use the current workspace catalog and Orca lau
       assert.equal(flag('effort'), undefined)
       assert.equal(flag('surface'), undefined)
       assert.equal(flag('worktree'), projectWorkspaceId)
-      assert.ok(flag('prompt')?.endsWith(roleReminder.project))
+      assert.match(flag('prompt')!, /等待 AgentBoat/)
       await assert.rejects(() => launch(choice), /已发起/)
       await worker.request('project.lead', { projectId: ref.id, revision: result.binding.revision, mode: 'cancel' })
     }
@@ -354,7 +354,7 @@ for (const mode of ['existing', 'new'] as const) test(`main takeover ${mode}: ta
       identify: async (handle, run) => { if (handle !== session.handle || run !== 'run_next') throw Error('not own Run'); return session },
       targets: async () => ({ sessions: [session], workspaces: [{ workspace: session.workspace, name: session.workspaceName, path: session.path }] }),
       requestTakeover: async (handle, prompt) => { assert.equal(handle, session.handle); prompts.push(prompt) },
-      launchMain: async (workspace, agent, prompt) => { assert.equal(workspace, session.workspace); assert.equal(agent, 'claude'); launched++; prompts.push(prompt); return session.handle },
+      launchMain: async (workspace, agent, prompt) => { assert.equal(workspace, session.workspace); assert.equal(agent, 'claude'); launched++; assert.match(prompt, /等待 AgentBoat/); return session.handle },
       send: async (run, d) => { sends.push({ run, subject: d.subject, body: d.body }); return {} }
     }, { sync: async () => {}, stop() {}, state: () => ({ state: 'off', message: '' }), send: async () => 'test' })
   } }, { host })
@@ -368,8 +368,8 @@ for (const mode of ['existing', 'new'] as const) test(`main takeover ${mode}: ta
     assert.equal(switching.runId, 'run_old'); assert.equal(switching.takeover?.state, 'waiting')
     assert.equal(launched, mode === 'new' ? 1 : 0)
     const token = tokenFrom(prompts[0]); assert.equal(JSON.stringify(host.data().storage).includes(token), false)
-    const script = JSON.parse(/接管脚本绝对路径：([^\n]+)/.exec(prompts[0])![1])
-    assert.ok(path.isAbsolute(script)); assert.ok(existsSync(script)); assert.ok(prompts[0].includes('main-bind --check'))
+    const script = JSON.parse(/node (".*?") main-bind/.exec(prompts[0])![1])
+    assert.ok(path.isAbsolute(script)); assert.ok(existsSync(script)); assert.match(prompts[0], /main-bind --auto/); assert.ok(!/--check|main-read/.test(prompts[0]))
     assert.ok(prompts[0].endsWith(roleReminder.workspace))
     assert.match(prompts[0], /先读 \$agentboat-workspace.*client\.mjs message.*项目主会话组织执行/)
     const skill = readFileSync(path.resolve(path.dirname(script), '../../workspace/skill/agentboat-workspace/SKILL.md'), 'utf8')
@@ -530,4 +530,97 @@ test('runtime target parser uses exact chat session and terminal pane; unknown l
     assert.equal(session.state, 'working')
     assert.equal(Object.hasOwn(session, 'stateStartedAt'), time === 0)
   }
+})
+
+test('Orca 创建 Run 校验归属，关闭终端失败不阻断解绑', async () => {
+  const runtime = new OrcaRuntime(async () => 'no-process')
+  const calls: string[][] = []
+  let run = { id: 'run_ok-1', coordinator_handle: 'term' }
+  ;(runtime as any).call = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'terminal') throw Error('already closed')
+    return { run }
+  }
+  assert.equal(await runtime.createRun('目标', 'term'), run.id)
+  assert.deepEqual(calls[0], ['orchestration', 'run-create', '--objective', '目标', '--from', 'term'])
+  await assert.rejects(() => runtime.createRun('目标', 'other'), /目标会话/)
+  run = { ...run, id: 'run_invalid id' }
+  await assert.rejects(() => runtime.createRun('目标', 'term'), /有效 Run/)
+  assert.equal((await runtime.closeTerminal(session.handle)).closed, false)
+  assert.equal(calls.length, 3)
+  assert.ok((await runtime.closeTerminal('term')).warning)
+  assert.deepEqual(calls.at(-1), ['terminal', 'close', '--terminal', 'term'])
+})
+
+test('工作间直绑后仅当前协调者能管理项目，重开与解绑清除旧备用控制和告警', async () => {
+  const p = fresh(projectRef), other = fresh(refs[1])
+  const occupied = { ...projectSession, handle: 'occupied' }, existing = { ...projectSession, handle: 'terminal-existing' }
+  other.mainAgentHandle = occupied.handle; other.runId = 'run_other'
+  const host = mockHost({ storage: { 'project:p1': p as any, 'project:p2': other as any }, results: {
+    'workspace.list': { workspaces: [testWorkspace], truncated: false }, 'agents.list': { agents: [] }
+  } })
+  const notices: string[] = [], closed: string[] = []
+  let c!: ReturnType<typeof createCoordinator>, owner = session.handle, runs = 0
+  const worker = await mountWorker({ default: api => { c = createCoordinator(api, {
+    projects: async () => [projectRef, other.ref],
+    targets: async () => ({ sessions: [session, existing, occupied, { ...existing, handle: 'offline', online: 'offline' }],
+      workspaces: [{ workspace: projectWorkspaceId, name: '本项目', path: projectRef.path }] }),
+    runBinding: async () => ({ owner, generation: 1 }),
+    createRun: async () => 'run_' + ++runs,
+    launchMain: async (workspace, agent, prompt) => {
+      assert.equal(workspace, projectWorkspaceId); assert.equal(agent, 'codex')
+      assert.ok(!prompt.includes('bind')); return 'terminal-new'
+    },
+    requestTakeover: async (handle, body) => {
+      notices.push(body)
+      if (handle === existing.handle) throw Error('mail failed')
+    },
+    closeTerminal: async handle => { closed.push(handle); throw Error('closed') }
+  }) } }, { host })
+  const identity = { caller: session.handle, runId: 'run_1' }, base = { ...identity, projectId: p.ref.id }
+  const create = { ...base, mode: 'new' as const, agent: 'codex', goal: '保留交接目标' }
+  const bind = { ...base, mode: 'existing' as const, handle: existing.handle, replace: true }
+  const seedBackup = () => c.store.mutate(p.ref.id, undefined, row => {
+    row.backup = { primary: 'old', handle: 'standby', agent: 'claude', phase: 'taking', cycle: 'old', since: 1,
+      problem: '主用和备用均停住', notified: ['bothStopped:old:p:offline:b:offline'] }
+    row.deliveries.push({ id: 'lead-notice:old', subject: '旧备用', body: '主用和备用均停住', state: 'pending' },
+      { id: 'lead-control:old', subject: '旧接管', body: '', state: 'pending', control: { cycle: 'old', action: 'take', handle: 'standby' } })
+    row.takeover = { id: 'old', target: projectSession, state: 'uncertain', tokenHash: 'old', expiresAt: new Date(Date.now() + 600000).toISOString() }
+  })
+  try {
+    const w = await worker.request('workspace.agent.switch', { mode: 'existing', revision: 0, handle: session.handle })
+    assert.equal(w.runId, identity.runId); assert.ok(w.boundAt); assert.equal(w.takeover, undefined)
+    assert.match(notices[0], /run_1.*overview --brief/)
+    assert.ok(!notices[0].includes('main-bind'))
+    await assert.rejects(() => worker.request('workspace.manageProjectLead', { ...create, caller: 'forged' }), /工作间/)
+    await assert.rejects(() => worker.request('workspace.manageProjectLead', { ...bind, runId: other.runId }), /工作间/)
+    await assert.rejects(() => worker.request('project.lead.unbind', { ...base, caller: 'forged' }), /工作间/)
+    await assert.rejects(() => worker.request('workspace.agent.unbind', identity), /--confirm/)
+    owner = 'other'
+    await assert.rejects(() => worker.request('workspace.agent.unbind', { ...identity, confirm: true }), /协调者/)
+    owner = session.handle
+    const created = await worker.request('workspace.manageProjectLead', create)
+    assert.equal(created.binding.runId, 'run_2'); assert.equal(created.binding.session?.handle, 'terminal-new')
+    assert.match(notices[1], /run_2.*read p1/); assert.match(notices[1], /保留交接目标/)
+    await assert.rejects(() => worker.request('workspace.manageProjectLead', create), /--replace/)
+    for (const handle of ['offline', session.handle, occupied.handle])
+      await assert.rejects(() => worker.request('workspace.manageProjectLead', { ...bind, handle }), /不可用|其他主会话/)
+    await seedBackup()
+    const switched = await worker.request('workspace.manageProjectLead', bind)
+    assert.equal(switched.binding.runId, 'run_3'); assert.ok(switched.warning)
+    assert.equal(switched.binding.backup, undefined); assert.equal(switched.binding.takeover, undefined)
+    assert.ok(!(await c.store.get(p.ref.id)).deliveries.some(d => d.id.startsWith('lead-')))
+    await seedBackup()
+    const removed = await worker.request('project.lead.unbind', { ...base, closeTerminal: true })
+    assert.equal(removed.binding.runId, ''); assert.ok(removed.warning)
+    assert.deepEqual(closed, [existing.handle])
+    const saved = await c.store.get(p.ref.id)
+    assert.ok(!saved.takeover && !saved.backup && !saved.mainAgentHandle && !saved.mainSession)
+    assert.ok(!saved.deliveries.some(d => d.id.startsWith('lead-')))
+    const before = await c.store.all()
+    const cleared = await worker.request('workspace.agent.unbind', { ...identity, confirm: true, closeTerminal: true })
+    assert.equal(cleared.runId, ''); assert.deepEqual(await c.store.all(), before)
+    assert.deepEqual(closed, [existing.handle])
+    await assert.rejects(() => worker.request('workspace.manageProjectLead', create), /工作间/)
+  } finally { c.stop(); await worker.deactivate() }
 })

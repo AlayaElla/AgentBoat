@@ -171,6 +171,10 @@ syncBuiltinESMExports();`);
       if (name === 'project.lead') {
         assert.equal(input.startOnly, true);
         assert.equal(input.workspace, s.ref.workspace);
+        if (s.direct) {
+          s.project.runId = 'run_direct'; s.project.revision++; set(s);
+          return { binding: { runId: s.project.runId, session: { handle: 'term_new' } }, leadAgents: defaultLeadAgents };
+        }
         if (s.bindOnLaunch) {
           s.project.runId = 'run_project'; s.project.revision++; set(s);
           return { binding: { runId: s.project.runId } };
@@ -203,6 +207,13 @@ syncBuiltinESMExports();`);
     workspace: (subcommand, payload) => command('workspace/workspace.mjs', subcommand, payload),
     installedWorkspace: (op, payload) => command(path.join(release, 'workspace/workspace.mjs'), op, payload) };
 }
+
+test('message returns the bound project session when launch binds the new Run directly', async t => {
+  const f = await fakeWorkspace(t);
+  f.set({ ...f.read(), direct: true });
+  assert.deepEqual((await f.message('direct')).autoLaunch, { status: 'bound', projectName: '现有项目', runId: 'run_direct',
+    handle: 'term_new', agent: 'antigravity', reused: false });
+});
 
 test('messages use native takeover state without a second launch journal', async t => {
   const f = await fakeWorkspace(t);

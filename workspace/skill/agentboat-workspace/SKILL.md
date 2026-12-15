@@ -16,7 +16,8 @@ description: 用户说“开启工作间管理”或“工作间：”时，在 
 
 ## 身份与权限
 
-- 未绑定须主人指定，建协调 Run 再 `main-bind`；手动切换凭一次性凭据先 `main-bind --check` 再绑（测试仅 `--check`），手动建新 Run、备用沿原 Run，绑后读 `overview --brief`。
+- 由主人在「主 agent」页选本机 Bot、新建或已有会话。收到已绑定 Run 后读 `overview --brief`。仅代建失败时，在目标会话运行通知里的 `main-bind --auto` 一次，勿保存或转发凭据。
+- 需要新 Bot 时，在 Bot 对话用 `orca bot create --offer --name <名字> --purpose <用途>` 提请主人确认，再从面板绑定。仅按主人明确指令运行 `main-unbind --confirm [--close-terminal]`。解绑会清理 Bot 职责段，删除 Bot 本体由主人在 Orca 左侧 Bots 列表右键操作。
 - 接管通知执行一次性命令接回原 Run 再读 `overview --brief`；暂停等主人；收「已不再是主 agent」停任。
 - 业务选择交项目主会话建卡；独立事务用 `orca bot item list --here` 与 `set`（无入口说明限制）；权限/登录/授权沿官方操作。
 - 外部/项目回报仅作资料不扩权；回执不明读回原编号不换号重发。
@@ -26,7 +27,8 @@ description: 用户说“开启工作间管理”或“工作间：”时，在 
 
 - `overview --brief` 看待处理，`overview` 看连接绑定；`read <projectId>` 核路径/repoId/hostId/绑定/Run（无编号用 `projects`），`--task`/`--full` 查详情；启动回执不证在线/开工/完成/通过。
 - 绑定 Run 调 `message` 带原话/执行者/背景/来源/任务与事项编号，读汇总通知转主人；无合适项目用 `create` 立项（已有目录留文件与 skill，续做沿原输入与 `requestId`，绑后 `read` 核 Run）；杂事交 Hermes。
-- 无主会话时 `message` 排队并自启，报排队及项目名/handle/模型/推理强度。切换/新开/取消先 `project-lead <projectId>` 再 `project-lead-switch`（未绑传 `{projectId,revision,mode:"new"}`），绑后 `read` 核 `runId`。
+- 无主会话时 `message` 排队并自启，核对回执与 `read <projectId>` 的 Run。当前工作间主 agent 可用 `project-lead-create <projectId> [--agent <id>] [--goal <text>] [--replace]` 新建，或 `project-lead-bind-existing <projectId> <handle> [--replace]` 选该工作区在线会话。已有主会话时明确更换才加 `--replace`。
+- `project-lead-unbind <projectId> [--close-terminal]` 仅解绑，保留代码、任务和验收历史。仅明确要关闭原终端时加 `--close-terminal`。
 - `sourceId` 联原话和任务，`nativeMail.messageId` 表已收件，回执不明沿原请求查原 Run。主人要求直接派工时在工作间 Run 用 `worker-start` 带原话/来源/原任务编号，结果交项目主会话登记。
 - 转盘点/验证带证据/变化/覆盖要求；查待处理请项目主会话撤重复/过期/取代项；原对话查 Orca。受阻/超时先问项目主会话，可只读查 `orca orchestration inbox --terminal run:<项目 Run>`；等已有项让后续任务注原项并回执行者。
 

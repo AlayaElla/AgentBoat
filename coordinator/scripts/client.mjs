@@ -3,7 +3,7 @@ import { installedRequest } from './cli-bridge.mjs';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const [operation, argument, flag, taskId, extra] = process.argv.slice(2);
 const sourceList = operation === 'owner-messages';
@@ -20,9 +20,15 @@ if (operation === 'overview' && (argument && !brief || flag)) throw new Error('�
 if (operation === 'read' && (!argument || argument.startsWith('--') || readOptions.task === '' || readOptions.source === '' || (readOptions.task && readOptions.source)))
   throw new Error('用法：node client.mjs read <projectId> [--task <taskId> | --source <sourceId>] [--full]');
 const leadBind = operation === 'project-lead-bind', leadSwitch = operation === 'project-lead-switch';
+const manage = {
+  'project-lead-create': 'workspace.manageProjectLead', 'project-lead-bind-existing': 'workspace.manageProjectLead',
+  'project-lead-unbind': 'project.lead.unbind', 'main-unbind': 'workspace.agent.unbind'
+};
+const managing = Object.hasOwn(manage, operation);
+const automatic = (leadBind || operation === 'main-bind') && argument === '--auto';
 const leadActions = ['lead-take', 'lead-ready', 'lead-handoff', 'lead-resume'];
 const leadAction = leadActions.includes(operation);
-const allowed = [...leadActions, 'projects', 'overview', 'main-read', 'main-bind', 'project-lead', 'project-lead-switch', 'project-lead-bind', 'message', 'read', 'bind', 'submit', 'feedback', 'feedback-file', 'reply-decision', 'owner-messages', 'worker-feedback', 'feishu-reply', 'links-read', 'links-refresh', 'links-invite', 'links-cancel-invite', 'links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send', 'hide', 'restore', 'delete', 'main-targets', 'connections', 'connection-read', 'connection-check', 'connection-send', 'connection-reply'];
+const allowed = [...Object.keys(manage), ...leadActions, 'projects', 'overview', 'main-read', 'main-bind', 'project-lead', 'project-lead-switch', 'project-lead-bind', 'message', 'read', 'bind', 'submit', 'feedback', 'feedback-file', 'reply-decision', 'owner-messages', 'worker-feedback', 'feishu-reply', 'links-read', 'links-refresh', 'links-invite', 'links-cancel-invite', 'links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send', 'hide', 'restore', 'delete', 'main-targets', 'connections', 'connection-read', 'connection-check', 'connection-send', 'connection-reply'];
 if (!allowed.includes(operation)) throw new Error('用法：node client.mjs projects|overview|main-read|main-targets|connections | connection-read|connection-check <名字> | main-bind|project-lead-switch|project-lead-bind|connection-send|connection-reply|links-send < stdin | read|project-lead <projectId> | bind|submit|message|feedback|feishu-reply|hide|restore|delete <input.json>');
 const caller = currentCaller();
 const profileEnv = release ? { ...process.env, ORCA_USER_DATA_PATH: activeUserDataPath() } : process.env;
@@ -32,7 +38,37 @@ function readInput(file) {
   const raw = readFileSync(file, 'utf8');
   return JSON.parse(raw.replace(/^\uFEFF/, ''));
 }
-const input = leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
+function managementInput() {
+  const main = operation === 'main-unbind', unbind = operation.endsWith('-unbind'), existing = operation.endsWith('-existing');
+  const bool = { type: 'boolean' }, string = { type: 'string' };
+  const { positionals, values } = parseArgs({ args: process.argv.slice(3), allowPositionals: true,
+    options: unbind ? { 'close-terminal': bool, ...(main && { confirm: bool }) }
+      : { replace: bool, ...(!existing && { agent: string, goal: string }) } });
+  if (main && !values.confirm) throw new Error('解绑工作间主 agent 需要 --confirm');
+  if (positionals.length !== (main ? 0 : existing ? 2 : 1) || positionals.some(v => !v.trim())) throw new Error('请核对项目编号和会话参数');
+  if (!caller) throw new Error('请在已绑定的工作间主 agent 会话中执行');
+  const current = currentRun();
+  if (!current.ok || !current.result?.run?.id) throw new Error('当前会话没有协调 Run');
+  return { caller, runId: current.result.run.id, ...(!main && { projectId: positionals[0] }),
+    ...(unbind ? { closeTerminal: !!values['close-terminal'], ...(main && { confirm: true }) }
+      : { mode: existing ? 'existing' : 'new', handle: positionals[1], agent: values.agent, goal: values.goal, replace: !!values.replace }) };
+}
+async function autoBinding() {
+  const token = leadBind ? taskId : flag;
+  if (!caller || !/^[\w-]{43}$/.test(token ?? '') || process.argv.length !== (leadBind ? 6 : 5))
+    throw new Error('请在目标会话中执行完整的接管命令');
+  const reply = await installedRequest(leadBind ? 'project.lead' : 'workspace.agent', leadBind ? { projectId: flag } : { operation: 'read' });
+  const view = reply.result?.result, binding = leadBind ? view?.binding : view;
+  if (!reply.ok || binding?.takeover?.target.handle !== caller || binding.takeover.state === 'expired') throw new Error('接管目标已变化，请核对绑定');
+  const created = JSON.parse(execFileSync(executable, ['orchestration', 'run-create', '--objective',
+    leadBind ? `管理 AgentBoat 项目 ${flag}` : '管理 AgentBoat 工作间', '--environment', 'local', '--json', '--full'],
+    { encoding: 'utf8', windowsHide: true, env: profileEnv, timeout: 25000, maxBuffer: 1024 * 1024 }));
+  const run = created.result?.run;
+  if (!created.ok || !/^run_[\w-]+$/.test(run?.id ?? '') || run.coordinator_handle != null && run.coordinator_handle !== caller)
+    throw new Error('无法为当前会话创建协调 Run');
+  return { operation: 'bind', ...(leadBind && { projectId: flag }), token, runId: run.id, revision: binding.revision, requestId: randomUUID() };
+}
+const input = managing ? managementInput() : automatic ? await autoBinding() : leadAction ? { runId: argument, action: operation.slice(5), caller, token: flag, ...(taskId ? { note: taskId } : {}) } : operation === 'connections' ? { operation: 'read' } : operation.startsWith('connection-') ? { ...(['connection-read','connection-check'].includes(operation) ? { name: argument } : readInput(0)), operation: operation.slice(11) } : operation.startsWith('links-') ? { ...(['links-join', 'links-configure', 'links-rename', 'links-share', 'links-relate', 'links-revoke', 'links-send'].includes(operation) ? readInput(0) : {}), operation: operation.slice(6) } : ['projects', 'overview'].includes(operation) ? null : operation === 'main-read' ? { operation: 'read' } : operation === 'read'
   ? { projectId: argument, taskId: readOptions.task, ...(readOptions.source && { sourceId: readOptions.source }), full: !!readOptions.full }
   : replyDecision ? { projectId: argument, taskId: flag, decisionId: taskId }
   : feedbackFile ? { projectId: argument, taskId: flag, itemId: taskId, itemRevision: Number(extra), attachmentId: process.argv[7], ...(decisionFile && { kind: 'decision' }) }
@@ -41,7 +77,7 @@ const input = leadAction ? { runId: argument, action: operation.slice(5), caller
   : { ...readInput(operation === 'main-bind' || leadBind || leadSwitch ? 0 : argument), ...(['message', 'feedback', 'worker-feedback', 'feishu-reply', 'project-lead-switch'].includes(operation) ? {} : { operation: operation === 'main-bind' || leadBind ? 'bind' : operation }) };
 if (leadSwitch && !['existing', 'new', 'promote', 'cancel'].includes(input.mode)) throw new Error('请选择 existing、new、promote 或 cancel');
 if (operation === 'main-bind' || leadBind || leadSwitch) {
-  if (argument && (operation !== 'main-bind' || argument !== '--check')) throw new Error('请从标准输入传入绑定或切换请求');
+  if (!automatic && argument && (operation !== 'main-bind' || argument !== '--check')) throw new Error('请从标准输入传入绑定或切换请求');
   if (!caller) throw new Error('请在对应的 Orca 会话中调用该命令');
   // Chat identity is only declarable in the session's own process; never pass --from here.
   let current;
@@ -49,6 +85,7 @@ if (operation === 'main-bind' || leadBind || leadSwitch) {
     current = currentRun();
   } catch { throw new Error('无法读取当前会话的 Run；请在目标 Orca 会话重试 run-current，勿填写其他会话身份'); }
   if (!current.ok || !current.result?.run?.id) throw new Error('当前会话没有协调 Run；请先在本会话运行 orca orchestration run-create');
+  if (automatic && current.result.run.id !== input.runId) throw new Error('当前会话的协调 Run 已变化');
   if (leadSwitch) input.runId = current.result.run.id;
   else { input.currentRunId = current.result.run.id; input.caller = caller; }
   if (leadBind && !input.token) throw new Error('接管项目主会话需要本次接管凭据');
@@ -78,6 +115,7 @@ if (ownerFeedback || ownerRelay || workerQuestion || feedbackFile || operation =
 }
 if (leadAction && (!caller || !argument || !flag || extra || (operation === 'lead-handoff') !== !!taskId)) throw new Error('请在收到通知的 Orca 会话中执行原命令，交接说明用引号括起');
 const handlers = {
+  ...manage,
   projects: 'projects.list', overview: brief ? 'workspace.overview.brief' : 'workspace.overview',
   read: 'project.agent.read', submit: 'project.agent.submit', bind: 'project.bind', 'project-lead-bind': 'project.bind',
   'project-lead': 'project.lead', 'project-lead-switch': 'workspace.projectLead',

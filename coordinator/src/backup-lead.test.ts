@@ -327,7 +327,7 @@ test('终端漏报或写前复核时活性变为未知，仍保留代管和原 R
 
     env.inventory = () => missing
     const switched = await change('existing')
-    const token = /一次性接管凭据：([^\n]+)/.exec(env.controls[0].prompt)![1]
+    const token = /--auto (?:\S+ )?([\w-]+)/.exec(env.controls[0].prompt)![1]
     let reads = 0
     // The recipient stays visible for identify, then the original terminal reappears during binding.
     env.inventory = () => reads++ < 2 ? missing : anonymous
@@ -626,7 +626,7 @@ test('无任务的超时投递保留旧 Run 回执，换 Run 后不触发探活'
     const next = { ...primary, handle: 'orca_session_id:next' }
     env.sessions.push(next)
     const switched = await worker.request('project.lead', { projectId: p.ref.id, mode: 'existing', revision: old.revision, handle: next.handle })
-    const token = /一次性接管凭据：([^\n]+)/.exec(env.controls[0].prompt)![1]
+    const token = /--auto (?:\S+ )?([\w-]+)/.exec(env.controls[0].prompt)![1]
     env.owner = next.handle; env.launchHandle = 'orca_session_id:next_backup'
     await worker.request('project.bind', { projectId: p.ref.id, operation: 'bind', revision: switched.binding.revision,
       requestId: 'switch-run', runId: 'run_next', currentRunId: 'run_next', caller: next.handle, token })

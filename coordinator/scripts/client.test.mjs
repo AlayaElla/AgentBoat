@@ -66,6 +66,19 @@ syncBuiltinESMExports();`);
     const bindInput = { projectId:'p1', revision:3, requestId:'project-bind', runId:'run_self', token:'test-only' };
     assert.deepEqual(projectLead('project-lead-bind', bindInput), { ok:true, handler:'project.bind', input:{
       ...bindInput, operation:'bind', caller:'orca_session_id:project-chat', currentRunId:'run_self' } });
+    const manage = (...args) => JSON.parse(execFileSync(process.execPath,
+      ['--import', pathToFileURL(fixture).href, clientScript, ...args], { encoding:'utf8', windowsHide:true, stdio:['pipe','pipe','pipe'],
+        env:{ ...process.env, ORCA_AGENT_SESSION_ID:'project-chat' } }));
+    const owner = { caller:'orca_session_id:project-chat', runId:'run_self' };
+    assert.deepEqual(manage('project-lead-create', 'p1', '--agent', 'codex', '--goal', '完成项目', '--replace'),
+      { ok:true, handler:'workspace.manageProjectLead', input:{ ...owner, projectId:'p1', mode:'new', agent:'codex', goal:'完成项目', replace:true } });
+    assert.deepEqual(manage('project-lead-bind-existing', 'p1', 'term'),
+      { ok:true, handler:'workspace.manageProjectLead', input:{ ...owner, projectId:'p1', mode:'existing', handle:'term', replace:false } });
+    assert.deepEqual(manage('project-lead-unbind', 'p1', '--close-terminal'),
+      { ok:true, handler:'project.lead.unbind', input:{ ...owner, projectId:'p1', closeTerminal:true } });
+    assert.throws(() => manage('main-unbind'), /--confirm/);
+    assert.deepEqual(manage('main-unbind', '--confirm'),
+      { ok:true, handler:'workspace.agent.unbind', input:{ ...owner, confirm:true, closeTerminal:false } });
     const attachmentId = '24778cb9-0028-4bbd-b12a-90dce6316d51';
     const locate = (...args) => JSON.parse(execFileSync(process.execPath,
       ['--import', pathToFileURL(fixture).href, clientScript, 'feedback-file', 'p1', 'task-1', 'page-check', '2', attachmentId, ...args],
@@ -468,4 +481,40 @@ return {ok:true,id:'receipt',result:{pluginKey:'alayaella.agentboat',name,result
     assert.throws(() => call('rejected', 'message', file), /未知的 AgentBoat 请求/);
     assert.equal(JSON.parse(readFileSync(log)).length, 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('兜底命令在目标会话自动建 Run、读取一次绑定并回传，无需手工输入身份', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'agentboat-auto-'));
+  const fixture = path.join(dir, 'orca-fixture.mjs');
+  writeFixture(fixture, `import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+let created = 0, reads = 0;
+cp.execFileSync = (_, args) => {
+  if (args.includes('--from')) throw Error('cannot declare chat');
+  if (args[1] === 'run-create') created++;
+  else if (args[1] !== 'run-current') throw Error('unexpected operation');
+  return JSON.stringify({ok:true,result:{run:{id:'run_auto'}}});
+};
+const reply = (name, input) => {
+  if (input.operation === 'bind') return {ok:true, created, reads, name, input};
+  reads++;
+  const binding = { revision:7, takeover:{target:{handle:'orca_session_id:self'}} };
+  return {ok:true,result:{result:name === 'project.lead' ? {binding} : binding}};
+};
+syncBuiltinESMExports();`);
+  try {
+    for (const project of [true, false]) {
+      const token = 'A'.repeat(43);
+      const args = project ? ['project-lead-bind', '--auto', 'p1', token] : ['main-bind', '--auto', token];
+      const { created, reads, name, input } = JSON.parse(execFileSync(process.execPath,
+        ['--import', pathToFileURL(fixture).href, clientScript, ...args],
+        { encoding:'utf8', windowsHide:true, env:{ ...process.env, ORCA_AGENT_SESSION_ID:'self' } }));
+      assert.equal(created, 1); assert.equal(reads, 1);
+      assert.equal(name, project ? 'project.bind' : 'workspace.agent');
+      assert.equal(input.projectId, project ? 'p1' : undefined);
+      assert.equal(input.revision, 7); assert.equal(input.token, token);
+      assert.equal(input.runId, 'run_auto'); assert.equal(input.currentRunId, 'run_auto');
+      assert.equal(input.caller, 'orca_session_id:self'); assert.ok(input.requestId);
+    }
+  } finally { rmSync(dir, { recursive:true, force:true, maxRetries:3 }); }
 });

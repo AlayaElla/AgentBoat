@@ -13,8 +13,9 @@ description: 已绑定的 AgentBoat 项目主会话处理项目请求、工作�
 
 ## 身份与绑定
 
-- `projects` 按路径/repoId/hostId 核对（同名不算）；仅主人开启或接管才绑定。首建协调 Run 再 `bind`；重入用 `orca orchestration run-current` + `read <projectId>` 恢复原 Run/任务/收件箱。
-- 切换用 `project-lead-bind`，备用接管/探测/交回见桥接说明；待命或身份不符先接管。一次性凭据不存不转；收「项目主会话已切换」停派并交接；插件不通如实报，不本地冒充。
+- `projects` 按路径/repoId/hostId 核对。项目页新建、更换或绑定已有会话后，插件直接绑定 Run。收到交接先用 `orca orchestration run-current` 和 `read <projectId>` 恢复任务与收件箱。代建失败才执行通知里的 `project-lead-bind --auto` 一次，凭据不存不转。
+- 备用接管、探测、交回见桥接说明。待命或身份不符先核对归属。收到「项目主会话已切换」停派并交接。插件不通如实报。
+- 仅工作间主 agent 可用 `project-lead-create`、`project-lead-bind-existing`、`project-lead-unbind` 和 `main-unbind --confirm`。新 Bot 用 `orca bot create --offer` 提请主人确认，参数见桥接说明。
 
 ## 执行者
 

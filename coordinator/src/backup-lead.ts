@@ -83,6 +83,11 @@ function control(r: Binding, action: LeadAction, body: string) {
     control: { action, cycle: b.cycle, handle: action === 'ready' || action === 'resume' ? b.primary : b.handle! }, targetRunId: r.runId, state: 'pending' })
 }
 
+export function clearProjectBackup(project: Project) {
+  delete project.backup
+  project.deliveries = project.deliveries.filter(d => !d.control && !d.id.startsWith('lead-notice:'))
+}
+
 export class BackupLeads {
   private routes: ContactRoutes = {}
   private inventoryUnavailable = false

@@ -1,6 +1,10 @@
 .artifact-preview{width:min(52rem,94vw);max-height:90vh;overflow:auto;padding:1rem;background:var(--s-card);color:var(--orca-foreground);border:0;border-radius:var(--r-lg);box-shadow:var(--shadow-sm)}
 .artifact-preview::backdrop{background:#0006}
-.artifact-preview h2{display:inline;margin-right:1rem;overflow-wrap:anywhere}
+.artifact-preview>header{display:flex;align-items:center;flex-wrap:wrap;position:sticky;top:-1rem;padding:.5rem 0;background:var(--s-card);z-index:1}
+.artifact-preview>header h2{flex:1 1 10rem;margin:0;overflow-wrap:anywhere}
+.artifact-preview .md{max-width:44rem;margin:1rem auto;font-size:16px;line-height:1.75;overflow-wrap:anywhere}
+.artifact-preview .md h1{font-size:1.5em}
+.artifact-preview .md h2{font-size:1.25em}
 .artifact-preview img,.artifact-preview canvas{display:block;max-width:100%;max-height:72vh;width:auto;height:auto;object-fit:contain;margin:1rem auto}
 .artifact-preview pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .artifact-preview button{margin:.25rem;padding:.35rem .7rem;color:inherit;background:var(--fill);border:0;border-radius:var(--r-md);cursor:pointer}
@@ -375,7 +379,11 @@ html.dark .tabs>.ind{background:color-mix(in oklab,var(--orca-input) 60%,transpa
 .sheet{display:flex;flex-direction:column;margin:0;padding:10px 12px 12px;gap:8px}
 /* 提交条的底和朝上的阴影画在外面那一层上：里面那层收起时要裁掉内容，阴影画在里面会被一起裁掉 */
 .dock>.xp{background:var(--orca-popover);color:var(--orca-popover-foreground)}
-.dock>.xp.open{box-shadow:var(--shadow-sm)}
+.dock>.xp.open{background:color-mix(in oklab,var(--orca-foreground) 6%,var(--orca-background));box-shadow:inset 0 1px 0 color-mix(in oklab,var(--orca-foreground) 12%,transparent),0 -5px 14px rgb(0 0 0 / 8%)}
+html.dark .dock>.xp.open{background:color-mix(in oklab,var(--orca-foreground) 11%,var(--orca-background));box-shadow:inset 0 1px 0 rgb(255 255 255 / 14%),0 -5px 14px rgb(0 0 0 / 28%)}
+.lead-picker .btn,.unbind .btn,.project-lead .btn{border:0;box-shadow:none;font-size:14px}
+.lead-picker>.sec-card{padding:0}
+.tabs[aria-label="切换方式"] .tab{padding:0 2px;font-size:14px}
 .tray-list{display:flex;flex-direction:column;gap:2px;max-height:200px;overflow-y:auto;scrollbar-width:thin}
 .tray-row{display:flex;align-items:center;gap:8px;min-height:28px;min-width:0;font-size:14px;line-height:20px}
 .toasts{position:absolute;left:12px;right:12px;bottom:100%;display:flex;justify-content:center;padding-bottom:8px;pointer-events:none}

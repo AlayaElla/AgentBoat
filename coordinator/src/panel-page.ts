@@ -3,9 +3,9 @@ import { el, keyed, row, section, sectionCard, agentLine, attentionCard, cardAct
   bodyText, renderMarkdown, emptyState, heading, toolbar, pageLayer, detailPane, previewFailure, createPanelUI } from './panel-ui'
 import type { ProjectArtifactRef } from './protocol'
 import { previewArtifact, previewImageUrl, previewableImageTypes, readArtifactBytes, type PreviewFileInfo } from './artifact-preview'
-import { artifactKind, artifactKindLabels } from './artifact-kind'
+import { artifactKind, artifactKindLabels, readableArtifact } from './artifact-kind'
 import { artifactTitle, latestTaskArtifacts } from './artifact-versions.mjs'
-import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, waitingForProjectLead, type InstalledAgent } from './model'
+import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, type InstalledAgent } from './model'
 import type { Acceptance, AgentSession, Artifact, MainTakeover, Overview, Project, ProjectLead, ProjectWorkspace, WorkspaceBinding } from './model'
 import type { ProjectLeadSwitch, SetupPreview, WorkspaceSwitchChoice } from './protocol'
 import type { FeedbackItem } from './store'
@@ -436,7 +436,7 @@ async function loadPage(f = active, taskReads?: Map<string, Promise<FeedbackTask
       taskRead, local && !taskRead ? req('project.read', { projectId: p.projectId }) : null,
       p.kind === 'connection' && p.id ? req('workspace.connections', { operation: 'read', connectionId: p.id, includeApprovalMode: false }) : null,
       p.kind === 'main' ? req('workspace.agent.targets', { workspace: f.form['工作区'] }) : null,
-      p.kind === 'project-settings' && p.projectId ? req('project.lead', { projectId: p.projectId }) : undefined
+      (p.kind === 'project-settings' || p.kind === 'project' && local && f.form.leadPicker) && p.projectId ? req('project.lead', { projectId: p.projectId }) : undefined
     ])
     if (request !== f.load) return
     if (local && overview && overview === all && !all.error) {
@@ -1113,7 +1113,16 @@ function organization() {
     el('div', { class: `org-in ${up.length || side.length ? 'l1' : ''} ${up.length ? 'up' : ''}` }, el('div', { class: `org-self ${side.length ? 'sib' : ''}` }, workspaceNode(), down.length ? el('div', { class: 'org-kids', role: 'group', 'aria-label': '下级' }, down.length > 8 ? el('div', { class: 'org-tools' }, input('找工作间', '', 'search', scheduleSearchRender, undefined, homeFrame.form)) : null, down.filter(p => !homeFrame.form['找工作间'] || p.name.includes(homeFrame.form['找工作间'])).map(p => workspaceNode(p))) : null), side.length ? el('div', { class: 'org-side', role: 'group', 'aria-label': '平级' }, side.map(p => workspaceNode(p))) : null), free.length ? el('div', { class: 'org-free', role: 'group', 'aria-label': '还没标关系' }, free.map(p => workspaceNode(p))) : null))
 }
 function openArtifact(projectId: string, taskId: string, artifact: Artifact) {
-  if (isRemote(projectId) && !artifact.url && artifactKind(artifact) === 'pdf') return previewSharedArtifact(projectId, taskId, artifact)
+  const sharedFile = isRemote(projectId) && !artifact.url
+  const inline = sharedFile ? !['web', 'video'].includes(artifact.kind ?? '')
+    : !/^https?:/i.test(artifact.url) && readableArtifact(artifact.url)
+  if (!inline || artifact.expired) return launchArtifact(projectId, taskId, artifact)
+  const { ref, getFile, read } = previewTransport({ kind: 'artifact', projectId, taskId, artifact }, true)
+  return previewArtifact(artifactTitle(artifact), ref, getFile, read, {
+    reader: true, openAction: { label: '外部打开', run: () => launchArtifact(projectId, taskId, artifact) }
+  })
+}
+function launchArtifact(projectId: string, taskId: string, artifact: Artifact) {
   return act(async () => {
     try {
       const [connectionId, sourceProject] = isRemote(projectId) ? JSON.parse(projectId) : [undefined, projectId]
@@ -1121,7 +1130,7 @@ function openArtifact(projectId: string, taskId: string, artifact: Artifact) {
         throw Error('Orca 未打开文件')
       }
     } catch (e) {
-      toastAction = { label: '重试', run: () => openArtifact(projectId, taskId, artifact) }
+      toastAction = { label: '重试', run: () => launchArtifact(projectId, taskId, artifact) }
       throw Error(`打不开「${artifact.label}」：${e instanceof Error ? e.message : '请在 Orca 桌面应用中重试'}`)
     }
   }, false)
@@ -1329,9 +1338,9 @@ function isInlineImageArtifact(projectId: string, ar: Artifact): boolean {
   const trimmed = ar.url.trim()
   return !!trimmed && (!/\.\w+$/.test(trimmed) || inlineImageExt.test(trimmed))
 }
-function inlineImageTransport(spec: InlineImageSpec) {
+function previewTransport(spec: InlineImageSpec, reader = false) {
   const { projectId, taskId } = spec
-  const openAction = spec.kind === 'artifact' ? { label: '打开成果', run: () => { void openArtifact(projectId, taskId, spec.artifact) } } : undefined
+  const openAction = spec.kind === 'artifact' ? { label: '打开成果', run: () => { void launchArtifact(projectId, taskId, spec.artifact) } } : undefined
   if (isRemote(projectId)) {
     const [peerId, sourceProject] = JSON.parse(projectId) as [string, string]
     const artifactId = spec.kind === 'artifact' ? spec.artifact.id : summaryImageArtifactId(spec.itemKind, spec.itemId)
@@ -1352,7 +1361,7 @@ function inlineImageTransport(spec: InlineImageSpec) {
       read: (key: string, offset: number) => req('project.summaryImagePreview', { ...ref, key, offset }) as Promise<string>
     }
   }
-  const ref = { projectId, taskId, artifactId: spec.artifact.id }
+  const ref = { projectId, taskId, artifactId: spec.artifact.id, ...(reader && { reader }) }
   return {
     peerId: undefined, ref: undefined, openAction,
     oversizeMessage: '图片超过 10 MiB，请点击打开查看',
@@ -1392,7 +1401,7 @@ function loadInlineImage(cacheKey: string, retry = false): Promise<void> {
     inlineImageBytes = Math.max(0, inlineImageBytes - (existing.size ?? 0))
   }
   const entry: InlineImageEntry = { status: 'loading' }
-  const { peerId, getFile, read, oversizeMessage } = inlineImageTransport(spec)
+  const { peerId, getFile, read, oversizeMessage } = previewTransport(spec)
   const work = async () => {
     try {
       const fetchTask = () => fetchInlineImageBytes(getFile, read, oversizeMessage)
@@ -1449,7 +1458,7 @@ function previewInlineImage(cacheKey: string, label: string, fallbackSpec?: Inli
   if (document.querySelector('dialog.artifact-preview[open]')) return
   const spec = fallbackSpec ?? inlineImageSpecs.get(cacheKey)
   if (!spec) return
-  const { ref, getFile, read, openAction } = inlineImageTransport(spec)
+  const { ref, getFile, read, openAction } = previewTransport(spec)
   const cached = cachedPreviewOf(cacheKey)
   const currentEntry = inlineImages.get(cacheKey)
   const pending = !cached && currentEntry?.status === 'loading' && currentEntry.promise
@@ -1548,7 +1557,7 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
       return el('div', { class: 'artifact-thumb is-error', 'data-key': ar.id },
         previewFailure('artifact-thumb-fallback', `${title} · ${entry.error || '预览加载失败'}`,
           button('重试预览', () => { void loadInlineImage(cacheKey, true) }, 'sm'),
-          button('打开成果', () => openArtifact(projectId, t.id, ar), 'sm')))
+          button('打开成果', () => launchArtifact(projectId, t.id, ar), 'sm')))
     }
     const media = entry?.status === 'ready' && entry.url
       ? el('img', {
@@ -2251,15 +2260,26 @@ function projectPage() {
       ]) : null,
       records.length ? fold(active.key + '-records', '反馈', () => records) : null]
   }
-  const manage = (sectionName: '在线会话' | '新会话') => async () => {
-    await go({ kind: 'project-settings', projectId: p.ref.id })
-    const target = root.querySelector<HTMLElement>(`.layer:not([inert]) section[aria-label="${sectionName}"]`)
-    target?.scrollIntoView({ block: 'nearest' })
-    target?.querySelector<HTMLElement>('select, button:not(:disabled)')?.focus({ preventScroll: true })
-  }
-  const unboundActions = () => row(button('新建主会话', manage('新会话'), 'primary sm', !!reason, reason),
-    button('绑定已有会话', manage('在线会话'), 'sm', !!reason, reason))
-  const waiting = waitingProjectCard(p.ref.id, projectLead)
+  const id = p.ref.id, w = projectLead ?? { runId: p.runId, revision: p.revision }
+  const choose = (choice: ProjectSwitchChoice) => chooseProjectLead(id, p.revision, choice)
+  const sending = w.takeover?.state === 'sending'
+  const picker = (mode: 'existing' | 'new') => act(async () => {
+    form.leadPicker = form.leadPicker === mode ? '' : mode
+    delete form.unbindRun
+    if (form.leadPicker) await loadPage()
+  }, false)
+  const data = projectLeadPanel
+  const launch = button(p.runId || w.takeover && w.takeover.state !== 'expired' && Date.parse(w.takeover.expiresAt) > Date.now() ? '重开主会话' : '新建主会话', () => choose({ mode: 'new' }), 'primary sm', !!reason || sending, reason)
+  const change = button('换代理或模型', () => picker('new'), 'sm', !!reason || sending, reason)
+  const existing = button('绑定已有会话', () => picker('existing'), 'sm', !!reason || sending, reason)
+  const agents = data?.availableAgents
+  const chooser = !form.leadPicker ? null : !data ? detailReadState('会话') : form.leadPicker === 'existing'
+    ? leadChoices(w, data.sessions, choose, true)
+    : sectionCard('新会话', null, agents?.length ? [
+        agentSelect(agents, '新会话代理', data.leadAgents.primary.agent),
+        input('模型（可选）', '', 'text', undefined, '留空使用默认模型'),
+        button('创建并绑定', () => choose({ mode: 'new', agent: form['新会话代理'], model: form['模型（可选）']?.trim() || undefined }), 'primary', !form['新会话代理'] || sending)
+      ] : callout(data.workspaceError || catalogIssue(agents)))
   const openMain = button('打开会话', () => act(async () => {
     notice = ''
     try {
@@ -2267,9 +2287,10 @@ function projectPage() {
       notice = result.multipleConversations ? '已打开项目所在的工作区；如果有多个对话，点一下主会话的标签' : '已打开项目所在的工作区'
     } catch (e) { await loadPage(); throw e }
   }), 'sm', !!reason, reason)
-  return [waiting ?? projectLeadRow('主会话', projectLead?.session?.online === 'online' ? 'ok' : '', p.runId ? leadDescription(projectLead, '主会话') : undefined,
-      p.runId ? openMain : unboundActions()),
-    waiting ? null : pendingLead(projectLead?.takeover), reason ? callout(reason) : null,
+  return [projectLeadRow('主会话', w.session?.online === 'online' ? 'ok' : '', p.runId ? leadDescription(w, '主会话') : undefined,
+      row(p.runId ? openMain : null, launch, existing, change, p.runId ? unbindButton(w, true) : null)),
+    confirmUnbind(w, id), pendingLead(w.takeover, () => choose({ mode: 'cancel' })), chooser,
+    reason ? callout(reason) : null,
     !live.ok ? bodyText(agentStatusText()) : null,
     projectTabs(p.ref.id, {
       inbox: { count: projectCount(p.ref.id), body: () => inbox(p.ref.id) },
@@ -2537,7 +2558,7 @@ function leadDescription(binding: WorkspaceBinding | undefined, label: string) {
   return [binding?.backup ? '主用 ' + agentName(s.agent) : agentName(s.agent), s.title, status, backup].filter(Boolean).join(' · ')
 }
 type SwitchChoice = WorkspaceSwitchChoice
-type ProjectSwitchChoice = Omit<ProjectLeadSwitch, 'revision'>
+type ProjectSwitchChoice = Omit<ProjectLeadSwitch, 'revision'> & { model?: string }
 function pendingLead(t: MainTakeover | undefined, cancel?: () => unknown, workspace = false) {
   if (!t) return null
   const minutes = t.state === 'expired' ? 0 : Math.max(0, Math.ceil((Date.parse(t.expiresAt) - Date.now()) / 60000))
@@ -2550,32 +2571,53 @@ function pendingLead(t: MainTakeover | undefined, cancel?: () => unknown, worksp
 function leadChoices(w: WorkspaceBinding, sessions: AgentSession[] | undefined, choose: (input: SwitchChoice & { mode: 'cancel' | 'existing' }) => unknown,
   project = false, firstSetup?: { confirmation?: string; blocked: boolean }) {
   const label = project ? '主会话' : '主 agent'
-  return [pendingLead(w.takeover, () => choose({ mode: 'cancel' }), !project),
+  return [
     sectionCard('在线会话', null, sessions?.map(s => card(row(el('span', { class: 'grow any' }, s.title || agentName(s.agent)),
-      w.session?.handle === s.handle ? tag(`当前${label}`) : button(project || w.runId ? '换成它' : firstSetup?.confirmation ? '完成首次设置并绑定' : '设为主 agent',
+      w.session?.handle === s.handle ? tag(`当前${label}`) : button(w.runId ? '换成它' : project ? '绑定' : '设为主 agent',
         () => choose({ mode: 'existing', handle: s.handle }), '', firstSetup?.blocked)),
     bodyText(project ? agentName(s.agent) : `${agentName(s.agent)} · ${s.workspaceName} · ${s.path}`))),
     !sessions ? detailReadState('在线会话') : !sessions.length ? emptyState('没有可接管的在线会话') : null)]
 }
 function chooseProjectLead(id: string, revision: number, input: ProjectSwitchChoice) {
   return act(async () => {
-    const { binding }: ProjectLead = await req('project.lead', { projectId: id, revision, ...input })
+    const { binding, warning }: ProjectLead = await req('project.lead', { projectId: id, revision, ...input, replace: input.mode === 'new' || input.mode === 'existing' }, 90_000)
+    if (warning) notice = warning
+    delete form.leadPicker
+    delete form.unbindRun
     for (const f of stack) {
       if (f.page.kind === 'project' && f.page.projectId === id && f.data?.current?.runId === binding.runId) f.data.lead = binding
     }
     markSaved(); await loadPage()
   }, false)
 }
-function waitingProjectCard(id: string, binding?: WorkspaceBinding) {
-  const t = waitingForProjectLead(binding)
-  return binding && t ? pendingLead(t, () => chooseProjectLead(id, binding.revision, { mode: 'cancel' })) : null
+function unbindButton(w: WorkspaceBinding, project = false) {
+  return button(project ? '解绑主会话' : '解绑', () => {
+    form.unbindRun = w.runId
+    form.closeTerminal = false
+    delete form.editingMain
+    delete form.leadPicker
+    render()
+  }, 'sm text', w.takeover?.state === 'sending')
+}
+function confirmUnbind(w: WorkspaceBinding, projectId?: string) {
+  if (!w.runId || form.unbindRun !== w.runId) return null
+  const terminal = !w.bot && w.session?.handle && !w.session.handle.startsWith('orca_session_id:')
+  const cancel = () => { delete form.unbindRun; delete form.closeTerminal; render() }
+  return el('div', { class: 'card stack g2 unbind' },
+    bodyText(projectId ? '仅解除主会话绑定，保留项目代码、任务和验收历史。' : '仅解除绑定并清理 Bot 职责段，不删项目代码与任务记录。'),
+    terminal ? check('同时关闭原会话终端', !!form.closeTerminal, value => { form.closeTerminal = value }) : null,
+    row(button('确认解绑', () => act(async () => {
+      const args = { revision: w.revision, closeTerminal: !!terminal && !!form.closeTerminal }
+      const result = projectId ? await req('project.lead.unbind', { projectId, ...args }, 60_000) : await req('workspace.agent.unbind', args, 60_000)
+      delete form.unbindRun; delete form.closeTerminal
+      notice = result.botNote || result.warning || '已解绑'
+      await refresh()
+    }), 'danger', w.takeover?.state === 'sending'), button('取消', cancel)))
 }
 function projectLeadSettings(id: string) {
   const data = projectLeadPanel
   if (!data) return sectionCard('主会话', null, skeleton())
   const w = data.binding
-  const waiting = waitingProjectCard(id, w)
-  if (waiting) return sectionCard('主会话', null, waiting)
   const choose = (input: ProjectSwitchChoice) => chooseProjectLead(id, w.revision, input)
   const actingBackup = data.backupPrimaryUnavailable ? w.backup : undefined
   const backupSession = data.sessions.find(s => s.handle === actingBackup?.handle)
@@ -2595,9 +2637,10 @@ function projectLeadSettings(id: string) {
   }
   const duplicate = changes.backup ? [newPrimary, primaryAgent].includes(newBackup)
     : !('backup' in changes) && !!newPrimary && current?.leadAgents?.backup?.agent === newPrimary
-  return sectionCard('主会话', null, el('p', { class: 'any' }, leadDescription(w, '主会话')),
+  return sectionCard('主会话', null, !w.runId && w.takeover ? null : el('p', { class: 'any' }, leadDescription(w, '主会话')),
     backupSession && w.takeover?.state !== 'sending' ? button('将当前代管备用转正为主会话', () => choose({ mode: 'promote' }), 'primary') : null,
-    backupStatus(w, id), leadChoices(w, data.sessions.filter(s => s.handle !== backupSession?.handle), choose, true),
+    w.runId ? unbindButton(w, true) : null, confirmUnbind(w, id),
+    pendingLead(w.takeover, () => choose({ mode: 'cancel' })), backupStatus(w, id), leadChoices(w, data.sessions.filter(s => s.handle !== backupSession?.handle), choose, true),
     agents.length ? section('启动偏好', primarySelect,
       select(backupLabel, backupOptions, form[backupLabel], () => render(), missingBackup ? `${agentName(backup.agent)} 已不可用，请选择` : undefined),
       duplicate ? callout('主用与备用需要选择不同的代理', 'danger') : null,
@@ -2629,12 +2672,12 @@ function mainPage() {
   }, false)
   const switchMain = async (input: SwitchChoice) => {
     const setupConfirmation = input.mode === 'cancel' ? undefined : firstConfirmation
-    const send = () => req('workspace.agent.switch', { revision: all.workspace.revision, ...input, setupConfirmation }, 60_000)
-    if (setupConfirmation) return mainAction(send)
-    delete frame.form.mainError
-    try { await send(); frame.dirty = false; delete frame.form.editingMain }
-    catch (e) { frame.form.mainError = (e as Error).message }
-    await refresh()
+    const send = () => req('workspace.agent.switch', { revision: w.revision, ...input, setupConfirmation }, 90_000)
+    return mainAction(async () => {
+      const result = await send()
+      if (result.warning) notice = result.warning
+      delete frame.form.editingMain
+    })
   }
   const bots: import('./model').BotTarget[] = targets?.bots ?? []
   const bot = bots.find(b => b.id === form.Bot) ?? bots.find(b => b.id === w.bot?.id) ?? bots.find(b => b.agents?.length) ?? bots[0]
@@ -2644,13 +2687,13 @@ function mainPage() {
   if (selected) form['Bot 代理'] = selected
   if (bot) form.Bot = bot.id
   const switching = !!(w.backup || w.switchingBotAgent)
-  const mode = bots.length ? form.mainMode ?? (w.bot || !w.runId && bots.some(b => b.agents?.length) ? 'bot' : 'new') : 'new'
+  const mode = form.mainMode ?? (w.bot || !w.runId && bots.some(b => b.agents?.length) ? 'bot' : 'new')
   const loadingAgents = targets?.agentWorkspace !== form['工作区']
   const availableAgents = loadingAgents ? null : targets?.availableAgents
   const usesCodex = targets?.projectUsesCodex || w.session?.agent === 'codex' || w.takeover?.target.agent === 'codex'
     || (mode === 'bot' ? selected : form.Agent ?? defaultAgent(availableAgents ?? [])) === 'codex'
-  const blocked = switching || !!w.takeover
-  const ready = w.runId && !blocked && !setup?.error && !confirmation && !w.botStopped
+  const blocked = switching || !!w.takeover && w.takeover.state !== 'expired'
+  const ready = !!w.runId
   const editing = !blocked && (!w.runId || w.botStopped || form.editingMain || !!form.mainError && !confirmation)
   const status = w.session?.online ?? 'unknown'
   const hooks = usesCodex && setup?.codexHooks ? bodyText('在 Codex CLI 输入 /hooks，信任 SessionStart、PreToolUse 和 Stop 后生效。请确认 Codex 会话所在 PATH 可运行 Node ≥22。 ' + setup.codexHooks) : null
@@ -2662,43 +2705,46 @@ function mainPage() {
   return [ready ? card(row(el('strong', { class: 'any' }, w.bot?.name || w.session?.title || '主 agent'),
       w.session ? bodyText(agentName(w.session.agent)) : null, tag(mainAgentStates[status], status === 'online' ? 'ok' : 'idle')),
       w.bot?.reason ? bodyText(w.bot.reason) : null,
-      row(button(editing ? '取消更换' : '更换主 agent', toggle, 'sm')))
-    : bodyText(leadDescription(w, '主 agent')),
+      row(button('打开会话', () => act(async () => {
+        const result = await req('workspace.agent.openMain', { revision: w.revision })
+        if (!result.opened) throw Error('无法打开会话，请检查在线状态')
+        if (result.workspaceOnly) notice = '已打开工作区，请选择主会话标签'
+      }, false), 'sm', !w.session), button(editing ? '取消更换' : '更换', toggle, 'sm', blocked), unbindButton(w)))
+    : null, confirmUnbind(w),
     w.switchingBotAgent && !w.botStopped ? callout(`等待 ${agentName(w.switchingBotAgent)} 接管`) : null,
     w.backup ? callout('原接管正在处理，完成后可更换主 agent') : null,
     backupStatus(w),
     !targets || active.error ? detailReadState('在线会话') : null,
-    editing && bots.length ? tabButtons('切换方式', [{ id: 'bot', name: 'bot' }, { id: 'new', name: '新会话' }], mode, id => { form.mainMode = id; render() }) : null,
     form.mainError && form.mainError !== setup?.error ? callout(form.mainError, 'danger') : null,
     setup?.error ? callout(setup.error, 'danger') : null,
-    confirmation && setup ? sectionCard(w.runId ? '修复本机设置' : '首次设置', null,
-      el('ul', { class: 'setup-paths' }, setup.paths.map(file => el('li', {}, file))),
+    editing && targets ? [
+      tabButtons('切换方式', [{ id: 'bot', name: '本机 Bot' }, { id: 'new', name: '新建会话' }, { id: 'existing', name: '已有会话' }], mode, id => { form.mainMode = id; render() }),
+      el('div', { class: 'sec sec-card lead-picker', role: 'tabpanel', id: active.key + '-tab' },
+        mode === 'existing' ? leadChoices(w, targets.sessions, switchMain, false, { blocked: firstBlocked })
+        : mode === 'bot' ? bot ? [
+          select('Bot', Object.fromEntries(bots.map(b => [b.id, b.name])), bot.id, () => { delete form['Bot 代理']; render() }, undefined, !w.runId ? tag('推荐', 'ok') : undefined),
+          botAgents.length ? select('Bot 代理', Object.fromEntries(botAgents.map(id => [id, agentName(id)])), selected ?? '', () => render()) : callout('该 Bot 暂无可启动的代理'),
+          button(currentBot ? '切换代理' : '设为主 agent', () => switchMain({ mode: 'bot', botId: bot.id, agent: selected }), 'primary',
+            !selected || firstBlocked || currentBot && selected === w.session?.agent && !w.botStopped)
+        ] : bodyText('暂无可用 Bot。可在 Orca 创建 Bot，或选择新建会话。')
+        : [!bots.some(b => b.agents?.length) ? bodyText('暂无可用 Bot，可直接新建会话。') : null,
+          select('工作区', Object.fromEntries(workspaces.map((s: any) => [s.workspace, s.name + ' · ' + s.path])), targets.agentWorkspace, () => { delete form.Agent; render(); void loadPage().then(render) }),
+          availableAgents?.length ? agentSelect(availableAgents) : bodyText(loadingAgents ? '正在读取可用代理…' : catalogIssue(availableAgents)),
+          button('创建并绑定', () => switchMain({ mode: 'new', workspace: form['工作区'], agent: form.Agent }), 'primary', !availableAgents?.length || firstBlocked)])
+    ] : null,
+    w.takeover ? pendingLead(w.takeover, () => switchMain({ mode: 'cancel' }), true) : null,
+    setup ? fold(frame.key + '-setup-options', '首次配置与高级选项', () => card(
+      confirmation ? el('ul', { class: 'setup-paths' }, setup.paths.map(file => el('li', {}, file))) : null,
       mutedText('备份与执行记录：' + setup.backupRoot),
-      w.runId ? button('确认修复', () => mainAction(() => req('workspace.setup', { confirmation }, 60_000)), 'primary', codexHomeChanged) : null) : null,
-    (editing || confirmation || setup?.error) && setup?.codexHome !== undefined ? fold(frame.key + '-setup-options', '高级选项', () => card(
-      input('CODEX_HOME', setup.codexHome, 'text', () => render(), '留空使用默认目录'),
-      button('保存 Codex 目录', () => mainAction(async () => {
-        const result = await req('workspace.setup.codexHome', { path: frame.form.CODEX_HOME })
-        frame.form.CODEX_HOME = result.path
-      }), 'sm', !codexHomeChanged))) : null,
-    editing && targets ? el('div', { class: 'sec sec-card', role: bots.length ? 'tabpanel' : undefined, id: active.key + '-tab' }, mode === 'bot'
-      ? [select('Bot', Object.fromEntries(bots.map(b => [b.id, b.name])), bot!.id, () => { delete form['Bot 代理']; render() }),
-        botAgents.length ? select('Bot 代理', Object.fromEntries(botAgents.map(id => [id, agentName(id)])), selected ?? '', () => render()) : callout('该 bot 暂无可启动的代理'),
-        button(firstConfirmation ? '完成首次设置并设为主 bot' : currentBot ? '切换代理' : '设为主 bot',
-          () => switchMain({ mode: 'bot', botId: bot!.id, agent: selected }), 'primary',
-          switching || !selected || firstBlocked || currentBot && selected === w.session?.agent && !w.botStopped)]
-      : [bots.length ? null : el('h2', { class: 'h2' }, '新会话'),
-        select('工作区', Object.fromEntries(workspaces.map((s: any) => [s.workspace, s.name + ' · ' + s.path])), targets.agentWorkspace, () => { delete form.Agent; render(); void loadPage().then(render) }),
-        availableAgents?.length ? agentSelect(availableAgents) : bodyText(loadingAgents ? '正在读取可用代理…' : catalogIssue(availableAgents)),
-        button(firstConfirmation ? '完成首次设置并新开主 agent' : '新开一个主 agent',
-          () => switchMain({ mode: 'new', workspace: form['工作区'], agent: form.Agent }), 'primary', switching || !availableAgents?.length || firstBlocked),
-        targets.bots === undefined ? bodyText('无法读取 Orca bot 的可用代理') : null]) : null,
-    blocked ? pendingLead(w.takeover, () => switchMain({ mode: 'cancel' }), true)
-      : editing && targets ? leadChoices(w, targets?.sessions, switchMain, false, { confirmation: firstConfirmation, blocked: firstBlocked }) : null,
-    !w.runId ? hooks : null,
+      w.runId && confirmation ? button('确认修复', () => mainAction(() => req('workspace.setup', { confirmation }, 60_000)), 'primary', codexHomeChanged) : null,
+      setup.codexHome !== undefined ? [
+        input('CODEX_HOME', setup.codexHome, 'text', () => render(), '留空使用默认目录'),
+        button('保存 Codex 目录', () => mainAction(async () => {
+          const result = await req('workspace.setup.codexHome', { path: frame.form.CODEX_HOME })
+          frame.form.CODEX_HOME = result.path
+        }), 'sm', !codexHomeChanged)] : null, hooks)) : null,
     w.runId ? fold(active.key + '-binding-' + (w.session?.handle ?? ''), '诊断与绑定详情', () => [
       w.bot?.soul ? bodyText('已写入职责说明' + (w.bot.soul.backup ? ' · 备份位置：' + w.bot.soul.backup : '')) : null,
-      hooks, setup?.backupRoot ? mutedText('备份与执行记录：' + setup.backupRoot) : null,
       el('dl', { class: 'kv' }, Object.entries({ Run: w.runId || '未绑定', 会话: w.session?.handle || '未知', 目录: w.session?.path || '未知', 绑定时间: w.boundAt || '未知', 授权边界: w.securityBoundary || '未知' }).map(([k, v]) => [el('dt', {}, k), el('dd', {}, v)]))
     ]) : null]
 }

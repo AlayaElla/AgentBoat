@@ -31,3 +31,6 @@ export function artifactKind({ kind, url, label }: { kind?: ArtifactKind; url: s
   }
   return kindFromFilename(url) ?? kindFromFilename(label) ?? 'file'
 }
+
+export const readableArtifact = (file: string) =>
+  /\.(?:md|markdown|pdf|txt|log|csv|json|png|jpe?g|gif|webp|svg|avif|bmp|ico)$/i.test(file)

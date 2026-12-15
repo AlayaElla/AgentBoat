@@ -128,11 +128,12 @@ export interface BotBinding {
   side?: true
   reason?: string; recoveryAt?: number; result?: string
 }
-export type StoredTakeover = MainTakeover & { tokenHash: string; mode?: 'existing' | 'new' | 'bot'; bot?: BotBinding }
+export type StoredTakeover = MainTakeover & { replace?: boolean; tokenHash: string; mode?: 'existing' | 'new' | 'bot'; bot?: BotBinding }
 export type LeadSwitch = { revision: number; mode: 'existing' | 'new' | 'bot' | 'cancel'; botId?: string; handle?: string; workspace?: string; agent?: string }
 export interface InstalledAgent { id: string; name: string; default: boolean }
 export const defaultAgent = (list: InstalledAgent[]) => (list.find(a => a.default) ?? list[0])?.id ?? ''
-export interface ProjectLead {
+export type LeadResult = { warning?: string; botNote?: string; closed?: boolean }
+export interface ProjectLead extends LeadResult {
   binding: WorkspaceBinding
   leadAgents: import('../../workspace/agent-launch.mjs').ProjectLeadAgents
   sessions: AgentSession[]
@@ -141,7 +142,7 @@ export interface ProjectLead {
   workspaceError?: string
   backupPrimaryUnavailable?: boolean
 }
-export interface WorkspaceBinding {
+export interface WorkspaceBinding extends LeadResult {
   revision: number; runId: string; session?: AgentSession; boundAt?: string
   backup?: BackupLead
   bot?: BotBinding

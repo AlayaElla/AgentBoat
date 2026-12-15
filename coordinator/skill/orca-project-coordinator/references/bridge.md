@@ -27,7 +27,8 @@
 
 ## 项目主 agent
 
-- `bind`：`{projectId,revision,requestId,runId}`，用于首次绑定或确认同一个 Run。更换已绑定 Run 使用 `project-lead-bind`。
+- `bind`：`{projectId,revision,requestId,runId}`，用于首次绑定或确认同一个 Run。项目页新建、重开、换代理或模型、绑定已有在线会话时，插件直接绑定新 Run。收到交接后读 `read <projectId>`，无需再绑。
+- 仅宿主拒绝代建时，目标会话执行通知中的 `project-lead-bind --auto <projectId> <token>` 或 `main-bind --auto <token>` 一次。脚本在本会话创建 Run 并绑定。凭据不落盘、不转发。以下旧接口供已有通知兼容。
 - `project-lead-bind`（stdin）：`{projectId,revision,requestId,runId,token}`，接到接管请求的会话用。先创建自己的协调 Run，用 `read <projectId>` 取当前 revision，再绑定。凭据 10 分钟后失效。绑定后读取项目任务、执行记录和待处理项。
 - `bind`、`submit`、`feedback`、`hide`、`restore`、`delete` 会自动带上当前 Orca 会话；仅 `bind` 省略 `runId` 时会自动取当前会话的 Run，其余普通写入只在显式传入 `runId`（或触发主会话 Run 校验的请求）时附带。Run 与项目绑定一致时，插件记下这个会话，用来显示 agent 类型和打开主会话所在的工作区，没有记录时显示「未知」。它只用于显示和导航，不是授权依据。
 
@@ -97,10 +98,21 @@
 
 ## 工作间主 agent
 
+在「主 agent」页选择本机 Bot、新建会话或已有会话，首次设置和绑定一次完成。新 Bot 可先在 Bot 对话运行 `orca bot create --offer --name <名字> --purpose <用途>`，主人确认创建后再绑定。收到已绑定消息后读 `overview --brief`。
+
+以下命令仅限当前工作间主 agent 的绑定 Run。先核对项目 ID，已有主会话仅明确更换时加 `--replace`。
+
+- `project-lead-create <projectId> [--agent <id>] [--goal <text>] [--replace]` 新建并绑定。
+- `project-lead-bind-existing <projectId> <handle> [--replace]` 使用 `project-lead <projectId>` 列出的在线会话，不能占用其他项目主会话或备用。
+- `project-lead-unbind <projectId> [--close-terminal]` 清理主备绑定和旧告警，保留项目代码、任务和验收记录。
+- `main-unbind --confirm [--close-terminal]` 仅按主人明确指令解绑工作间，清理 Bot 职责段。删除 Bot 本体需主人在 Orca 左侧 Bots 列表右键操作。两条解绑命令默认保留原终端。
+
+兼容命令与消息
+
 - `main-bind [--check]`（stdin）：`{revision,requestId,runId,token}`，首次绑定可省 token。`--check` 只核实、不生效；通过后重读 `main-read`，用最新 revision 和新的 requestId 正式绑定。绑定成功后在当前会话目录的 `CLAUDE.md` 和 `AGENTS.md` 写入技能入口。回执有 `roleCardWarning` 时绑定已生效，解决文件问题后用原请求重试。
 - `message`：`{projectId,revision?,requestId,runId,text}`，runId 必须是已绑定的工作间主 agent Run。消息成为项目的 workspace-agent 来源。项目还没有主会话时，回执显示「项目还没有主会话，已排队」，脚本尝试自动开主会话，绑定后由插件投递；`autoLaunch` 给出状态、会话 handle 和启动参数，或没开成的原因。已排队的消息重试时保留原 requestId。
 - `project-lead-switch`（stdin）：`{projectId,revision,mode,handle?,agent?}`，revision 取 `project-lead` 回执的 `binding.revision`。已有会话用 `mode:"existing"` 和该项目在线列表里的 handle。新开用 `mode:"new"`，省略 agent 时使用 `leadAgents.primary`，也可从 `availableAgents` 选择本次启动的代理。取消用 `mode:"cancel"`。
-- 原主会话不可用、备用已稳定代管时，用 `mode:"promote"` 将当前在线备用转正，沿用原 Run 和收件箱。传入该备用 handle 的 `mode:"existing"` 也会转正。换成其他会话或新开主会话时，目标用 `project-lead-bind` 绑定新 Run，原 Run 收到切换通知。代管期间保存的备用偏好会在转正或切换后生效。
+- 原主会话不可用、备用已稳定代管时，用 `mode:"promote"` 将当前在线备用转正，沿用原 Run 和收件箱。传入该备用 handle 的 `mode:"existing"` 也会转正。换成其他会话或新开主会话时，插件优先直绑新 Run，原 Run 收到切换通知。代管期间保存的备用偏好会在转正或切换后生效。
 - `hide`、`restore`：`{projectId,revision}`。
 - `delete`：`{projectId,revision,confirm:projectId}`。插件先导出记录（回执里有 exportPath）；有打开的终端或会话就拒绝。只从 Orca 移除登记，磁盘文件和 Git 保留。
 - `connection-send`（stdin）：`{name,runId,requestId,contextId?,text}`。同一事项沿用 contextId。

@@ -109,13 +109,10 @@ test('delegated feedback applies once in both directions and rechecks sharing on
       'workspace.readContext': { workspaceId: 'bot-chat', displayName: 'Bot', branch: '', terminals: [] },
       'workspace.list': { workspaces: [{ id: 'local-wt', kind: 'worktree', name: 'Local', path: refs[0].path, branch: 'main', hostId: 'local' }], truncated: false }
     } })
-    const notices: [string, string][] = [], browsed: [string, string][] = []
+    const notices: [string, string][] = [], browsed: string[] = []
     let c!: ReturnType<typeof createCoordinator>
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [...refs, hidden.ref],
-      openArtifactPage: async (workspace, file) => {
-        browsed.push([workspace, file])
-        if (workspace === 'id:bot-chat') throw Object.assign(Error('selector_not_found'), { code: 'selector_not_found' })
-      },
+      openArtifactExternally: async file => { browsed.push(file) },
       send: async (run, item) => { notices.push([run, item.body]); return {} } }) } }, { host })
     await c.links.rename({ revision: (await c.links.snapshot()).revision, name })
     await c.links.start()
@@ -158,7 +155,7 @@ test('delegated feedback applies once in both directions and rechecks sharing on
     const browserRef = { projectId: 'p1', taskId: review.id, artifactId: review.artifacts[0].id }
     assert.equal(await b.c.links.browserArtifact(id, browserRef), 'https://example.com/preview')
     assert.deepEqual(await b.worker.request('project.openArtifact', { connectionId: id, ...browserRef }), { opened: true })
-    assert.deepEqual(b.browsed.splice(0), [['id:bot-chat', 'https://example.com/preview'], ['folder:bot-chat', 'https://example.com/preview']])
+    assert.deepEqual(b.browsed.splice(0), ['https://example.com/preview'])
     await assert.rejects(() => b.c.links.browserArtifact(id, { ...browserRef, projectId: 'p2' }), /未开放/)
     a.c.links.stop()
     const offline = (await b.c.links.refresh()).peers[0]
@@ -578,7 +575,7 @@ test('cross-workspace project.openArtifact opens markdown, html, svg, json, pdf 
   ]
   task.acceptance[0].artifactIds = ['doc', 'page', 'svg', 'json', 'zip']
 
-  const browsed: [string, string][] = [], revealed: [string, boolean][] = []
+  const browsed: string[] = [], revealed: [string, boolean][] = []
   let peerC!: ReturnType<typeof createCoordinator>, localC!: ReturnType<typeof createCoordinator>
   const peerHost = mockHost({ storage: { 'project:p1': peerProject as any } })
   const localHost = mockHost({ results: {
@@ -588,10 +585,7 @@ test('cross-workspace project.openArtifact opens markdown, html, svg, json, pdf 
   const peerWorker = await mountWorker({ default: api => { peerC = createCoordinator(api, { projects: async () => [peerProject.ref] }, undefined, path.join(root, 'peer-exports'), testFiles()) } }, { host: peerHost })
   const localWorker = await mountWorker({ default: api => { localC = createCoordinator(api, {
     projects: async () => [refs[0]],
-    openArtifactPage: async (workspace, file) => {
-      browsed.push([workspace, file])
-      if (workspace === 'id:bot-chat') throw Object.assign(Error('selector_not_found'), { code: 'selector_not_found' })
-    },
+    openArtifactExternally: async file => { browsed.push(file) },
     revealArtifact: async (file, directory) => { revealed.push([file, directory]) }
   }, undefined, exportsDir, testFiles()) } }, { host: localHost })
   try {
@@ -605,27 +599,27 @@ test('cross-workspace project.openArtifact opens markdown, html, svg, json, pdf 
 
     const open = (artifactId: string) => localWorker.request('project.openArtifact', { connectionId: id, projectId: 'p1', taskId: task.id, artifactId })
 
-    // 1. Markdown renders safely to markdown-previews/*.html and opens directly in current Bot chat folder window.
+    // 1. Markdown renders safely to markdown-previews/*.html and opens externally once.
     assert.deepEqual(await open('doc'), { opened: true })
-    const mdCalls = browsed.splice(0)
-    assert.deepEqual(mdCalls.map(([w]) => w), ['id:bot-chat', 'folder:bot-chat'])
-    const mdPreview = mdCalls[1][1]
+    assert.equal(browsed.length, 1)
+    const [mdPreview] = browsed.splice(0)
+    assert.equal(localHost.callsOf('workspace.readContext').length, 0)
     assert.equal(path.dirname(mdPreview), path.join(exportsDir, 'markdown-previews'))
     const renderedMd = await readFile(mdPreview, 'utf8')
     assert.match(renderedMd, /<h1>根因排查报告<\/h1>/)
     assert.match(renderedMd, /<td>正常<\/td>/)
 
-    // 2. HTML, SVG, JSON open directly in Orca browser tab without MIME rejection.
+    // 2. HTML, SVG, JSON open in the system viewer.
     for (const [artifactId, expectedExt, expectedContent] of [
       ['page', '.html', '<h1>离线评审页</h1>'],
       ['svg', '.svg', '<rect width="4" height="4"/>'],
       ['json', '.json', '{"ok":true}']
     ] as const) {
       assert.deepEqual(await open(artifactId), { opened: true })
-      const opened = browsed.splice(0).at(-1)!
-      assert.equal(opened[0], 'folder:bot-chat')
-      assert.equal(path.extname(opened[1]).toLowerCase(), expectedExt)
-      assert.ok((await readFile(opened[1], 'utf8')).includes(expectedContent))
+      assert.equal(browsed.length, 1)
+      const [opened] = browsed.splice(0)
+      assert.equal(path.extname(opened).toLowerCase(), expectedExt)
+      assert.ok((await readFile(opened, 'utf8')).includes(expectedContent))
     }
 
     // 3. Non-browser binary archive caches locally and reveals in file manager without blocking.
