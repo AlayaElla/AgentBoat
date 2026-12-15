@@ -54,7 +54,7 @@ body{margin:0}
 .btn.danger{background:var(--orca-destructive);color:#fff}
 html.dark .btn.danger{background:color-mix(in oklab,var(--orca-destructive) 60%,transparent)}
 .btn.danger:hover{background:color-mix(in oklab,var(--orca-destructive) 90%,transparent)}
-.btn.sm{height:24px;padding:0 8px;gap:4px;font-size:12px;line-height:16px}
+.btn.sm{height:24px;padding:0 8px;gap:4px;font-size:14px;line-height:20px}
 .btn.icon{width:32px;padding:0}
 .btn[aria-pressed=true]{background:var(--orca-primary);color:var(--orca-primary-foreground)}
 .btn:disabled{opacity:.5;pointer-events:none}
@@ -65,9 +65,9 @@ html.dark .btn.danger{background:color-mix(in oklab,var(--orca-destructive) 60%,
 /* 件数、标签、状态点。颜色全是 Orca 自己的：橙＝agent 在等你（--agent-question），黄＝工作中，绿＝完成和在线，红＝受阻和出错，灰＝空闲和离线。
    标签的配法照 Orca 仪表盘里的小胶囊：状态色 10% 到 15% 的底加同色的字，没有边。 */
 .pill{flex:none;min-width:18px;height:18px;padding:0 6px;border-radius:999px;background:color-mix(in oklab,var(--ab-need) 15%,transparent);color:var(--ab-need-text);font-size:11px;line-height:18px;font-weight:600;text-align:center;font-variant-numeric:tabular-nums}
-.tag{display:inline-flex;flex:none;align-items:center;padding:2px 8px;border-radius:999px;background:var(--fill);color:var(--orca-muted-foreground);font-size:12px;line-height:16px;font-weight:500;white-space:nowrap}
-.stack>.tag,.panel>.tag{align-self:flex-start}
-.tag.solid{background:var(--orca-primary);color:var(--orca-primary-foreground)}
+.status-chip{display:inline-flex;flex:none;align-items:center;padding:2px 8px;border-radius:999px;background:var(--fill);font-size:14px;line-height:20px;font-weight:500;max-width:100%;overflow-wrap:anywhere}
+.stack>.status-chip,.panel>.status-chip{align-self:flex-start}
+.status-chip.solid{background:var(--orca-primary);color:var(--orca-primary-foreground)}
 .dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--ab-idle)}
 .dot.ok{background:var(--ab-done)}.dot.work{background:var(--ab-work)}.dot.need{background:var(--ab-need)}.dot.bad{background:var(--orca-destructive)}
 
@@ -76,7 +76,7 @@ html.dark .btn.danger{background:color-mix(in oklab,var(--orca-destructive) 60%,
 div.item{cursor:default}
 button.item:hover{background:var(--hover)}
 .item>.body{display:flex;flex:1;min-width:0;flex-direction:column;gap:2px}
-.item>.dot{margin-top:6px}.item>.i{margin-top:2px;color:var(--orca-muted-foreground)}.item>.pill,.item>.tag{margin-top:1px}
+.item>.dot{margin-top:6px}.item>.i{margin-top:2px;color:var(--orca-muted-foreground)}.item>.pill,.item>.status-chip{margin-top:1px}
 
 /* 提示条：一块浅底，没有左边的色条。普通的是灰底；要你处理的是 Orca 的「agent 在等你」那种 6% 的橙底；出错的是 10% 的红底 */
 .callout{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:10px 12px;border-radius:var(--r-lg);background:var(--fill)}
@@ -147,7 +147,7 @@ html.dark .inbox{background:color-mix(in oklab,var(--ab-need) 10%,var(--orca-bac
 .wsr.me>.wsr-top{border-radius:var(--r-lg);background:var(--orca-primary);color:var(--orca-primary-foreground)}
 .wsr.me>.wsr-top .wsr-h:hover{background:color-mix(in oklab,var(--orca-primary-foreground) 12%,transparent)}
 .panel .wsr.me>.wsr-top .muted,.wsr.me>.wsr-top .wsr-h>.i{color:color-mix(in oklab,var(--orca-primary-foreground) 70%,transparent)}
-.wsr.me>.wsr-top .tag.solid{background:var(--orca-primary-foreground);color:var(--orca-primary)}
+.wsr.me>.wsr-top .status-chip.solid{background:var(--orca-primary-foreground);color:var(--orca-primary)}
 .wsr.me>.wsr-top .pill{background:color-mix(in oklab,var(--ab-need) 15%,var(--orca-background))}
 .wsr-top{display:flex;align-items:center;min-width:0}
 .wsr-top>.btn{margin-right:6px}
@@ -175,12 +175,11 @@ button.lead{cursor:pointer}button.lead:hover{background:color-mix(in oklab,var(-
 .pcard-b{display:flex;flex-direction:column;padding:0 6px 6px}
 .card{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px;border-radius:var(--r-lg);background:var(--s-block)}
 /* agent 行：前面是状态（橙点＝在等你，黄点＝在工作，绿对勾＝完成），然后是谁、在做什么、多久了 */
-.panel .arow{display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:24px;padding:2px 6px;border:0;border-radius:var(--r-sm);background:none;text-align:left;font-size:12px;line-height:16px}
+.panel .arow{display:flex;flex-wrap:wrap;align-items:center;gap:6px;width:100%;min-width:0;min-height:24px;padding:2px 6px;border:0;border-radius:var(--r-sm);background:none;text-align:left;font-size:14px;line-height:20px}
 /* Agent 页：照 Orca 的智能体仪表盘。每一段是一栏（块的底色，rounded-xl），里面一个 agent 一张卡片（内边距 10，行距 6）；
    完成的卡片是 Orca 那种 6% 的绿底，在等你的是 6% 的橙底。都不画边。 */
 .acol{display:flex;flex-direction:column;gap:6px;min-width:0;padding:8px;border-radius:var(--r-xl);background:var(--s-block)}
 .acol>.sec-h{padding:0 4px}
-.acol>.sec-h>.h2{font-size:12px;line-height:16px}
 .aitem{display:flex;flex-direction:column;gap:6px;min-width:0;padding:10px;border-radius:var(--r-lg);background:var(--s-card);box-shadow:var(--shadow-xs)}
 .aitem[data-st=need]{background:color-mix(in oklab,var(--ab-need) 6%,var(--s-card))}
 .panel .aitem>.arow{padding:0;min-height:20px}
@@ -277,10 +276,25 @@ button.item:active,.pcard-h:active,.wsr-h:active,.note:active,.fold-h:active{bac
 .note{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:32px;padding:4px 8px 4px 12px;border:0;border-radius:var(--r-md);background:var(--fill);text-align:left;cursor:pointer;transition:background-color var(--ab-t-fast) var(--ab-ease)}
 .note:hover{background:color-mix(in oklab,var(--orca-foreground) 10%,transparent)}
 .note.danger{background:color-mix(in oklab,var(--orca-destructive) 10%,transparent)}
-.note>.go{display:inline-flex;flex:none;align-items:center;gap:2px;font-size:12px;line-height:16px;color:var(--orca-muted-foreground)}
+.note>.go{display:inline-flex;flex:none;align-items:center;gap:2px;font-size:14px;line-height:20px;color:var(--orca-muted-foreground)}
 
 /* 宽排版：左边永远是等你处理；右边默认是组织，点开任何东西就换成详情栏。详情栏贴在顶栏下面，内容自己滚 */
-.layers{--rail:clamp(240px,33%,340px)}
+.rail-separator{position:absolute;inset:0 auto 0 calc(var(--rail) + 16px);width:12px;cursor:col-resize;touch-action:none;user-select:none}
+.rail-separator::before{content:"";position:absolute;inset:4px 5px;border-radius:2px}
+.rail-separator:is(:hover,:focus-visible,.dragging)::before{background:var(--orca-ring)}
+.status-chip.ok{color:var(--ab-done-text);background:color-mix(in oklab,var(--ab-done) 12%,transparent)}
+.panel .submit-one{margin-left:auto}
+.empty{padding:6px 0}
+.toast,.field,.opt,.empty{overflow-wrap:anywhere}
+.inbox>.sec-h:empty,.notes:empty{display:none}
+.panel .arow>.grow{flex:1 1 6em}
+.wsr.me .wsr-h>.i{margin-left:auto}
+.wsr-h>.sum.any{flex:1 1 50%}
+@container (max-width:619px){
+  .rail-separator{display:none}
+  .home.wide{display:flex}
+  .layers.has-pane .notes{max-width:100%}
+}
 .home.wide>.organization[inert]{visibility:hidden}
 .layers.has-pane .notes{width:var(--rail)}
 .pane{position:absolute;inset:0;display:flex;flex-direction:column;min-width:0;background:var(--orca-background)}
@@ -305,9 +319,9 @@ html.dark .tabs>.ind{background:color-mix(in oklab,var(--orca-input) 60%,transpa
 .dock>.xp{background:var(--orca-popover);color:var(--orca-popover-foreground);transition-property:grid-template-rows,box-shadow}
 .dock>.xp.open{box-shadow:0 -10px 24px #0000001f}html.dark .dock>.xp.open{box-shadow:0 -10px 24px #00000080}
 .tray-list{display:flex;flex-direction:column;gap:2px;max-height:200px;overflow-y:auto;scrollbar-width:thin}
-.tray-row{display:flex;align-items:center;gap:8px;min-height:28px;min-width:0;font-size:12px;line-height:16px}
+.tray-row{display:flex;align-items:center;gap:8px;min-height:28px;min-width:0;font-size:14px;line-height:20px}
 .toasts{position:absolute;left:12px;right:12px;bottom:100%;display:flex;justify-content:center;padding-bottom:8px;pointer-events:none}
-.toast{pointer-events:auto;display:flex;align-items:center;gap:8px;max-width:min(420px,100%);padding:6px 6px 6px 12px;border-radius:var(--r-lg);background:var(--orca-primary);color:var(--orca-primary-foreground);box-shadow:0 10px 24px #0000002e;font-size:13px;line-height:20px;animation:ab-in-up var(--ab-t-open) var(--ab-ease-out) both}
+.toast{pointer-events:auto;display:flex;align-items:center;gap:8px;max-width:min(420px,100%);padding:6px 6px 6px 12px;border-radius:var(--r-lg);background:var(--orca-primary);color:var(--orca-primary-foreground);box-shadow:0 10px 24px #0000002e;font-size:14px;line-height:20px;animation:ab-in-up var(--ab-t-open) var(--ab-ease-out) both}
 .toast.danger{background:var(--orca-destructive);color:var(--orca-destructive-foreground)}
 .toast .btn{background:color-mix(in oklab,currentColor 16%,transparent);color:inherit}
 .toast .btn:hover{background:color-mix(in oklab,currentColor 26%,transparent)}
@@ -342,7 +356,7 @@ html.dark .tabs>.ind{background:color-mix(in oklab,var(--orca-input) 60%,transpa
 .artifact-thumb-img.is-svg,.summary-image-img.is-svg{width:100%}
 .artifact-thumb-sk,.summary-image-sk{display:block;width:100%;background:var(--s-block);animation:ab-pulse 2s cubic-bezier(.4,0,.6,1) infinite}
 .artifact-thumb-sk{height:100%;min-height:80px}
-.artifact-thumb-cap{display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:5px 8px;font-size:12px;line-height:16px;color:var(--orca-muted-foreground)}
+.artifact-thumb-cap{display:flex;align-items:center;gap:4px;width:100%;min-width:0;padding:5px 8px;font-size:14px;line-height:20px;color:var(--orca-muted-foreground)}
 .artifact-thumb-fallback,.summary-image-fallback{display:flex;flex-direction:column;gap:6px;padding:8px;min-width:0}
 .summary-image-fallback{padding:10px}
 .artifact-gallery-more{align-self:flex-start}
@@ -353,7 +367,7 @@ html.dark .tabs>.ind{background:color-mix(in oklab,var(--orca-input) 60%,transpa
 .panel .summary-image-btn:focus-visible,.panel .artifact-thumb-btn:focus-visible{box-shadow:none;outline:2px solid var(--orca-ring);outline-offset:-2px}
 .summary-image-sk{height:160px}
 .summary-plain-wrap{gap:6px}
-.summary-plain-text{padding:8px 10px;border-radius:var(--r-md);background:color-mix(in oklab,var(--orca-foreground) 4%,transparent);font-size:12px;line-height:18px}
+.summary-plain-text{padding:8px 10px;border-radius:var(--r-md);background:color-mix(in oklab,var(--orca-foreground) 4%,transparent);font-size:14px;line-height:20px}
 .irow-meta{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
 .irow-summary{flex:1 1 auto;min-width:0}
 .item-time,.card-time{flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}

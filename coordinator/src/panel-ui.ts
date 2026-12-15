@@ -1,0 +1,142 @@
+export function el(tag: string, attrs: Record<string, any> = {}, ...children: any[]): HTMLElement {
+  const e = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue
+    if (k.startsWith('on')) (e as any)[k] = v
+    else if (['value', 'checked', 'indeterminate', 'disabled', 'inert'].includes(k)) (e as any)[k] = v
+    else e.setAttribute(k, String(v))
+  }
+  e.append(...children.flat(12).filter(v => v !== undefined && v !== null && v !== false).map(v => v instanceof Node ? v : document.createTextNode(String(v))))
+  return e
+}
+export const keyed = (node: HTMLElement, key: string) => { node.dataset.key = key; return node }
+export const row = (...c: any[]) => el('div', { class: 'row g2 wrap' }, c)
+export const section = (title: string, ...c: any[]) => {
+  const action = c[0] instanceof HTMLElement && (c[0].matches('button') || c[0].tagName === 'SPAN' && c[0].firstElementChild?.matches('button')) ? c.shift() : null
+  return el('section', { class: 'sec', 'aria-label': title, 'data-key': title }, el('div', { class: 'sec-h between' }, el('h2', { class: 'h2' }, title), action), c)
+}
+export const small = (s: string) => el('span', { class: 'muted xs any' }, s)
+export const card = (...c: any[]) => el('div', { class: 'card' }, c)
+export const dot = (cls = '', label = '') => el('span', { class: `dot ${cls}`, role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' })
+export const pill = (n: number) => n ? el('span', { class: 'pill' }, n) : null
+export const tag = (t: string, tone = '') => el('span', { class: `status-chip ${tone}` }, t)
+export const callout = (text: string | HTMLElement, tone = '') => el('div', { class: `callout ${tone}`, role: tone === 'danger' ? 'alert' : 'status' }, text)
+const paths = {
+  chevron: 'M9 18l6-6-6-6', back: 'M15 18l-6-6 6-6', close: 'm18 6-12 12M6 6l12 12',
+  // Lucide paths used by Orca for settings and refresh-cw.
+  refresh: 'M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8 M21 3v5h-5 M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16 M8 16H3v5',
+  settings: 'M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915Z M15 12a3 3 0 1 0-6 0 3 3 0 1 0 6 0Z',
+  home: 'm3 10 9-7 9 7v10h-6v-6H9v6H3z'
+}
+export function icon(name: keyof typeof paths, cls = '') {
+  const holder = el('span', { class: `i ${name === 'chevron' ? 'chev ' : ''}${cls}`, 'aria-hidden': 'true', 'data-key': `icon-${name}` })
+  const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path')
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '2'); svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round')
+  path.setAttribute('d', paths[name]); svg.append(path); holder.append(svg)
+  return holder
+}
+export const item = (title: string, summary: string, action?: () => any, extra?: any, subtitle?: HTMLElement, description = summary) => el(action ? 'button' : 'div', { type: action ? 'button' : undefined, class: 'item', 'aria-label': title, 'aria-description': description, onclick: action, title }, extra?.classList?.contains('dot') ? extra : null, el('span', { class: 'body' }, el('span', { class: 'trunc' }, title), subtitle ?? (summary ? bodyText(summary) : null)), !extra?.classList?.contains('dot') ? extra : null, action ? icon('chevron') : null)
+export function check(label: string, checked: boolean, change: (v: boolean) => void, options: { type?: string; name?: string; value?: string; disabled?: boolean; 'data-focus'?: string } = {}) {
+  return el('label', { class: 'opt' }, el('input', { type: 'checkbox', ...options, checked, onchange: (e: Event) => change((e.target as HTMLInputElement).checked) }), el('span', { class: 'any' }, label))
+}
+export function expansion(open: boolean, content: any, id?: string) {
+  return el('div', { class: open ? 'xp open' : 'xp', 'data-key': 'expansion', 'data-expansion': id },
+    el('div', { class: 'xp-in', inert: !open, 'aria-hidden': !open ? 'true' : undefined }, content))
+}
+export const skeleton = () => el('div', { class: 'skeleton', role: 'status', 'aria-label': '正在读取' }, [1, 2, 3].map(i => el('div', { class: `sk sk-${i}`, 'aria-hidden': 'true' })))
+export const note = (text: string, label: string, action: () => any, danger = false) => el('button', { type: 'button', class: `note${danger ? ' danger' : ''}`, onclick: action }, dot(danger ? 'bad' : 'need'), el('span', { class: 'grow any' }, text), el('span', { class: 'go' }, label, icon('chevron')))
+export const bodyText = (text: string) => el('span', { class: 'any' }, text)
+export const emptyState = (text: string) => el('p', { class: 'empty any' }, text)
+export const detailPane = (wide: boolean, closing: boolean, header: HTMLElement | null, layers: HTMLElement[]) =>
+  el('section', { class: 'pane' + (wide ? ' wide-pane' : '') + (closing ? ' closing' : ''), id: 'detail-pane',
+    inert: closing, 'aria-hidden': closing ? 'true' : undefined, 'aria-label': '详情' },
+    header, el('div', { class: 'pane-layers' }, layers))
+export const previewFailure = (cls: string, reason: string, ...actions: HTMLElement[]) =>
+  el('div', { class: cls, role: 'alert' }, bodyText(reason), row(actions))
+export const heading = (tag: string, key: string, title: string) => el(tag, { class: 'h1 grow trunc', tabindex: '-1', 'data-heading': '', 'data-key': 'heading-' + key }, title)
+export const toolbar = (top: boolean, inert: boolean, ...children: any[]) =>
+  el(top ? 'header' : 'div', { class: top ? 'top' : 'pane-top', 'data-key': top ? 'header' : 'pane-top', inert }, children)
+export function pageLayer(key: string, label: string, visible: boolean, leaving: boolean, direction: string, skip: boolean | undefined, content: any, home = false) {
+  return el('section', { class: 'layer' + (home ? ' home-layer' : '') + (!visible ? leaving ? ' out' : ' covered' : direction ? ' in-' + direction : ''),
+    'data-key': key, 'data-skip': skip ? '' : undefined, inert: !visible, 'aria-hidden': !visible ? 'true' : undefined, 'aria-label': label }, content)
+}
+
+type UIContext = {
+  form: Record<string, any>
+  key: string
+  busy: boolean
+  busyAction: string
+  clicked: (id: string) => void
+  markDirty: () => void
+  render: () => void
+}
+
+export function createPanelUI(context: UIContext) {
+  let actionIds: Record<string, number> = {}
+  const folded = new Map<string, boolean>()
+  const expandedDetails = new Set<string>()
+  const { render, markDirty } = context
+  const beginRender = () => { actionIds = {} }
+  function button(text: string, action: () => any, cls = '', disabled = false, title = '', glyph?: keyof typeof paths) {
+    const { busy, busyAction } = context
+    const label = text || title
+    const id = `${label}:${actionIds[label] = (actionIds[label] ?? 0) + 1}`, waiting = busy && id === busyAction
+    return el('button', { type: 'button', class: `btn ${cls}`, disabled: disabled || busy, title: title || text, 'data-action': id, 'aria-busy': waiting ? 'true' : undefined,
+      'aria-label': !text || cls.includes('icon') || waiting ? label : undefined, onclick: () => { context.clicked(id); void action() } },
+    waiting ? [el('span', { class: 'spinner', 'aria-hidden': 'true' }), label.startsWith('提交') ? text : '处理中…'] : [glyph ? icon(glyph) : null, text ? el('span', { class: 't trunc' }, text) : null])
+  }
+  function input(label: string, initial: any = '', type = 'text', change?: (value: string) => void, placeholder?: string, fields = context.form, feedback = false, blur?: () => void) {
+    const name = label
+    if (!feedback && !(name in fields)) fields[name] = initial
+    const e = el(type === 'textarea' ? 'textarea' : 'input', { class: 'in', type: type === 'textarea' ? undefined : type, value: feedback ? initial : fields[name], placeholder, 'data-focus': name, maxlength: type === 'password' ? 4096 : 8000,
+      oninput: (e: Event) => { const value = (e.target as HTMLInputElement).value; if (!feedback) { fields[name] = value; if (fields === context.form) markDirty() } change?.(value) },
+      ...(blur ? { onblur: blur } : {}) })
+    const caption = feedback ? label.split(' ')[0] : label
+    return el('label', { class: 'field' }, el('span', { class: 'lb' }, caption), e)
+  }
+  function select(label: string, options: Record<string, string>, initial: string, change?: (v: string) => void, placeholder?: string) {
+    const fields = context.form
+    if (!(label in fields)) fields[label] = initial
+    const s = el('select', { class: 'in', 'aria-label': label, 'data-focus': label, onchange: (e: Event) => { fields[label] = (e.target as HTMLSelectElement).value; if (fields === context.form) markDirty(); change?.(fields[label]) } }, placeholder ? el('option', { value: '', disabled: true }, placeholder) : null, Object.entries(options).map(([v, t]) => el('option', { value: v }, t))) as HTMLSelectElement
+    s.value = fields[label]
+    return el('label', { class: 'field' }, el('span', { class: 'lb' }, label), el('span', { class: 'sel' }, s))
+  }
+  function tabButtons(label: string, entries: { id: string; name: string; count?: number }[], selected: string, choose: (id: string) => void) {
+    return el('div', { class: 'tabs', role: 'tablist', 'aria-label': label, style: `--n:${entries.length};--i:${entries.findIndex(({ id }) => id === selected)}`, onkeydown: (e: KeyboardEvent) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return
+      const tablist = e.currentTarget as HTMLElement
+      const buttons = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role=tab]')), at = buttons.indexOf(document.activeElement as HTMLButtonElement)
+      e.preventDefault()
+      const next = buttons[e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : (at + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length]
+      next?.click(); next?.focus()
+    } }, el('span', { class: 'ind', 'aria-hidden': 'true' }), entries.map(({ id, name, count }) => el('button', {
+      type: 'button', role: 'tab', class: 'tab', tabindex: selected === id ? 0 : -1, 'aria-selected': String(selected === id), 'aria-controls': context.key + '-tab',
+      onclick: () => choose(id)
+    }, name, count ? el('span', { class: 'n', 'aria-hidden': 'true' }, count) : null)))
+  }
+  function fold(id: string, title: string, body: () => any, count?: number, defaultOpen = false) {
+    const open = folded.get(id) ?? defaultOpen
+    return el('div', { 'data-key': id }, el('button', { type: 'button', class: 'fold-h', 'aria-expanded': String(open), onclick: () => { folded.set(id, !open); render() } },
+      icon('chevron', 'turn'), title, count === undefined ? null : small(String(count))),
+    expansion(open, open || folded.has(id) ? el('div', { class: 'fold-b', 'data-skip': open ? undefined : '' }, open ? body() : null) : null))
+  }
+  function returnButton(title: string, action: () => void, count?: number) {
+    const control = button(title, action, 'sm back', false, '返回「' + title + '」', 'back')
+    control.setAttribute('aria-label', '返回「' + title + '」')
+    if (count) control.append(pill(count)!)
+    return control
+  }
+  function detailsToggle(key: string, bodyId: string, show: string, hide: string) {
+    const expanded = expandedDetails.has(key)
+    const control = button(expanded ? hide : show, () => {
+      if (expanded) expandedDetails.delete(key)
+      else expandedDetails.add(key)
+      render()
+    }, 'text sm details-toggle')
+    control.setAttribute('aria-expanded', String(expanded))
+    control.setAttribute('aria-controls', bodyId)
+    return { expanded, control: keyed(control, bodyId + '-toggle') }
+  }
+  return { button, input, select, tabButtons, fold, beginRender, returnButton, detailsToggle }
+}

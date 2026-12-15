@@ -1,6 +1,5 @@
 import type {} from 'orca/frame'
 import type { ArtifactRef, StreamMethod } from './link-artifacts'
-import { kindFromFilename } from './artifact-kind'
 
 export type PreviewFileInfo = { name: string; type: string; size: number; key: string; method?: StreamMethod }
 export type PreviewCached = { name: string; type: string; size: number; blob: Blob; method?: StreamMethod }
@@ -126,7 +125,7 @@ export async function previewArtifact(
   const disposeProgress = () => { if (!progressDisposed) { progressDisposed = true; progress?.dispose() } }
   if (progress) dialog.addEventListener('close', disposeProgress, { once: true })
   try {
-    let fileName: string, fileType: string, fileMethod: StreamMethod | undefined
+    let fileName: string, fileType: string
     let blob: Blob
     let rawBytes: Uint8Array | undefined
     let cached = options?.cached
@@ -138,19 +137,17 @@ export async function previewArtifact(
       disposeProgress()
       fileName = cached.name
       fileType = cached.type
-      fileMethod = cached.method
       blob = cached.blob
     } else {
       const file = await getFile().finally(disposeProgress)
       if (!dialog.open) return
       const bytes = await readArtifactBytes(file, read, () => !dialog.open)
       if (!bytes || !dialog.open) return
-      fileName = file.name; fileType = file.type; fileMethod = file.method
+      fileName = file.name; fileType = file.type
       rawBytes = bytes
       blob = new Blob([bytes], { type: file.type })
     }
-    status.textContent = !ref ? '' : kindFromFilename(fileName) === 'web'
-      ? '对方共享的是单个网页文件，可直接点击成果打开，或保存到本机。' : fileMethod ? methodLabel(fileMethod) : ''
+    status.textContent = ''
     const save = document.createElement('button')
     save.textContent = '保存到本机'
     save.onclick = async () => {
