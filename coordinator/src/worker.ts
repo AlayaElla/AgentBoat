@@ -331,6 +331,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
         return links.send(input)
       }
       case 'configure': return links.configure(input)
+      case 'retry-listen': return links.retryListen()
       case 'rename': return links.rename(input)
       case 'invite': return links.invite()
       case 'cancel-invite': return links.cancelInvite()

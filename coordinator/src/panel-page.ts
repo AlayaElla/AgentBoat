@@ -2379,10 +2379,27 @@ function peerPage() {
 function linksPage() {
   if (all.linksError) return connectionDirectoryIssue(all.linksError)
   const s = all.links!
+  const address = (host: string) => host.includes(':') ? `[${host}]` : host
+  const host = s.detectedHost
   const name = input('工作间名称', s.name, 'text', () => render())
   const invitation: LinksSnapshot['invitation'] = form.invitation
   const code = invitation ? el('textarea', { class: 'in', rows: 2, readonly: true, 'aria-label': '邀请连接码', 'data-focus': '邀请连接码', value: invitation.code }) as HTMLTextAreaElement : null
   return [
+    s.error ? card(callout(s.error, 'danger'), small(`监听地址：${address(s.host)}:${s.port}`),
+      row(button('重试监听', () => act(async () => {
+        all.links = await req('workspace.links', { operation: 'retry-listen' })
+        if (all.links?.listening) notice = '监听已恢复'
+      }, false), 'primary'),
+      host && host !== s.host ? button(`改用 ${host}`, () => act(async () => {
+        const url = s.publicUrl ? new URL(s.publicUrl) : undefined
+        if (url && url.hostname === new URL('http://' + address(s.host)).hostname) url.hostname = address(host)
+        all.links = await req('workspace.links', { operation: 'configure', revision: s.revision, enabled: s.enabled,
+          host, port: s.port, publicUrl: url?.origin ?? '', tls: s.tls })
+        if (form['监听 IP'] === s.host) delete form['监听 IP']
+        if (form['访问地址'] === s.publicUrl) delete form['访问地址']
+        delete form.invitation
+        if (all.links?.listening) notice = '监听地址已更新'
+      }, false)) : null)) : null,
     name, button('保存名称', () => act(async () => {
       all.links = await req('workspace.links', { operation: 'rename', revision: s.revision, name: form['工作间名称'] })
       form['工作间名称'] = all.links!.name

@@ -98,7 +98,7 @@ async function setup(options = {}, hub) {
           { agent: 'codex', role: 'worker', state: 'work', title: '正在检查布局', taskTitle: '核对布局', since: now - 180_000 },
           { agent: 'codex', role: 'worker', state: 'done', title: '页面检查完成', since: now - 360_000 }
         ] } }] } } : {}) });
-    const links = { version: 1, revision: 1, workspaceId: 'self', name: '我的工作间', enabled: false, host: '127.0.0.1', port: 0, publicUrl: '', tls: false, listening: '', error: '', peers: [p('up', 'above'), p('down', 'below'), p('off', 'below', 'offline'), p('side', 'peer'), p('free', undefined), p('pending', undefined, 'pending')] };
+    const links = { version: 1, revision: 1, workspaceId: 'self', name: '我的工作间', enabled: false, host: '127.0.0.1', port: 0, publicUrl: '', tls: false, listening: '', error: '', ...options.listener, peers: [p('up', 'above'), p('down', 'below'), p('off', 'below', 'offline'), p('side', 'peer'), p('free', undefined), p('pending', undefined, 'pending')] };
     if (options.delegatedFeedback) {
       const project = links.peers[0].report.projects[0];
       Object.assign(project, { id: 'p1', name: '对方示例项目', feedback: { revision: 4, tasks: [
@@ -420,6 +420,16 @@ async function setup(options = {}, hub) {
       }
       if (name === 'workspace.links') {
         if (input.operation === 'read') return clone(links);
+        if (input.operation === 'retry-listen' || input.operation === 'configure') {
+          if (input.operation === 'configure') {
+            const { host, port, tls, publicUrl, enabled } = input;
+            Object.assign(links, { host, port, tls, publicUrl, enabled, revision: links.revision + 1 });
+          }
+          links.error = window.fixture.retryError || '';
+          links.listening = links.error ? '' : `${links.tls ? 'https' : 'http'}://${links.host}:${links.port}`;
+          delete links.detectedHost;
+          return clone(links);
+        }
         if (input.operation === 'invite') {
           if (window.fixture.inviteError) throw Error(window.fixture.inviteError);
           Object.assign(links, { enabled: true, host: '100.64.0.42', port: 43123, publicUrl: 'http://100.64.0.42:43123', listening: 'http://100.64.0.42:43123' });
@@ -2293,6 +2303,41 @@ try {
     assert.equal(await currentLayer().locator('input,textarea').count(), 0);
     await home();
   });
+  const listener = { enabled: true, host: '100.110.72.103', port: 50815, publicUrl: 'http://100.110.72.103:50815',
+    error: '无法监听 Tailscale 地址 100.110.72.103:50815（网卡未就绪，请检查 Tailscale 是否在线，就绪后将自动重试）' };
+  await setup({ listener });
+  await test('listener warning opens connection settings, updates on failure and clears after retry', async () => {
+    const banner = page.locator('.note.danger').filter({ hasText: listener.error });
+    await banner.getByText('去核对').click();
+    await page.getByRole('alert').filter({ hasText: listener.error }).waitFor();
+    await page.getByText('监听地址：100.110.72.103:50815', { exact: true }).waitFor();
+    const retry = page.getByRole('button', { name: '重试监听', exact: true });
+    await page.evaluate(() => { fixture.retryError = '端口 50815 已被占用（100.110.72.103:50815），请更换监听端口后重试'; });
+    await retry.click();
+    await page.getByRole('alert').filter({ hasText: '端口 50815 已被占用' }).waitFor();
+    await page.evaluate(() => { fixture.retryError = ''; });
+    await retry.click();
+    await page.getByRole('status').filter({ hasText: '监听已恢复' }).waitFor();
+    assert.equal(await retry.count(), 0);
+    await home();
+    assert.equal(await page.locator('.note.danger').filter({ hasText: '50815' }).count(), 0);
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.links').map(c => c.input)),
+      [{ operation: 'retry-listen' }, { operation: 'retry-listen' }]);
+  });
+  for (const publicUrl of [listener.publicUrl, 'https://office.example.com:8443']) {
+    const detectedHost = '100.64.0.42';
+    await setup({ listener: { ...listener, publicUrl, detectedHost, error: `监听地址不可用，检测到当前 Tailscale 地址已变为 ${detectedHost}` } });
+    await test(`switching Tailscale IP updates only the old host in ${publicUrl}`, async () => {
+      await page.locator('.note.danger').filter({ hasText: detectedHost }).click();
+      await page.getByRole('button', { name: '高级', exact: true }).click();
+      assert.equal(await page.getByLabel('监听 IP', { exact: true }).inputValue(), listener.host);
+      await page.getByRole('button', { name: `改用 ${detectedHost}`, exact: true }).click();
+      await page.getByRole('status').filter({ hasText: '监听地址已更新' }).waitFor();
+      assert.equal(await page.getByLabel('监听 IP', { exact: true }).inputValue(), detectedHost);
+      assert.equal(await page.getByLabel('访问地址', { exact: true }).inputValue(), publicUrl === listener.publicUrl ? 'http://100.64.0.42:50815' : publicUrl);
+      assert.equal(await page.evaluate(() => fixture.links.listening), 'http://100.64.0.42:50815');
+    });
+  }
   await setup();
   await test('connection keeps advanced settings collapsed; invite copies and join needs only a code', async () => {
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
@@ -2303,7 +2348,7 @@ try {
     assert.equal(await advanced.locator('.fold-h').getAttribute('aria-expanded'), 'false');
     for (const label of ['监听 IP', '端口', '访问地址', 'TLS', 'TLS 证书', 'TLS 私钥']) assert.equal(await advanced.getByLabel(label, { exact: true }).isVisible(), false);
     assert.equal(await join.isDisabled(), true);
-    await page.evaluate(() => { fixture.inviteError = '无法监听，请检查地址、端口和 TLS 证书'; });
+    await page.evaluate(message => { fixture.inviteError = message; }, listener.error);
     await invite.click();
     await page.getByRole('alert').filter({ hasText: '无法监听' }).waitFor();
     assert.equal(await page.getByRole('button', { name: '复制连接码' }).count(), 0);

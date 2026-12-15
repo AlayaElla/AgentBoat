@@ -19,6 +19,7 @@ import { projectArtifactLocation } from './runtime'
 
 type Scope = 'none' | 'summary' | 'details'
 const catalogPollMin = 2_000, catalogPollMax = 8_000
+const listenRetryMin = 3_000, listenRetryMax = 30_000
 export interface Sharing { scope: Scope; allProjects: boolean; projectIds: string[]; delegateFeedback?: boolean }
 export type FeedbackTask = Pick<Task, 'id' | 'title' | 'phase' | 'blockedRevision' | 'blockedStatus'> & {
   decisions: (Omit<Task['decisions'][number], 'history'> & { hasSummaryImage?: true })[]
@@ -46,7 +47,7 @@ interface LinkData {
   enabled: boolean; host: string; port: number; publicUrl: string; tls: boolean; peers: Peer[]
 }
 export interface LinksSnapshot extends Omit<LinkData, 'peers'> {
-  listening: string; error: string
+  listening: string; error: string; detectedHost?: string
   peers: (Peer & { status: 'connected' | 'offline' | 'pending'; receivedAt?: string; report?: SharedReport; offlineFeedback?: Pick<SharedReport['projects'][number], 'id' | 'name' | 'feedback'>[] } & Partial<Awaited<ReturnType<LinkMessages['summarize']>>>)[]
   invitation?: { code: string; expiresAt: string }
 }
@@ -86,6 +87,12 @@ export function endpoint(value: unknown): string {
   if (u.username || u.password || u.search || u.hash || u.pathname !== '/' ||
     !(u.protocol === 'https:' || u.protocol === 'http:' && httpNetwork(u.hostname))) fail('仅回环或 Tailscale 地址可使用 HTTP，其余地址须使用 HTTPS；地址不能含路径、凭据或参数')
   return u.origin
+}
+function listenAddress(d: Pick<LinkData, 'host' | 'port'>) {
+  return `${isIP(d.host) === 6 ? `[${d.host}]` : d.host}:${d.port}`
+}
+function tlsError(d: LinkData) {
+  return `TLS 证书或私钥无效（${listenAddress(d)}），请检查证书与私钥设置`
 }
 function validateListener(d: Pick<LinkData, 'host' | 'port' | 'publicUrl' | 'tls' | 'enabled'>) {
   if (!isIP(d.host) || d.host === '0.0.0.0' || /^[:0]+$/.test(d.host) || !Number.isInteger(d.port) || d.port < 0 || d.port > 65535) fail('请填写明确的监听 IP 与 0–65535 端口，不能绑定所有地址')
@@ -401,6 +408,9 @@ export class WorkspaceLinks {
   private recentActivity?: { at: number; result: Promise<LocalActivity> }
   private initial: LinkData = { version: 1, revision: 0, workspaceId: randomUUID(), name: '我的工作间', enabled: false, host: '127.0.0.1', port: 0, publicUrl: '', tls: false, peers: [] }
   private server?: http.Server | https.Server
+  private detectedHost?: string
+  private listenRetry?: ReturnType<typeof setTimeout>
+  private listenDelay = listenRetryMin
   private timer?: ReturnType<typeof setInterval>
   private catalogTimer?: ReturnType<typeof setTimeout>
   private catalogDelay = catalogPollMin
@@ -451,17 +461,12 @@ export class WorkspaceLinks {
   }
   async snapshot(includeMessages = false): Promise<LinksSnapshot> {
     const { d, summaries } = await this.serial(async () => {
-      const d = await this.data(); let changed = false
-      for (const p of d.peers) {
-        const incoming = this.incoming.get(p.id)
-        if (incoming && Date.now() - Date.parse(incoming.receivedAt) >= 35_000 && p.lastSyncAt !== incoming.receivedAt) { p.lastSyncAt = incoming.receivedAt; changed = true }
-      }
-      if (changed) await this.save(d)
+      const d = await this.data()
       const records = includeMessages ? await this.messages.data() : undefined
       const summaries = records ? await Promise.all(d.peers.map(p => this.messages.summarize(records, p.id))) : []
       return { d, summaries }
     })
-    return { ...d, listening: this.listening, error: this.error, peers: d.peers.map((p, i) => {
+    return { ...d, listening: this.listening, error: this.error, ...(this.detectedHost && { detectedHost: this.detectedHost }), peers: d.peers.map((p, i) => {
       const incoming = this.incoming.get(p.id), fresh = incoming && !incoming.offline && Date.now() - Date.parse(incoming.receivedAt) < 35_000
       const offlineFeedback = !fresh && incoming ? incoming.report.projects.filter(p => p.feedback?.tasks.length).map(({ id, name, feedback }) => ({ id, name, feedback })) : []
       return { ...p, status: fresh ? 'connected' : p.state === 'pending' ? 'pending' : 'offline',
@@ -471,6 +476,7 @@ export class WorkspaceLinks {
     }) }
   }
   async configure(input: Record<string, any>) {
+    const generation = this.stopGeneration
     await this.serial(async () => {
       const d = await this.data()
       if (d.revision !== input.revision) fail('连接设置已更新，请刷新后再保存')
@@ -481,11 +487,14 @@ export class WorkspaceLinks {
       if (input.certificate || input.privateKey) {
         if (!input.certificate || !input.privateKey) fail('请同时填写证书与私钥')
         // Validate before changing either live listener or secret storage.
-        https.createServer({ cert: input.certificate, key: input.privateKey }).close()
+        try { https.createServer({ cert: input.certificate, key: input.privateKey }).close() }
+        catch { fail(tlsError(next)) }
         await this.orca.secrets.set('workspace-links-tls', JSON.stringify({ cert: input.certificate, key: input.privateKey }))
       }
       if (input.enabled && input.tls && !await this.orca.secrets.get('workspace-links-tls')) fail('请填写 TLS 证书与私钥')
       await this.save(next)
+      if (generation !== this.stopGeneration) return
+      this.resetListenRetry()
       await this.listen(next)
     })
     this.changed(); return this.snapshot()
@@ -505,9 +514,9 @@ export class WorkspaceLinks {
       if (this.running || generation !== this.stopGeneration) return
       const d = await this.data()
       if (generation !== this.stopGeneration) return
+      this.running = true
       await this.listen(d)
       if (generation !== this.stopGeneration) { this.closeListener(); return }
-      this.running = true
       for (const p of d.peers) this.watch(p)
       this.syncTimers(d.peers)
     })
@@ -553,29 +562,108 @@ export class WorkspaceLinks {
     this.catalogDelay = catalogPollMin
     this.scheduleCatalog()
   }
+  private resetListenRetry() {
+    clearTimeout(this.listenRetry)
+    this.listenRetry = undefined
+    this.listenDelay = listenRetryMin
+  }
+  private scheduleListenRetry() {
+    if (!this.running || this.listening || this.listenRetry) return
+    const timer = setTimeout(() => {
+      void this.restoreListener(timer).catch(() => {
+        // A transient storage failure must not end recovery.
+        if (this.listenRetry !== timer) return
+        this.listenRetry = undefined
+        this.scheduleListenRetry()
+      })
+    }, this.listenDelay)
+    timer.unref()
+    this.listenRetry = timer
+    this.listenDelay = Math.min(this.listenDelay * 2, listenRetryMax)
+  }
+  private async restoreListener(timer?: ReturnType<typeof setTimeout>, sync = true) {
+    const generation = this.stopGeneration
+    await this.serial(async () => {
+      if (generation !== this.stopGeneration || this.listening || timer && timer !== this.listenRetry) return
+      const d = await this.data()
+      if (generation !== this.stopGeneration) return
+      if (!d.enabled) { this.resetListenRetry(); return }
+      if (timer) this.listenRetry = undefined
+      else this.resetListenRetry()
+      const { error, detectedHost } = this
+      await this.listen(d)
+      if (generation !== this.stopGeneration) return
+      if (this.listening || this.error !== error || this.detectedHost !== detectedHost) this.changed()
+      if (this.listening && sync) void this.refreshPeers().catch(() => {})
+    })
+  }
+  async retryListen() {
+    await this.restoreListener()
+    return this.snapshot()
+  }
+  private listenFailed(d: LinkData, cause: unknown) {
+    this.closeListener()
+    this.detectedHost = undefined
+    const address = listenAddress(d), code = (cause as NodeJS.ErrnoException)?.code
+    if (code === 'invalid_request' && cause instanceof Error) this.error = cause.message
+    else if (code === 'EADDRNOTAVAIL') {
+      if (httpNetwork(d.host) === 'tailscale') {
+        const detected = this.chooseHost()
+        if (detected !== d.host && httpNetwork(detected) === 'tailscale') {
+          this.detectedHost = detected
+          this.error = `监听地址 ${address} 不可用，检测到当前 Tailscale 地址已变为 ${detected}，请在连接设置中更新监听地址`
+        } else this.error = `无法监听 Tailscale 地址 ${address}（网卡未就绪，请检查 Tailscale 是否在线，就绪后将自动重试）`
+      } else this.error = `无法监听 ${address}（本机未找到该地址，请检查监听 IP，就绪后将自动重试）`
+    } else if (code === 'EADDRINUSE') this.error = `端口 ${d.port} 已被占用（${address}），请更换监听端口后重试`
+    else if (code === 'EACCES') this.error = `没有权限监听 ${address}，请更换监听端口`
+    else if (d.tls && (cause instanceof SyntaxError || /^ERR_(OSSL|TLS)_/.test(code || ''))) this.error = tlsError(d)
+    else this.error = `无法监听 ${address}，请检查监听地址与端口${d.tls ? '和 TLS 证书' : ''}`
+    this.scheduleListenRetry()
+  }
   private async listen(d: LinkData) {
+    const generation = this.stopGeneration
     this.closeListener()
     this.error = ''
-    if (d.enabled) {
-      try {
-        validateListener(d)
-        const network = d.tls ? undefined : httpNetwork(d.host)
-        const serve = (q: http.IncomingMessage, s: http.ServerResponse) => {
-          if (network === 'tailscale' && httpNetwork(q.socket.remoteAddress || '') !== network) { s.writeHead(403).end(); return }
-          void this.serve(q, s)
-        }
-        this.server = d.tls ? https.createServer(JSON.parse(await this.orca.secrets.get('workspace-links-tls') || '{}'), serve) : http.createServer(serve)
-        this.server.requestTimeout = streamTimeout; this.server.headersTimeout = 5000; this.server.maxConnections = 4 * maxPeers + 16
-        await new Promise<void>((resolve, reject) => { this.server!.once('error', reject); this.server!.listen(d.port, d.host, resolve) })
-        this.listening = `${d.tls ? 'https' : 'http'}://${isIP(d.host) === 6 ? `[${d.host}]` : d.host}:${(this.server.address() as AddressInfo).port}`
-        this.server.on('error', () => { this.closeListener(); this.error = '监听已停止，请检查地址与端口'; this.changed() })
-        this.error = ''
-      } catch { this.closeListener(); this.error = '无法监听，请检查地址、端口和 TLS 证书' }
+    this.detectedHost = undefined
+    if (!d.enabled) return this.resetListenRetry()
+    try {
+      validateListener(d)
+      const network = d.tls ? undefined : httpNetwork(d.host)
+      const serve = (q: http.IncomingMessage, s: http.ServerResponse) => {
+        if (network === 'tailscale' && httpNetwork(q.socket.remoteAddress || '') !== network) { s.writeHead(403).end(); return }
+        void this.serve(q, s)
+      }
+      let server: http.Server | https.Server
+      if (d.tls) {
+        try {
+          const credentials = JSON.parse(await this.orca.secrets.get('workspace-links-tls') || '{}')
+          if (!credentials.cert || !credentials.key) fail(tlsError(d))
+          server = https.createServer(credentials, serve)
+        } catch { fail(tlsError(d)) }
+      } else server = http.createServer(serve)
+      if (generation !== this.stopGeneration) { server.close(); return }
+      server.requestTimeout = streamTimeout; server.headersTimeout = 5000; server.maxConnections = 4 * maxPeers + 16
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(d.port, d.host, () => { server.off('error', reject); resolve() })
+      })
+      if (generation !== this.stopGeneration) { server.close(); return }
+      this.server = server
+      this.listening = `${d.tls ? 'https' : 'http'}://${listenAddress({ host: d.host, port: (server.address() as AddressInfo).port })}`
+      this.resetListenRetry()
+      server.on('error', cause => {
+        if (server !== this.server) return
+        this.listenFailed(d, cause)
+        this.changed()
+      })
+    } catch (cause) {
+      if (generation === this.stopGeneration) this.listenFailed(d, cause)
     }
   }
   private closeListener() { this.server?.closeAllConnections(); this.server?.close(); this.server = undefined; this.listening = ''; this.invitation = undefined }
   stop() {
     this.running = false
+    this.resetListenRetry()
     this.hasPeers = false
     this.signalAgain = false
     this.stopGeneration++
@@ -995,12 +1083,26 @@ export class WorkspaceLinks {
     })().catch(() => {}).finally(() => { if (this.watchers.get(p.id) === watcher) this.watchers.delete(p.id) })
   }
   private async refreshPeers(background = false) {
-    const d = await this.serial(() => this.data())
+    const d = await this.serial(async () => {
+      const d = await this.data()
+      // Persist expired heartbeats during sync, keeping panel snapshots read-only.
+      let changed = false
+      for (const p of d.peers) {
+        const incoming = this.incoming.get(p.id)
+        if (incoming && Date.now() - Date.parse(incoming.receivedAt) >= 35_000 && p.lastSyncAt !== incoming.receivedAt) { p.lastSyncAt = incoming.receivedAt; changed = true }
+      }
+      if (changed) await this.save(d)
+      return d
+    })
     const peers = d.peers.filter(p => p.endpoint && (!background || this.incoming.get(p.id)?.offline ||
       !this.incoming.has(p.id) || Date.now() - (this.watchers.get(p.id)?.waitedAt ?? 0) >= 35_000))
     await Promise.all(peers.map(p => this.sync(p.id)))
   }
-  async refresh() { await this.refreshPeers(); return this.snapshot() }
+  async refresh() {
+    if (!this.listening) await this.restoreListener(undefined, false)
+    await this.refreshPeers()
+    return this.snapshot()
+  }
   private async packet(p: Peer, outgoing: SharedReport | undefined, receipts: Receipts, version?: string, reply?: FeedbackReply, feedbackOnly = false, includeFeedback = true) {
     const sending = includeFeedback ? this.unsentFeedback(p.id) : undefined
     const artifact = feedbackOnly ? undefined : await this.artifacts.packet(p.id, ref => this.artifactSource(p, ref))

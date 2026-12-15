@@ -833,6 +833,120 @@ test('HTTP addresses and automatic interface choice use the same Tailscale bound
   assert.equal(invitationHost({ ...regular, vpn: [v6, v4('100.64.0.1')] }), '100.64.0.1')
 })
 
+timedTest('listener diagnoses unavailable interfaces, changed Tailscale IPs and permission errors without suggesting TLS', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let detected = '127.0.0.1', code = 'EADDRNOTAVAIL'
+  const { links, counts } = await instance('local', false, () => detected)
+  const bind = t.mock.method(http.Server.prototype, 'listen', () => { throw Object.assign(Error(), { code }) })
+  try {
+    await links.start()
+    const s = await links.configure({ revision: 0, enabled: true, tls: false, host: '100.110.72.103', port: 50815 })
+    assert.match(s.error, /Tailscale 地址 100\.110\.72\.103:50815.*网卡未就绪.*自动重试/)
+    assert.equal(s.detectedHost, undefined)
+    const changes = counts.changes
+    detected = '100.64.0.42'
+    t.mock.timers.tick(3000)
+    const next = await links.snapshot()
+    assert.equal(next.detectedHost, detected)
+    assert.ok(next.error.includes(detected))
+    assert.equal(counts.changes, changes + 1)
+    const local = await links.configure({ ...s, host: '127.0.0.1' })
+    assert.match(local.error, /127\.0\.0\.1:50815.*本机未找到该地址/)
+    assert.equal(local.detectedHost, undefined)
+    code = 'EACCES'
+    const denied = await links.retryListen()
+    assert.match(denied.error, /没有权限监听 127\.0\.0\.1:50815/)
+    code = 'UNKNOWN'
+    const unknown = await links.retryListen()
+    assert.match(unknown.error, /127\.0\.0\.1:50815.*地址与端口/)
+    for (const result of [s, next, local, denied, unknown]) assert.ok(!result.error.includes('TLS'))
+    await links.configure({ ...local, enabled: false })
+    const attempts = bind.mock.callCount()
+    t.mock.timers.tick(30_000)
+    assert.equal((await links.snapshot()).error, '')
+    assert.equal(bind.mock.callCount(), attempts)
+  } finally { links.stop() }
+})
+
+test('listener preserves validation messages and rejects missing, corrupt or unusable TLS credentials', async () => {
+  const { links, storage, secrets } = await instance('local', false)
+  const data = { ...await links.snapshot(), enabled: true, tls: true, port: 50815 }
+  try {
+    storage.set('workspace.links', { ...data, host: '0.0.0.0' })
+    await links.start()
+    assert.match((await links.snapshot()).error, /不能绑定所有地址/)
+    storage.set('workspace.links', data)
+    for (const secret of ['', '{', JSON.stringify({ cert: 'bad', key: 'bad' })]) {
+      secrets.set('workspace-links-tls', secret)
+      assert.match((await links.retryListen()).error, /TLS 证书或私钥无效.*127\.0\.0\.1:50815/)
+    }
+  } finally { links.stop() }
+})
+
+timedTest('busy startup port backs off, recovers and syncs peers; stop cancels runtime error retries', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { links, storage, counts } = await instance('local', false)
+  const blocker = http.createServer()
+  await new Promise<void>(resolve => blocker.listen(0, '127.0.0.1', resolve))
+  const port = (blocker.address() as AddressInfo).port
+  storage.set('workspace.links', { ...await links.snapshot(), enabled: true, port })
+  const bind = t.mock.method(http.Server.prototype, 'listen')
+  const sync = t.mock.method(links as any, 'refreshPeers')
+  try {
+    await links.start()
+    const failed = await links.snapshot()
+    assert.ok(failed.error.includes(`端口 ${port} 已被占用（127.0.0.1:${port}）`))
+    assert.ok(!failed.error.includes('TLS'))
+    for (const ms of [3000, 6000, 12000, 24000, 30000, 30000]) {
+      const attempts = bind.mock.callCount()
+      t.mock.timers.tick(ms - 1)
+      assert.equal((await links.snapshot()).error, failed.error)
+      assert.equal(bind.mock.callCount(), attempts)
+      t.mock.timers.tick(1)
+      assert.equal((await links.snapshot()).error, failed.error)
+      assert.equal(bind.mock.callCount(), attempts + 1)
+    }
+    assert.equal(counts.changes, 0)
+    await new Promise<void>(resolve => blocker.close(() => resolve()))
+    t.mock.timers.tick(30_000)
+    const restored = await links.snapshot()
+    assert.equal(restored.listening, `http://127.0.0.1:${port}`)
+    assert.equal(restored.error, '')
+    assert.equal(counts.changes, 1)
+    assert.equal(sync.mock.callCount(), 1)
+    const interrupt = () => (links as any).server.emit('error', Object.assign(Error(), { code: 'EACCES' }))
+    interrupt()
+    assert.match((await links.snapshot()).error, /没有权限监听/)
+    t.mock.timers.tick(3000)
+    assert.equal((await links.snapshot()).listening, restored.listening)
+    interrupt()
+    links.stop()
+    const attempts = bind.mock.callCount()
+    t.mock.timers.tick(30_000)
+    assert.equal((await links.snapshot()).listening, '')
+    assert.equal(bind.mock.callCount(), attempts)
+    assert.equal((links as any).listenRetry, undefined)
+  } finally { blocker.close(); links.stop() }
+})
+
+test('retryListen and refresh immediately restore a failed listener without disrupting healthy invitations', async () => {
+  const { links } = await instance('local')
+  try {
+    await links.start()
+    for (const operation of ['retryListen', 'refresh'] as const) {
+      ;(links as any).server.emit('error', Object.assign(Error(), { code: 'EADDRNOTAVAIL' }))
+      assert.equal((await links.snapshot()).listening, '')
+      const restored = await links[operation]()
+      assert.ok(restored.listening)
+      assert.equal(restored.error, '')
+      const { invitation } = await links.invite()
+      await links[operation]()
+      assert.ok((links as any).invitation)
+      assert.ok(invitation)
+    }
+  } finally { links.stop() }
+})
+
 test('one-click invite binds the selected address and keeps the assigned port after restart; joining needs only the code', async () => {
   let chosen = 0
   const a = await instance('A', false, () => { chosen++; return '127.0.0.1' }), b = await instance('B', false)
