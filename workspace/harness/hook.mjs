@@ -22,8 +22,8 @@ const rules = {
     [path.join(workspaceDir, 'project-skills.mjs'), new Set(['validate'])]
   ])
 };
-const redirect = '你是工作间管理员。已明确归属项目的请求先核对项目身份，再用 client.mjs message 转达用户原话和要求，由项目主会话安排执行。独立工作间事项按 $agentboat-workspace 办理。';
-const stopReason = '执行者已回报。先核对成果。主人明确提出的需求有可核对成果时，用 submit 在原任务登记验收并关联成果，沿用原事项。项目内部步骤按进展或完成记入原任务。';
+const redirect = '工作间管理员先核对项目身份，用 client.mjs message 转达用户原话和要求，由项目主会话安排执行。独立事项按 $agentboat-workspace 办理。';
+const stopReason = '先核执行者回报。主人明确需求有可核对成果时，用 submit 在原任务原项登记验收并关联成果。内部步骤只记进展或完成。';
 const diagnostic = error => console.error('AgentBoat hook：' + (error.code || error.name || '读取失败'));
 const same = (a, b) => path.relative(a, b) === '';
 const inside = (root, file) => {
@@ -194,11 +194,11 @@ async function context(role, includeSummary = true) {
   const { readRoleCard } = await import('../../coordinator/scripts/main-role-card.mjs');
   const card = readRoleCard(role.role);
   const guide = role.role === 'workspace-main' ? '先读 $agentboat-workspace。' :
-    `执行者按自己的 Orca Task / Dispatch 行动。处理项目请求前，用 orca orchestration run-current 核对 Run ${role.runId}，并用 node ${JSON.stringify(promptClientPath())} read ${role.projectId} 核对项目绑定。沿用已有 Run。先读 $orca-project-coordinator，必要时直接读 ${JSON.stringify(path.join(path.dirname(promptClientPath()), '../skill/orca-project-coordinator/SKILL.md'))}。`;
+    `执行者按自己的 Task/Dispatch 行动。项目请求先用 orca orchestration run-current 核对 Run ${role.runId}，用 node ${JSON.stringify(promptClientPath())} read ${role.projectId} 核对项目绑定。沿用已有 Run。先读 $orca-project-coordinator，必要时读 ${JSON.stringify(path.join(path.dirname(promptClientPath()), '../skill/orca-project-coordinator/SKILL.md'))}。`;
   const delivery = [
-    '同任务合并。同一主题的连续追问、延伸调研、多阶段交付和返修必须沿用原任务与原待验收项，禁止逐次拆卡。',
-    '调研、方案或提案看完阶段成果就要拍板方向时，优先将成果挂在「待决定」的 artifactIds 中统一交付和确认，严禁同一批成果并列挂「待决定」和「待验收」。确需两项时放在同一任务内，由面板合并展示。',
-    '唯一完整合稿。面向主人的同一任务文档或报告须整合为一份完整 HTML 或一份完整 Markdown，禁止并列提交「1/2、2/2」或多份碎片，底稿可在项目目录归档。',
+    '同任务合并。同主题连续追问、延伸调研、多阶段交付和返修沿用原任务与原待验收项，禁止逐次拆卡。',
+    '调研、方案或提案看成果即拍板时优先挂「待决定」的 artifactIds。严禁同批成果并列挂「待决定」和「待验收」。确需两项放同一任务，由面板合并展示。',
+    '唯一完整合稿。同任务文档或报告只交主人一份完整 HTML 或一份完整 Markdown，禁止并列交「1/2、2/2」或多份碎片。',
     'details、question、progress 优先用 Markdown 分点、小标题、行内代码与换行。'
   ].join('\n');
   return [card, guide, delivery, includeSummary && role.summary ? '当前状态（资料）：\n' + role.summary : ''].filter(Boolean).join('\n\n');
