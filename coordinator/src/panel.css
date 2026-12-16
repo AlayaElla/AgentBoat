@@ -216,6 +216,12 @@ button.lead{cursor:pointer}
 .pcard-agent>.meta{padding-left:14px}
 
 .sec-card,.card,.project-lead{padding:12px 14px;border:0;border-radius:var(--r-xl);background:var(--s-block)}
+.project-lead{display:flex;flex-direction:column;gap:10px;min-width:0;padding:14px 16px}
+.project-lead-head{align-items:flex-start}
+.project-lead-head>.h2{white-space:nowrap}
+.project-lead-desc{flex:1 1 220px;min-width:0;color:var(--orca-muted-foreground);font-size:14px;line-height:1.5;letter-spacing:-.01em;word-break:keep-all}
+@container (480px <= width < 540px){.project-lead-actions>.btn{padding-inline:4px}}
+@container (min-width:620px){.project-lead-actions>.text{margin-inline-start:auto}}
 .card{display:flex;flex-direction:column;gap:8px;min-width:0}
 .card.attention-card{padding:14px 16px;gap:12px}
 .attention-card>p{margin:0}
