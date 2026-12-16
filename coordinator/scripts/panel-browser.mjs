@@ -141,6 +141,8 @@ async function setup(options = {}, hub) {
         details: [
           '## 交付核对', '请在 **浅色和深色** 主题下检查面板。', '切换主题后，已展开的说明应保持原样。',
           '', '1. 打开设置，检查五个分组的标题和连接状态。', '2) 拖动分栏，确认 `TopLords` 的任务标题保持单行。',
+          '', '| 文件 | 压缩前 | 压缩后 | 节省 | 状态 |', '| :--- | ---: | ---: | ---: | :---: |',
+          '| [源码](src/main.ts) | 128 | 96 | 32 | 完成 |',
           '', '完整记录见 [测试报告](https://example.org/reports/panel)。', 'https://example.org/agentboat/reports/v0.3.0/layout-and-keyboard-navigation/acceptance/desktop/light-and-dark'
         ].join('\n') }];
       const other = clone(project);
@@ -783,6 +785,7 @@ try {
         const md = e.firstElementChild;
         return getComputedStyle(e).maxHeight === 'none' && md.scrollHeight <= e.clientHeight + 1 &&
           md.querySelector('h2').textContent === '交付核对' && md.querySelector('strong').textContent === '浅色和深色' &&
+          md.querySelector('.table-wrap td').textContent === '源码' && md.querySelectorAll('th').length === 5 &&
           md.querySelectorAll('ol > li').length === 2 && md.querySelector('code').textContent === 'TopLords' &&
           md.querySelector('p > br') && md.querySelectorAll('a').length === 2 && md.scrollWidth <= md.clientWidth;
       }), true);
@@ -820,6 +823,8 @@ try {
         '- 一', '* 二', '1. 三', '2) 四', '> 引用', '---',
         '```html', '<script>window.evil = true</script>', '```',
         '[报告](https://example.org/report) http://example.org/plain',
+        '文件 | 说明 | 结果', ':--- | :---: | ---:', '[源码](src/main.ts) | **安全** | [报告](https://example.org/ok)',
+        '[本机](file:///secret) [脚本](vbscript:evil)',
         '[不可执行](javascript:alert(1)) [禁用](data:text/html,unsafe)',
         '<img src=x onerror="window.evil=true">', '###### 结束'
       ].join('\n');
@@ -841,9 +846,12 @@ try {
         md.querySelectorAll('ol > li,ul > li').length === 4 && !!md.querySelector('blockquote + hr') &&
         md.querySelector('pre > code').textContent === '<script>window.evil = true</script>' &&
         !md.querySelector('img,script,[onerror]') && !window.evil &&
-        md.querySelectorAll('a').length === 2 && [...md.querySelectorAll('a')].every(a =>
+        md.querySelector('.table-wrap td').textContent === '源码' &&
+        md.querySelector('td[align=center] strong').textContent === '安全' &&
+        md.querySelector('td[align=right] a').href === 'https://example.org/ok' &&
+        md.querySelectorAll('a').length === 3 && [...md.querySelectorAll('a')].every(a =>
           ['http:', 'https:'].includes(a.protocol) && a.target === '_blank' && a.rel === 'noopener noreferrer') &&
-        md.textContent.includes('javascript:') && md.textContent.includes('data:') &&
+        !/javascript:|data:|vbscript:|file:|\]\(|文件 \|/.test(md.textContent) && md.textContent.includes('不可执行') &&
         getComputedStyle(e).transitionProperty.includes('grid-template-rows') && e.clientHeight < md.scrollHeight;
     }), true);
     await body.getByRole('button', { name: '展开说明' }).click();
@@ -2305,6 +2313,29 @@ try {
       { projectId: 'p1', taskId: 't1', artifactId: 'new' }
     ]);
   });
+  await test('local and shared artifact clicks launch directly without opening a preview', async () => {
+    await setup({ width: 1040, delegatedFeedback: true });
+    const ids = ['report.md', 'page.html', 'report.pdf', 'notes.txt', 'audio.mp3', 'clip.mp4', 'website'];
+    await page.evaluate(ids => {
+      const local = fixture.project.tasks[0], remote = fixture.links.peers[0].report.projects[0].feedback.tasks[0];
+      for (const task of [local, remote]) {
+        task.artifacts = ids.map(id => ({ id, label: id, version: 'v1',
+          url: id === 'website' ? 'https://example.org/' : task === local ? '/example/' + id : '' }));
+        task.acceptance[0].artifactIds = ids;
+      }
+      fixture.emit();
+    }, ids);
+    const expected = [];
+    for (const remote of [false, true]) {
+      const body = await openReview(remote ? '对方页面交付' : '页面交付');
+      for (const artifactId of ids) {
+        await body.getByRole('button', { name: '打开成果 · ' + artifactId + ' · v1', exact: true }).click();
+        expected.push({ projectId: 'p1', taskId: 't1', artifactId, ...(remote && { connectionId: 'up' }) });
+        assert.equal(await page.locator('dialog.artifact-preview').count(), 0);
+      }
+    }
+    assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').map(c => c.input)), expected);
+  });
   await setup({ width: 1040, inboxBatch: true, artifacts: true });
   await test('artifact actions use the owning project, report failures, and fit narrow layout', async () => {
     await openReview('页面交付');
@@ -2326,6 +2357,7 @@ try {
     await page.keyboard.press('Enter');
     assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifactFolder').map(c => c.input)), [expected('md')]);
     await webEntry.click({ button: 'right' });
+    assert.equal(await menu.getByRole('menuitem', { name: '打开成果' }).count(), 1);
     await menu.getByRole('menuitem', { name: '在系统浏览器打开' }).click();
     assert.deepEqual(await page.evaluate(() => fixture.calls.filter(c => c.name === 'shell.openExternal').map(c => c.input)), ['https://example.com/preview']);
     await webEntry.click();
@@ -2334,18 +2366,9 @@ try {
     await body.getByRole('button', { name: '需要修改', exact: true }).click();
     const note = body.getByRole('textbox', { name: '修改意见' });
     await note.fill('保持当前卡片草稿');
-    await page.evaluate(data => { fixture.previewFiles = { md: { name: 'design.md', type: 'text/markdown', data } }; },
-      Buffer.from('# 设计文档\n**内容**\n<script>bad()</script>').toString('base64'));
-    const reader = page.locator('dialog.artifact-preview[open]');
     await entry.click();
-    await reader.locator('.md h1').filter({ hasText: '设计文档' }).waitFor();
-    assert.equal(await reader.locator('.md strong').textContent(), '内容');
-    assert.equal(await reader.locator('script,iframe,object').count(), 0);
-    assert.deepEqual(await calls(), [expected('web')]);
-    await page.keyboard.press('Escape');
-    await reader.waitFor({ state: 'detached' });
-    await entry.click();
-    await reader.getByRole('button', { name: '在系统浏览器打开' }).click();
+    assert.equal(await page.locator('dialog.artifact-preview').count(), 0);
+    assert.deepEqual(await calls(), ['web', 'md'].map(expected));
     assert.equal(await note.inputValue(), '保持当前卡片草稿');
     await page.evaluate(() => { fixture.artifactError = '成果文件不存在或无法访问'; });
     await htmlEntry.click();
@@ -2367,7 +2390,7 @@ try {
     await rightClickArtifact(taskEntry);
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');
-    await reader.getByRole('button', { name: '在系统浏览器打开' }).click();
+    assert.equal(await page.locator('dialog.artifact-preview').count(), 0);
     assert.deepEqual(await calls(), ['web', 'md', 'html', 'html', 'html', 'md'].map(expected));
     await page.setViewportSize({ width: 400, height: 900 });
     assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);
@@ -2919,22 +2942,16 @@ try {
     assert.equal(await artifacts.getByText('设计原稿 · v1', { exact: true }).count(), 1);
     assert.equal(await artifacts.getByRole('button', { name: /旧版本|标为过期/ }).count(), 0);
     const remoteFile = artifacts.getByRole('button', { name: '设计原稿 · v1' });
-    await page.evaluate(data => { fixture.peerFile = { name: 'shared.md', type: 'text/markdown', data }; },
-      Buffer.from('# 共享文档\n[链接](javascript:alert)').toString('base64'));
     await remoteFile.click();
-    const reader = page.locator('dialog.artifact-preview[open]');
-    await reader.locator('.md h1').filter({ hasText: '共享文档' }).waitFor();
-    assert.equal(await reader.locator('.md a,iframe,object').count(), 0);
-    assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'project.openArtifact')), false);
-    await reader.getByRole('button', { name: '在系统浏览器打开' }).click();
-    await reader.waitFor({ state: 'detached' });
-    assert.equal(await page.evaluate(() => fixture.calls.find(c => c.name === 'project.openArtifact')?.input.connectionId), 'up');
+    assert.equal(await page.locator('dialog.artifact-preview').count(), 0);
+    assert.deepEqual(await page.evaluate(() => fixture.calls.find(c => c.name === 'project.openArtifact')?.input),
+      { connectionId: 'up', projectId: 'p1', taskId: 't1', artifactId: 'local' });
     const preview = async () => {
       await page.locator('#panel[aria-busy="false"]').waitFor();
       await remoteFile.evaluate(button => {
         button.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 32, clientY: 32 }));
         const item = Array.from(document.querySelectorAll('[role="menuitem"]')).find(el => el.textContent === '预览或保存共享文件');
-        if (!item) throw Error('共享成果缺少预览入口');
+        if (!item || !Array.from(document.querySelectorAll('[role="menuitem"]')).some(el => el.textContent === '打开成果')) throw Error('共享成果缺少菜单入口');
         item.click();
       });
     };
@@ -3401,11 +3418,11 @@ try {
     });
   }
   await setup({ width: 1160, delegatedFeedback: true });
-  await test('attention cards render inline image gallery, cache previews, heal offline/refresh errors, guard loading clicks and Esc, clamp long details and avoid overflow', async () => {
+  await test('attention cards render inline image gallery, cache previews, heal offline/refresh errors, launch thumbnails externally, clamp long details and avoid overflow', async () => {
     const longDetails = [
       '第一行验收说明：请检查顶部导航、卡片层级与图像比例是否在窄侧栏与宽屏详情栏都保持清晰紧凑，无横向溢出。',
       '第二行验收说明：单图展示采用清晰主图预览，多图展示采用两列缩略图网格，超过四张支持按需展开其余图片。',
-      '第三行验收说明：点击任意缩略图可直接打开模态大图预览并支持保存到本机，同时保留右键菜单与编辑器打开入口。',
+      '第三行验收说明：点击任意缩略图可直接通过系统打开图片，同时保留右键菜单与共享文件另存入口。',
       '第四行验收说明：长段文字说明默认折叠为三行，展开后在刷新或事件推送时保持用户的展开状态不被重置。'
     ].join('\n');
     await page.evaluate(details => {
@@ -3440,24 +3457,19 @@ try {
     const body = await openReview('页面交付');
     const card1 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a1', exact: true }) });
     const card2 = body.locator('.card').filter({ has: page.getByRole('heading', { name: '成果 a2', exact: true }) });
-    // H2: Clicking a loading thumbnail opens one preview dialog immediately and never stacks multiple dialogs.
+    // Opening a thumbnail does not wait for its inline preview.
     await page.waitForFunction(() => typeof fixture.finishPreview === 'function');
-    const singleTrigger = card1.getByRole('button', { name: '预览图片 · 首页主图 · v1', exact: true });
-    await singleTrigger.click();
-    const dialog = page.locator('dialog.artifact-preview[open]');
-    await dialog.waitFor();
-    await singleTrigger.evaluate(el => { el.click(); el.click(); });
-    assert.equal(await dialog.count(), 1);
+    const singleTrigger = card1.getByRole('button', { name: '打开成果 · 首页主图 · v1', exact: true });
+    const checkThumbnail = async (trigger, expected) => {
+      const opened = () => page.evaluate(() => fixture.calls.filter(c => c.name === 'project.openArtifact').map(c => c.input));
+      const before = await opened();
+      await trigger.click();
+      assert.deepEqual(await opened(), [...before, { projectId: 'p1', taskId: 't1', ...expected }]);
+      assert.equal(await page.locator('dialog.artifact-preview').count(), 0);
+    };
+    await checkThumbnail(singleTrigger, { artifactId: 'img-single' });
     await page.evaluate(() => fixture.finishPreview());
-    await dialog.locator('img').waitFor();
-    assert.equal(await dialog.count(), 1);
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview' && c.input.artifactId === 'img-single' && c.input.offset === undefined).length), 1);
-    // H1: Clicking non-focusable image inside preview dialog then pressing Escape closes dialog without navigating back.
-    await dialog.locator('img').click();
-    await page.keyboard.press('Escape');
-    await dialog.waitFor({ state: 'detached' });
-    assert.equal(await page.locator('.wide-pane').isVisible(), true);
-
     await card1.locator('.artifact-gallery.single img.artifact-thumb-img').waitFor();
     assert.equal(await card1.locator('.artifact-thumb').count(), 1);
     assert.ok((await card1.locator('.artifact-thumb').boundingBox()).width >= 160);
@@ -3489,19 +3501,14 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('.artifact-gallery.grid img.artifact-thumb-img').length === 5);
     await card2.getByRole('button', { name: '收起图片', exact: true }).waitFor();
 
-    // Cache prevents duplicate requests across refresh and when opening modal preview.
+    // Cache prevents duplicate requests across refresh and when opening the original.
     const beforeRefreshCalls = await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length);
     await page.evaluate(() => { fixture.emit('p1'); });
     await page.waitForTimeout(100);
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
     assert.equal(await card1.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.src), singleStyle.src);
-    await singleTrigger.click();
-    await dialog.locator('img').waitFor();
-    assert.equal(await dialog.getByRole('button', { name: '保存到本机', exact: true }).count(), 1);
-    assert.equal(await dialog.getByRole('button', { name: '打开成果', exact: true }).count(), 1);
+    await checkThumbnail(singleTrigger, { artifactId: 'img-single' });
     assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.name === 'project.artifactPreview').length), beforeRefreshCalls);
-    await dialog.getByRole('button', { name: '关闭', exact: true }).click();
-    await dialog.waitFor({ state: 'detached' });
 
     // Right-click menu on thumbnail retains folder/open actions.
     await rightClickArtifact(singleTrigger);
@@ -3548,6 +3555,8 @@ try {
     assert.equal(await remoteCard.locator('.artifact-gallery.single img.artifact-thumb-img').evaluate(img => img.complete && img.naturalWidth > 0), true);
     assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.linkArtifact' && c.input.artifactId === 'remote-img')), true);
     assert.equal(await page.evaluate(() => fixture.calls.some(c => c.name === 'workspace.readLinkArtifact' && c.input.key === 'peer-remote-img')), true);
+
+    await checkThumbnail(remoteCard.locator('.artifact-thumb-btn'), { artifactId: 'remote-img', connectionId: 'up' });
 
     // No horizontal overflow in wide or narrow viewport.
     assert.equal(await currentLayer().evaluate(e => e.scrollWidth <= e.clientWidth), true);

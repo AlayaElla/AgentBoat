@@ -3,7 +3,7 @@ import { el, keyed, row, section, sectionCard, agentLine, attentionCard, cardAct
   bodyText, renderMarkdown, emptyState, heading, toolbar, pageLayer, detailPane, previewFailure, createPanelUI } from './panel-ui'
 import type { ProjectArtifactRef } from './protocol'
 import { previewArtifact, previewImageUrl, previewableImageTypes, readArtifactBytes, type PreviewFileInfo } from './artifact-preview'
-import { artifactKind, artifactKindLabels, readableArtifact } from './artifact-kind'
+import { artifactKind, artifactKindLabels } from './artifact-kind'
 import { artifactTitle, latestTaskArtifacts } from './artifact-versions.mjs'
 import { actingMain, backupInCharge, blockedRevision, attention, taskAttention, projectSummary, defaultAgent, agentName, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, taskState, scopes, statuses, connectionStates, roles, mainStatus, mainAgentStates, type InstalledAgent } from './model'
 import type { Acceptance, AgentSession, Artifact, MainTakeover, Overview, Project, ProjectLead, ProjectWorkspace, WorkspaceBinding } from './model'
@@ -1112,16 +1112,6 @@ function organization() {
   return section('组织', button('＋ 连接', () => go({ kind: 'links' }), 'sm'), el('div', { class: 'org' }, up.length ? el('div', { class: 'org-up', role: 'group', 'aria-label': '上级' }, up.map(p => workspaceNode(p))) : null,
     el('div', { class: `org-in ${up.length || side.length ? 'l1' : ''} ${up.length ? 'up' : ''}` }, el('div', { class: `org-self ${side.length ? 'sib' : ''}` }, workspaceNode(), down.length ? el('div', { class: 'org-kids', role: 'group', 'aria-label': '下级' }, down.length > 8 ? el('div', { class: 'org-tools' }, input('找工作间', '', 'search', scheduleSearchRender, undefined, homeFrame.form)) : null, down.filter(p => !homeFrame.form['找工作间'] || p.name.includes(homeFrame.form['找工作间'])).map(p => workspaceNode(p))) : null), side.length ? el('div', { class: 'org-side', role: 'group', 'aria-label': '平级' }, side.map(p => workspaceNode(p))) : null), free.length ? el('div', { class: 'org-free', role: 'group', 'aria-label': '还没标关系' }, free.map(p => workspaceNode(p))) : null))
 }
-function openArtifact(projectId: string, taskId: string, artifact: Artifact) {
-  const sharedFile = isRemote(projectId) && !artifact.url
-  const inline = sharedFile ? !['web', 'video'].includes(artifact.kind ?? '')
-    : !/^https?:/i.test(artifact.url) && readableArtifact(artifact.url)
-  if (!inline || artifact.expired) return launchArtifact(projectId, taskId, artifact)
-  const { ref, getFile, read } = previewTransport({ kind: 'artifact', projectId, taskId, artifact }, true)
-  return previewArtifact(artifactTitle(artifact), ref, getFile, read, {
-    reader: true, openAction: { label: '外部打开', run: () => launchArtifact(projectId, taskId, artifact) }
-  })
-}
 function launchArtifact(projectId: string, taskId: string, artifact: Artifact) {
   return act(async () => {
     try {
@@ -1167,7 +1157,7 @@ function closeArtifactMenu(restoreFocus = false) {
   node.remove()
   if (restoreFocus) opener.focus({ preventScroll: true })
 }
-function attachArtifactMenu(entry: HTMLElement, projectId: string, taskId: string, artifact: Artifact, onPrimaryOpen?: () => void) {
+function attachArtifactMenu(entry: HTMLElement, projectId: string, taskId: string, artifact: Artifact) {
   const ref = current?.ref.id === projectId ? current.ref : all.projects.find(p => p.ref.id === projectId)?.ref
   const web = /^https?:\/\//i.test(artifact.url), sharedFile = isRemote(projectId) && !artifact.url
   const reveal = !isRemote(projectId) && ref?.hostId === 'local' && !!artifact.url && !web
@@ -1181,7 +1171,7 @@ function attachArtifactMenu(entry: HTMLElement, projectId: string, taskId: strin
     const extra = reveal ? action('打开所在文件夹', () => openArtifactFolder({ projectId, taskId, artifactId: artifact.id }, artifact.label)) : web
       ? action('在系统浏览器打开', () => openArtifactExternal(artifact.url))
       : action('预览或保存共享文件', () => previewSharedArtifact(projectId, taskId, artifact))
-    const open = action('打开成果', () => { if (onPrimaryOpen) onPrimaryOpen(); else opener.click() })
+    const open = action('打开成果', () => launchArtifact(projectId, taskId, artifact))
     const node = el('div', { class: 'artifact-menu', role: 'menu', 'aria-label': '成果操作', onkeydown: (e: KeyboardEvent) => {
       if (e.key === 'Tab') { closeArtifactMenu(true); return }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
@@ -1215,7 +1205,7 @@ function artifactEntry(entry: HTMLElement, projectId: string, taskId: string, ar
 }
 function artifactButton(projectId: string, taskId: string, artifact: Artifact, prefix?: string) {
   return attachArtifactMenu(artifactRow(artifactTitle(artifact), artifact.label, artifact.version, artifactKindLabels[artifactKind(artifact)],
-    () => openArtifact(projectId, taskId, artifact), prefix), projectId, taskId, artifact)
+    () => launchArtifact(projectId, taskId, artifact), prefix), projectId, taskId, artifact)
 }
 function artifactButtons(projectId: string, t: FeedbackTask, ids?: string[]) {
   return t.artifacts.filter(ar => ids?.includes(ar.id) && !ar.expired).map(ar =>
@@ -1338,15 +1328,14 @@ function isInlineImageArtifact(projectId: string, ar: Artifact): boolean {
   const trimmed = ar.url.trim()
   return !!trimmed && (!/\.\w+$/.test(trimmed) || inlineImageExt.test(trimmed))
 }
-function previewTransport(spec: InlineImageSpec, reader = false) {
+function previewTransport(spec: InlineImageSpec) {
   const { projectId, taskId } = spec
-  const openAction = spec.kind === 'artifact' ? { label: '打开成果', run: () => { void launchArtifact(projectId, taskId, spec.artifact) } } : undefined
   if (isRemote(projectId)) {
     const [peerId, sourceProject] = JSON.parse(projectId) as [string, string]
     const artifactId = spec.kind === 'artifact' ? spec.artifact.id : summaryImageArtifactId(spec.itemKind, spec.itemId)
     const ref = { id: peerId, projectId: sourceProject, taskId, artifactId }
     return {
-      peerId, ref, openAction,
+      peerId, ref,
       oversizeMessage: '图片超过 10 MiB，请点击打开查看',
       getFile: () => req('workspace.linkArtifact', ref, 120_000) as Promise<PreviewFileInfo>,
       read: (key: string, offset: number) => req('workspace.readLinkArtifact', { id: peerId, key, offset }) as Promise<string>
@@ -1355,15 +1344,15 @@ function previewTransport(spec: InlineImageSpec, reader = false) {
   if (spec.kind === 'summary') {
     const ref = { projectId, taskId, kind: spec.itemKind, itemId: spec.itemId }
     return {
-      peerId: undefined, ref: undefined, openAction,
+      peerId: undefined, ref: undefined,
       oversizeMessage: '图片超过 10 MiB 预览上限',
       getFile: () => req('project.summaryImagePreview', ref) as Promise<PreviewFileInfo>,
       read: (key: string, offset: number) => req('project.summaryImagePreview', { ...ref, key, offset }) as Promise<string>
     }
   }
-  const ref = { projectId, taskId, artifactId: spec.artifact.id, ...(reader && { reader }) }
+  const ref = { projectId, taskId, artifactId: spec.artifact.id }
   return {
-    peerId: undefined, ref: undefined, openAction,
+    peerId: undefined, ref: undefined,
     oversizeMessage: '图片超过 10 MiB，请点击打开查看',
     getFile: () => req('project.artifactPreview', ref) as Promise<PreviewFileInfo>,
     read: (key: string, offset: number) => req('project.artifactPreview', { ...ref, key, offset }) as Promise<string>
@@ -1454,17 +1443,15 @@ function cachedPreviewOf(cacheKey: string) {
     return { name: cached.name, type: cached.type, size: cached.size ?? cached.blob.size, blob: cached.blob, method: cached.method }
   }
 }
-function previewInlineImage(cacheKey: string, label: string, fallbackSpec?: InlineImageSpec) {
+function previewInlineImage(cacheKey: string, label: string, spec: InlineImageSpec) {
   if (document.querySelector('dialog.artifact-preview[open]')) return
-  const spec = fallbackSpec ?? inlineImageSpecs.get(cacheKey)
-  if (!spec) return
-  const { ref, getFile, read, openAction } = previewTransport(spec)
+  const { ref, getFile, read } = previewTransport(spec)
   const cached = cachedPreviewOf(cacheKey)
   const currentEntry = inlineImages.get(cacheKey)
   const pending = !cached && currentEntry?.status === 'loading' && currentEntry.promise
     ? async () => { await currentEntry.promise; return cachedPreviewOf(cacheKey) }
     : undefined
-  return previewArtifact(label, ref, getFile, read, { cached, pending, openAction })
+  return previewArtifact(label, ref, getFile, read, { cached, pending })
 }
 function summaryImageBlock(
   projectId: string,
@@ -1567,11 +1554,11 @@ function attentionArtifacts(projectId: string, t: FeedbackTask, itemKey: string,
         })
       : el('span', { class: 'artifact-thumb-sk', 'data-key': 'sk', role: 'status', 'aria-label': `正在加载图片 · ${title}` })
     const trigger = el('button', {
-      type: 'button', class: 'artifact-thumb-btn', title, 'aria-label': `预览图片 · ${title}`,
-      onclick: () => { void previewInlineImage(cacheKey, title, spec) }
+      type: 'button', class: 'artifact-thumb-btn', title, 'aria-label': `打开成果 · ${title}`,
+      onclick: () => launchArtifact(projectId, t.id, ar)
     }, el('span', { class: 'artifact-thumb-media' }, media),
       el('span', { class: 'artifact-thumb-cap' }, el('span', { class: 'trunc' }, title)))
-    attachArtifactMenu(trigger, projectId, t.id, ar, () => { void openArtifact(projectId, t.id, ar) })
+    attachArtifactMenu(trigger, projectId, t.id, ar)
     return el('div', { class: 'artifact-thumb', 'data-key': ar.id, 'data-preview-key': entry ? undefined : cacheKey }, trigger)
   })
   const toggle = images.length > 4
@@ -2208,7 +2195,7 @@ function artifactTab(projectId: string, tasks: { id: string; title: string; arti
         delete form.expiring
       }), 'danger sm'), button('取消', () => { delete form.expiring; render() }, 'sm'))
         : button('标为过期', () => { form.expiring = key; render() }, 'sm')
-      const entry = item(artifactTitle(artifact), summary, artifact.url || isRemote(projectId) ? () => openArtifact(projectId, task.id, artifact) : undefined)
+      const entry = item(artifactTitle(artifact), summary, artifact.url || isRemote(projectId) ? () => launchArtifact(projectId, task.id, artifact) : undefined)
       return keyed(card(artifactEntry(entry, projectId, task.id, artifact), controls), key)
     })
   } }

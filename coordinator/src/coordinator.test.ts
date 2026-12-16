@@ -16,6 +16,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { CoordinatorRuntime } from './runtime'
 import { assertProjectIdle, openArtifactExternally, OrcaRuntime, revealArtifact } from './runtime'
+import { artifactMarkdownPage } from './artifact-markdown'
 import { artifactKind } from './artifact-kind'
 import { LinkFiles, maxPreviewImageBytes, previewImageChunkBytes } from './link-files'
 import { feedbackPartBytes } from './feedback-drafts'
@@ -862,6 +863,38 @@ test('artifact paths reject invalid local names, protocols and control character
   assert.equal(artifactUrl('https://example.com/file', []), 'https://example.com/file')
 })
 
+test('offline Markdown pages render GFM and only link to safe destinations', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'agentboat-markdown-'))
+  try {
+    const file = path.join(dir, '报告.md')
+    await writeFile(file, [
+      '# 报告', '', '第一行', '第二行 **加粗** *斜体* ~~删除~~ `inline`', '',
+      '| 文件 | 结果 | 字节 |', '| :--- | :---: | ---: |', '| [源码](src/bar.ts) | 好 | 42 |', '',
+      '> 引用', '', '1. 首项', '   - 子项', '', '- [x] 完成', '- [ ] 待验', '', '---', '',
+      '```ts', 'const tag = "<script>"', '```', '',
+      '[文档](./foo.md) [锚点](#image-1) [网站](https://example.org/?a=1&b=2)',
+      '[明文](http://example.org/) [邮件](mailto:test@example.org)',
+      '[执行](javascript:alert(1)) [文件](file:///secret) [数据](data:text/html,evil) [脚本](vbscript:evil)',
+      '![远程](https://example.org/pixel.png) ![嵌入](data:image/png;base64,AAAA)', '',
+      '内联 <code><script/x>alert(1)</script><iframe/src=x><img/src=x onerror=alert(1)></code>', '',
+      '<script>alert(1)</script>', '', '<iframe src="https://example.org"></iframe>', '', '<object data="file:///x"></object>'
+    ].join('\n'))
+    const html = await readFile(await artifactMarkdownPage(dir, file, dir), 'utf8')
+    assert.ok(html.includes("default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"))
+    assert.match(html, /第一行<br>第二行 <strong>加粗<\/strong> <em>斜体<\/em> <del>删除<\/del> <code>inline<\/code>/)
+    assert.match(html, /<div class="table-wrap"><table>.*<th align="left">文件.*<th align="center">结果.*<td align="right">42<\/td>.*<\/table><\/div>/s)
+    assert.match(html, /<blockquote>.*引用.*<ol>.*<ul>.*子项/s)
+    assert.match(html, /<input checked="" disabled="" type="checkbox"> 完成.*<input disabled="" type="checkbox"> 待验.*<hr>/s)
+    assert.match(html, /<pre><code class="language-ts">const tag = .*&lt;script&gt;/)
+    assert.ok(html.includes('<a href="https://example.org/?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">网站</a>'))
+    assert.ok(html.includes('<a href="#image-1">锚点</a>'))
+    assert.ok(html.includes('href="mailto:test@example.org"') && html.includes('href="http://example.org/"'))
+    assert.match(html, /<td align="left">源码<\/td>.*<p>文档 /s)
+    assert.ok(html.includes('&lt;script/x&gt;alert(1)'))
+    assert.equal(/<script|<iframe|<object|<img|href="(?:file:|javascript:|data:|vbscript:)|\]\(/i.test(html), false)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('local artifact actions validate registered paths and archived tasks before opening', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'agentboat-artifacts-'))
   const dir = path.join(temp, 'project')
@@ -928,7 +961,8 @@ test('local artifact actions validate registered paths and archived tasks before
       assert.match(html, /href="#link-1">返回正文/)
       assert.ok(html.includes(`src="data:image/png;base64,${image}"`))
       assert.match(html, /&lt;script&gt;globalThis\.executed/)
-      assert.equal(/<script|<img\s+src="file:|href="(?:file:|https?:|javascript:)|id="image-2"|private-image-bytes/.test(html), false)
+      assert.ok(html.includes('<a href="https://example.com/secret.png" target="_blank" rel="noopener noreferrer">网络</a>'))
+      assert.equal(/<script|<img\s+src="(?:file:|https?:)|href="(?:file:|javascript:)|id="image-2"|private-image-bytes/.test(html), false)
       assert.deepEqual(await open('a1'), { opened: true })
       for (const id of ['a3', 'a4', 'a6', 'web']) assert.deepEqual(await open(id), { opened: true })
       assert.deepEqual(await open('a5'), { opened: true })

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
-import { Marked } from 'marked'
+import { Marked, Renderer } from 'marked'
 import { pluginDataPath } from '../scripts/orca-cli.mjs'
 import { fileType, maxLinkFileBytes, maxLinkFiles, readContainedFile, readRegisteredFile } from './link-files'
 import { fail, fingerprint } from './store'
@@ -18,10 +18,24 @@ export async function artifactMarkdownPage(root: string, file: string, directory
   const hrefs = new Set<string>()
   const linked = new Set<number>()
   let byteBudget = maxLinkFileBytes - source.length
-  const parser = new Marked({ gfm: true, renderer: {
+  const parser = new Marked({ gfm: true, breaks: true, renderer: {
     html: ({ text }) => escape(text),
+    text(token) {
+      // Marked treats text inside raw HTML such as <code> as already escaped.
+      if ('escaped' in token && token.escaped) return escape(token.text)
+      return Renderer.prototype.text.call(this, token)
+    },
+    table(token) {
+      return `<div class="table-wrap">${Renderer.prototype.table.call(this, token).trimEnd()}</div>\n`
+    },
     link({ href, tokens }) {
-      return images.has(href) ? imageLink(href, escape(this.parser.parseInline(tokens, this.parser.textRenderer))) : this.parser.parseInline(tokens)
+      if (images.has(href)) return imageLink(href, escape(this.parser.parseInline(tokens, this.parser.textRenderer)))
+      const label = this.parser.parseInline(tokens)
+      if (href.startsWith('#')) return `<a href="${escape(href)}">${label}</a>`
+      if (/^(?:https?:\/\/|mailto:)/i.test(href) && URL.canParse(href)) {
+        return `<a href="${escape(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      }
+      return label
     },
     image: ({ href, text }) => imageLink(href, escape(text))
   } })
@@ -39,7 +53,7 @@ export async function artifactMarkdownPage(root: string, file: string, directory
   })
   for (const href of hrefs) {
     if (images.size >= maxLinkFiles || !byteBudget) break
-    // Only explicitly referenced relative raster images can leave the Markdown parser as URLs.
+    // Only embed relative raster images within the document directory.
     let name: string
     try { name = decodeURIComponent(href) } catch { continue }
     if (!name || name.startsWith('/') || /[\\:?#\u0000-\u001f\u007f]/.test(name)) continue
@@ -58,10 +72,47 @@ export async function artifactMarkdownPage(root: string, file: string, directory
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escape(path.basename(file))}</title>
 <style>
-:root { color-scheme: light dark }
-body { font: 16px/1.65 system-ui, sans-serif; margin: 2rem auto; max-width: 76rem; padding: 0 1.25rem; overflow-wrap: anywhere }
-table { border-collapse: collapse } th, td { border: 1px solid GrayText; padding: .35rem .65rem; text-align: start }
-pre { overflow: auto } figure { display: none; margin: 1rem 0 } figure:target { display: block } img { display: block; max-width: 100%; margin-top: 1rem }
+:root {
+  color-scheme: light dark;
+  --paper: #fff; --ink: #263245; --title: #101c30; --muted: #505f74;
+  --accent: #165ec7; --soft: #f4f7fb; --head: #edf2f8; --line: #dbe3ed;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #14181f; --ink: #d7dfeb; --title: #f3f6fc; --muted: #b2bfd1;
+    --accent: #8abaff; --soft: #1d242f; --head: #252f3e; --line: #354152;
+  }
+}
+body {
+  max-width: 56rem; margin: clamp(1.5rem, 5vw, 4rem) auto 5rem; padding: 0 1.25rem;
+  font: 16px/1.8 system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--paper); color: var(--ink); overflow-wrap: anywhere;
+}
+h1,h2,h3,h4,h5,h6 { margin: 1.6em 0 .55em; color: var(--title); line-height: 1.35; font-weight: 650 }
+h1 { font-size: clamp(1.7rem, 4vw, 2.2rem); letter-spacing: -.025em }
+h2 { font-size: 1.45rem } h3 { font-size: 1.18rem } h4,h5,h6 { font-size: 1rem }
+p,ul,ol,blockquote,pre,.table-wrap { margin: 1em 0 }
+body > :first-child, blockquote > :first-child { margin-top: 0 }
+blockquote > :last-child { margin-bottom: 0 }
+ul,ol { padding-left: 1.6em } li+li,li :is(ol,ul) { margin: .25em 0 }
+li:has(> input[type=checkbox]:first-child) { list-style: none }
+input[type=checkbox] { margin: 0 .45em 0 -1.5em; accent-color: var(--accent) }
+a { color: var(--accent); text-underline-offset: .2em; text-decoration-thickness: 1px }
+a:hover { text-decoration-thickness: 2px }
+blockquote { color: var(--muted); border-left: 3px solid var(--accent); padding: .75em 1.1em; background: var(--soft); border-radius: 0 .5rem .5rem 0 }
+hr { margin: 2em 0; border: 0; border-top: 1px solid var(--line) }
+code { font: .9em/1.65 ui-monospace, "Cascadia Mono", Consolas, monospace }
+:not(pre)>code { padding: .12em .35em; background: var(--soft); border-radius: .3em }
+pre { overflow-x: auto; background: var(--soft); border-radius: .65rem; padding: 1em 1.25em; line-height: 1.6 }
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: .65rem }
+table { width: 100%; border-collapse: collapse; font-size: .94rem; font-variant-numeric: tabular-nums }
+th,td { padding: .65em 1em; min-width: 4em; overflow-wrap: normal; vertical-align: top }
+th { color: var(--title); background: var(--head); font-weight: 600 }
+th:not([align]) { text-align: start }
+td { border-top: 1px solid var(--line) }
+th+th,td+td { border-left: 1px solid var(--line) }
+figure { display: none; margin: 2rem 0 } figure:target { display: block }
+img { display: block; max-width: 100%; margin-top: 1rem }
 </style><body>${body}${figures}</body></html>`
 
   const folder = path.join(directory, 'markdown-previews')

@@ -1,15 +1,11 @@
-import { renderMarkdown } from './panel-ui'
-import { readableArtifact } from './artifact-kind'
 import type {} from 'orca/frame'
 import type { ArtifactRef, StreamMethod } from './link-artifacts'
 
 export type PreviewFileInfo = { name: string; type: string; size: number; key: string; method?: StreamMethod }
 export type PreviewCached = { name: string; type: string; size: number; blob: Blob; method?: StreamMethod }
 export type PreviewOptions = {
-  reader?: boolean
   cached?: PreviewCached
   pending?: () => Promise<PreviewCached | undefined>
-  openAction?: { label: string; run: () => void }
 }
 export const previewableImageTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'image/avif', 'image/bmp', 'image/x-icon'] as const
 
@@ -83,7 +79,7 @@ function attachBlankClose(dialog: HTMLDialogElement, body: HTMLElement) {
   })
 }
 
-function createPreviewDialog(label: string, initialStatus = '', openAction?: PreviewOptions['openAction']) {
+function createPreviewDialog(label: string, initialStatus = '') {
   const dialog = document.createElement('dialog'), body = document.createElement('div')
   dialog.className = 'artifact-preview'
   dialog.setAttribute('aria-label', label)
@@ -92,19 +88,13 @@ function createPreviewDialog(label: string, initialStatus = '', openAction?: Pre
   const status = document.createElement('p')
   status.setAttribute('role', 'status')
   status.textContent = initialStatus
-  const header = document.createElement('header'), open = document.createElement('button')
-  header.append(title)
-  if (openAction) {
-    open.textContent = openAction.label
-    open.onclick = () => { dialog.close(); openAction.run() }
-    header.append(open)
-  }
-  header.append(close)
+  const header = document.createElement('header')
+  header.append(title, close)
   dialog.append(header, body, status)
   attachBlankClose(dialog, body)
   dialog.addEventListener('close', () => dialog.remove(), { once: true })
   document.body.append(dialog); dialog.showModal()
-  return { dialog, body, status, open }
+  return { dialog, body, status }
 }
 
 export async function previewArtifact(
@@ -115,10 +105,9 @@ export async function previewArtifact(
   options?: PreviewOptions
 ) {
   if (document.querySelector('dialog.artifact-preview[open]')) return
-  const { dialog, body, status, open } = createPreviewDialog(
+  const { dialog, body, status } = createPreviewDialog(
     label,
-    options?.cached ? '' : ref ? '正在从对方取文件…' : '正在读取附件…',
-    options?.openAction
+    options?.cached ? '' : ref ? '正在从对方取文件…' : '正在读取附件…'
   )
   const methodLabel = (method: StreamMethod) => method === 'direct' ? '整文件直传' : '分块传输'
   const progress = !options?.cached && ref ? orca.plugin.on('workspace.artifactProgress', p => {
@@ -145,10 +134,6 @@ export async function previewArtifact(
     } else {
       const file = await getFile().finally(disposeProgress)
       if (!dialog.open) return
-      if (options?.reader && options.openAction) {
-        if (!readableArtifact(file.name)) { dialog.close(); options.openAction.run(); return }
-        if (file.type === 'text/markdown') open.textContent = '在系统浏览器打开'
-      }
       const bytes = await readArtifactBytes(file, read, () => !dialog.open)
       if (!bytes || !dialog.open) return
       fileName = file.name; fileType = file.type
@@ -184,19 +169,16 @@ export async function previewArtifact(
     }
     else if (['text/plain', 'text/markdown', 'text/csv', 'application/json'].includes(fileType)) {
       const bytes = rawBytes ?? new Uint8Array(await blob.arrayBuffer())
-      const text = new TextDecoder().decode(bytes)
-      if (options?.reader && fileType === 'text/markdown') body.append(renderMarkdown(text))
-      else {
-        const pre = document.createElement('pre')
-        pre.textContent = text; body.append(pre)
-      }
+      const pre = document.createElement('pre')
+      pre.textContent = new TextDecoder().decode(bytes)
+      body.append(pre)
     }
   } catch (e) {
     if (!dialog.open) return
     status.textContent = e instanceof Error ? e.message : '暂时无法查看此成果'
     const retry = document.createElement('button')
     retry.textContent = '重试'
-    retry.onclick = () => { dialog.close(); void previewArtifact(label, ref, getFile, read, options?.openAction ? { reader: options.reader, openAction: options.openAction } : undefined) }
+    retry.onclick = () => { dialog.close(); void previewArtifact(label, ref, getFile, read) }
     body.replaceChildren(retry)
   } finally {
     disposeProgress()

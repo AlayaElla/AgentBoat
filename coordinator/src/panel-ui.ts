@@ -30,10 +30,14 @@ function inlineMarkdown(parent: HTMLElement, line: string) {
       if (url && (url.protocol === 'https:' || url.protocol === 'http:')) {
         parent.append(el('a', { href: url.href, target: '_blank', rel: 'noopener noreferrer' }, label ?? address))
         if (!label) parent.append(raw.slice(address.length))
-      } else parent.append(raw)
+      } else parent.append(label ?? raw)
     }
   }
   parent.append(line.slice(offset))
+}
+
+function tableCells(line: string) {
+  return line.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'))
 }
 
 export function renderMarkdown(text: string) {
@@ -50,6 +54,23 @@ export function renderMarkdown(text: string) {
       root.append(el('pre', {}, el('code', {}, lines.slice(start, i).join('\n'))))
       block = undefined
       continue
+    }
+    if (trimmed.includes('|') && lines[i + 1]?.includes('|')) {
+      const headings = tableCells(trimmed), rules = tableCells(lines[i + 1])
+      if (rules.length === headings.length && rules.every(rule => /^:?-+:?$/.test(rule))) {
+        const row = (tag: 'th' | 'td', values: string[]) => el('tr', {}, rules.map((rule, column) => {
+          const align = rule.endsWith(':') ? rule.startsWith(':') ? 'center' : 'right' : 'left'
+          const cell = el(tag, { align })
+          inlineMarkdown(cell, values[column] ?? '')
+          return cell
+        }))
+        const body = el('tbody')
+        i++
+        while (lines[i + 1]?.includes('|')) body.append(row('td', tableCells(lines[++i])))
+        root.append(el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, row('th', headings)), body)))
+        block = undefined
+        continue
+      }
     }
     const heading = /^(#{1,6})\s+(.+)/.exec(trimmed)
     if (heading || /^-{3,}$/.test(trimmed)) {
