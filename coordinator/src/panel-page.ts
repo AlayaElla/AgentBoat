@@ -2214,8 +2214,11 @@ function artifactTab(projectId: string, tasks: { id: string; title: string; arti
   } }
 }
 function projectLeadRow(label: string, tone: string, description?: string, controls?: HTMLElement) {
-  return el('div', { class: 'project-lead row g2 wrap' }, dot(tone), el('span', { class: 'h2' }, label),
-    description ? el('span', { class: 'grow any' }, description) : null, controls)
+  return el('div', { class: 'project-lead' },
+    el('div', { class: 'project-lead-head row g2 wrap' },
+      el('span', { class: 'h2 row g2 none' }, dot(tone), label),
+      description ? el('span', { class: 'project-lead-desc any' }, description) : null),
+    controls)
 }
 function projectPage() {
   if (!current) return skeleton()
@@ -2269,7 +2272,7 @@ function projectPage() {
     if (form.leadPicker) await loadPage()
   }, false)
   const data = projectLeadPanel
-  const launch = button(p.runId || w.takeover && w.takeover.state !== 'expired' && Date.parse(w.takeover.expiresAt) > Date.now() ? '重开主会话' : '新建主会话', () => choose({ mode: 'new' }), 'primary sm', !!reason || sending, reason)
+  const launch = button(p.runId || w.takeover && w.takeover.state !== 'expired' && Date.parse(w.takeover.expiresAt) > Date.now() ? '重开主会话' : '新建主会话', () => choose({ mode: 'new' }), p.runId ? 'sm' : 'primary sm', !!reason || sending, reason)
   const change = button('换代理或模型', () => picker('new'), 'sm', !!reason || sending, reason)
   const existing = button('绑定已有会话', () => picker('existing'), 'sm', !!reason || sending, reason)
   const agents = data?.availableAgents
@@ -2286,9 +2289,9 @@ function projectPage() {
       const result = await req('project.openMain', { projectId: p.ref.id })
       notice = result.multipleConversations ? '已打开项目所在的工作区；如果有多个对话，点一下主会话的标签' : '已打开项目所在的工作区'
     } catch (e) { await loadPage(); throw e }
-  }), 'sm', !!reason, reason)
+  }), 'primary sm', !!reason, reason)
   return [projectLeadRow('主会话', w.session?.online === 'online' ? 'ok' : '', p.runId ? leadDescription(w, '主会话') : undefined,
-      row(p.runId ? openMain : null, launch, existing, change, p.runId ? unbindButton(w, true) : null)),
+      el('div', { class: 'project-lead-actions row g2 wrap' }, p.runId ? openMain : null, launch, existing, change, p.runId ? unbindButton(w, true) : null)),
     confirmUnbind(w, id), pendingLead(w.takeover, () => choose({ mode: 'cancel' })), chooser,
     reason ? callout(reason) : null,
     !live.ok ? bodyText(agentStatusText()) : null,
@@ -2534,6 +2537,7 @@ function backupDescription(binding: WorkspaceBinding) {
   if (!b || b.phase === 'opening' || (b.phase === 'unavailable' && !b.problem)) return '备用正在启动'
   if (b.phase === 'single') return '只有一种 agent，不配备用'
   if (b.phase === 'unavailable' || b.phase === 'failed') return '没有备用' + (b.problem ? '：' + b.problem : '')
+  if (b.phase === 'standby' && !backupInCharge(b)) return `备用 ${agentName(b.agent)} 待命`
   const phase = { standby: '待命', probing: '等待主用确认', taking: '正在接管', active: '处理中', handoff: '正在交接', returning: '等待主用接回' }[b.phase]
   return `备用 ${agentName(b.agent)} · ${phase} · 当前${backupInCharge(b) ? '备用' : '主用'}负责`
 }

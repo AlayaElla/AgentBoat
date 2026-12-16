@@ -666,12 +666,27 @@ try {
       await button('创建并绑定').waitFor();
       assert.equal(await page.evaluate(() => fixture.calls.find(c => c.name === 'workspace.agent.unbind').input.closeTerminal), true);
       await open({ projectLead: true });
+      await page.evaluate(() => {
+        Object.assign(fixture.project.activeSession, { agent: 'antigravity', title: '示例项目主控会话' });
+        fixture.project.backup = { agent: 'codex', phase: 'standby' };
+      });
       await project();
-      await verify(theme === 'light' && 'project-lead');
+      const lead = currentLayer().locator('.project-lead');
+      const desc = lead.locator('.project-lead-desc');
+      assert.equal(await desc.textContent(), '主用 Antigravity · 示例项目主控会话 · 在线 · 备用 Codex 待命');
+      assert.deepEqual(await lead.locator('.btn.primary').allTextContents(), ['打开会话']);
+      const info = await desc.boundingBox();
+      const actions = await lead.locator('.project-lead-actions').boundingBox();
+      assert.ok(info.y + info.height <= actions.y && info.x + info.width >= actions.x + actions.width - 1);
+      const lineHeight = await desc.evaluate(e => parseFloat(getComputedStyle(e).lineHeight));
+      assert.ok(info.height <= (width === 1040 ? 1 : 2) * lineHeight);
+      await verify('project-lead');
       await button('解绑主会话').click();
       assert.equal(await close().isChecked(), false);
       await verify();
       await button('确认解绑').click();
+      await button('新建主会话').waitFor();
+      assert.deepEqual(await lead.locator('.btn.primary').allTextContents(), ['新建主会话']);
       await button('新建主会话').click();
       await button('重开主会话').waitFor();
       await button('换代理或模型').click();
@@ -2897,6 +2912,7 @@ try {
     await up.getByRole('button', { name: '对方示例项目', exact: true }).click();
     assert.deepEqual(await tabStructure(), localTabs);
     assert.equal(await currentLayer().locator('.project-lead').getAttribute('class'), leadStyle);
+    assert.equal(await currentLayer().locator('.project-lead-actions').count(), 0);
     assert.deepEqual(await tabs().allTextContents(), ['待处理4', '任务3', '成果2']);
     await tab('成果').click();
     const artifacts = currentLayer().getByRole('tabpanel');
