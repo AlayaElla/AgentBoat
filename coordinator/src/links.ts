@@ -7,7 +7,7 @@ import { networkInterfaces } from 'node:os'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { actingMain, blockedRevision, projectCounts, attention, compareAgentActivity, groupedAttention, isProjectShared, isActiveAgent, labels, mainStatus, mainAgentStates, taskState, type AgentActivity, type AgentsSnapshot, type MainAgentActivity, type Project, type Task, type WorkspaceBinding } from './model'
-import { compareTaskTime, fail, fingerprint, object, revision, strings, text, type FeedbackItem } from './store'
+import { compareTaskTime, localArtifactPath, fail, fingerprint, object, revision, strings, text, type FeedbackItem } from './store'
 import { LinkMessages, type IncomingMessage, type MessageExchange, type WireMessage } from './link-messages'
 import { LinkArtifacts, artifactRef, parseSummaryImageArtifactId, streamTimeout, type ArtifactExchange, type ArtifactRef } from './link-artifacts'
 import { ArtifactStream } from './artifact-stream'
@@ -855,6 +855,7 @@ export class WorkspaceLinks {
         summaryImage = item.summaryImage
         version = `summary:decision:${item.presentationRevision ?? 1}:${fingerprint(summaryImage).slice(0, 16)}`
       }
+      if (!localArtifactPath(summaryImage)) fail(reasonText('invalid'))
       if (!previewImageTypes.has(fileType(summaryImage))) fail(reasonText('preview_type'))
       const { root, url } = await projectArtifactLocation(this.orca.host, project.ref, summaryImage)
       return { root, file: url, version, maxBytes: maxPreviewImageBytes, imageOnly: true as const }
@@ -863,6 +864,7 @@ export class WorkspaceLinks {
     if (directArtifact.expired) fail(reasonText('expired'))
     if (!delegatedProject(project).tasks.find(t => t.id === ref.taskId)?.artifacts.some(a => a.id === ref.artifactId)) fail(reasonText('withdrawn'))
     if (/^https?:/i.test(directArtifact.url)) fail(reasonText('web'))
+    if (!localArtifactPath(directArtifact.url)) fail(reasonText('invalid'))
     const { root, url } = await projectArtifactLocation(this.orca.host, project.ref, directArtifact.url)
     return { root, file: url, version: directArtifact.version }
   }

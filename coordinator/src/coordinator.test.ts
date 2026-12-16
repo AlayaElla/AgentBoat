@@ -1,10 +1,12 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { testCoordinator as createCoordinator } from './test-runtime'
 import { refs, deliverable, sample } from './fixtures'
-import { fresh, feedback, fingerprint, projectKey, submitTask, ProjectStore, overview, notifyWorkspace } from './store'
+import { artifactUrl, fresh, feedback, fingerprint, projectKey, submitTask, ProjectStore, overview, notifyWorkspace } from './store'
 import { report } from './links'
 import { notifyFeishu } from './feishu'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mock } from 'node:test'
+import { syncBuiltinESMExports } from 'node:module'
+import fs, { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -850,6 +852,16 @@ test('remove uses exact setup, checks every session and terminal, and fails clos
   assert.deepEqual(calls.find(a => a[1] === 'setup-delete'), ['project', 'setup-delete', '--setup', 'exact', '--force'])
 })
 
+test('artifact paths reject invalid local names, protocols and control characters before normalization', () => {
+  const file = path.resolve('sample.mp3')
+  for (const bad of ['relative.mp3', 'file:///tmp/a', 'javascript:alert(1)', 'data:image/png;base64,x', 'https://',
+    '//server/share/x', '\\\\server\\share\\x', 'C:relative', '9:\\foo', 'C:\\a:stream', file + '\0', file + '\r', file + '\n', 'https://site/\nx']) {
+    assert.throws(() => artifactUrl(bad, []), /本机绝对路径/)
+  }
+  assert.equal(artifactUrl(file, []), file)
+  assert.equal(artifactUrl('https://example.com/file', []), 'https://example.com/file')
+})
+
 test('local artifact actions validate registered paths and archived tasks before opening', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'agentboat-artifacts-'))
   const dir = path.join(temp, 'project')
@@ -869,6 +881,11 @@ test('local artifact actions validate registered paths and archived tasks before
     assert.ok((await realpath(link)).endsWith('\u00a0'))
     for (const name of files.filter((_, i) => i !== 2)) await writeFile(path.join(docs, name), 'fixture')
     await writeFile(path.join(outside, 'outside.html'), 'fixture')
+    await writeFile(path.join(outside, 'sample.mp3'), 'audio')
+    await writeFile(path.join(outside, 'sample.md'), '![local](private.png) ![parent](../hidden.png) ![escape](escape/hidden.png)')
+    await writeFile(path.join(temp, 'hidden.png'), 'hidden')
+    await writeFile(path.join(docs, 'hidden.png'), 'hidden')
+    await symlink(docs, path.join(outside, 'escape'), 'junction')
     const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1sAAAAASUVORK5CYII='
     await writeFile(path.join(docs, '对照 图.png'), Buffer.from(image, 'base64'))
     await writeFile(path.join(outside, 'private.png'), 'private-image-bytes')
@@ -883,10 +900,11 @@ test('local artifact actions validate registered paths and archived tasks before
     const artifact = (id: string, url: string) => ({ id, label: id, version: 'v1', url })
     submitTask(p, { ...deliverable, artifacts: [
       ...files.map((name, i) => artifact(`a${i}`, path.join(docs, name))), artifact('directory', docs), artifact('root', dir),
-      artifact('web', 'https://example.com/preview'), artifact('link', link), artifact('web-link', path.join(link, 'outside.html')),
+      artifact('web', 'https://example.com/preview'), artifact('link', link),
+      ...[outside, link].flatMap((folder, i) => ['sample.mp3', 'sample.md', 'outside.html', 'private.png'].map(name =>
+        artifact(i + name, path.join(folder, name)))),
       artifact('web-directory', path.join(docs, 'directory.htm'))
     ], acceptance: [] })
-    p.tasks[0].artifacts.push(artifact('outside', `${dir}${path.sep}..${path.sep}outside`))
     const host = mockHost({ storage: { 'project:p2': p as any }, results: {
       'workspace.list': { workspaces: [], truncated: false },
       'workspace.readContext': async () => active ? { workspaceId: active, displayName: 'Current', branch: '', terminals: [] } : null,
@@ -923,9 +941,23 @@ test('local artifact actions validate registered paths and archived tasks before
       await assert.rejects(() => open('a0', refs[0].id), /请选择本项目的本机成果/)
       assert.deepEqual(await reveal('a1'), { opened: true })
       await assert.rejects(() => reveal('a2'), /成果文件不存在或无法访问/)
-      for (const id of ['outside', 'link', 'root']) await assert.rejects(() => reveal(id), /成果路径不属于当前项目/)
-      await assert.rejects(() => open('link'), /成果路径不属于当前项目/)
-      await assert.rejects(() => open('web-link'), /成果路径不属于当前项目/)
+      for (const i of [0, 1]) {
+        for (const name of ['sample.mp3', 'outside.html', 'private.png']) {
+          await open(i + name)
+          assert.equal(browsed.pop(), await realpath(path.join(outside, name)))
+        }
+        await reveal(i + 'sample.mp3')
+        assert.deepEqual(revealed.pop(), [await realpath(path.join(outside, 'sample.mp3')), false])
+        await open(i + 'sample.md')
+        const page = await readFile(browsed.pop()!, 'utf8')
+        assert.ok(page.includes(Buffer.from('private-image-bytes').toString('base64')))
+        assert.equal(page.includes(Buffer.from('hidden').toString('base64')), false)
+      }
+      for (const id of ['link', 'root']) {
+        await reveal(id)
+        assert.deepEqual(revealed.pop(), [await realpath(id === 'link' ? link : dir), true])
+      }
+      await assert.rejects(() => open('link'), /成果文件不存在或无法访问/)
       await assert.rejects(() => open('web-directory'), /成果文件不存在或无法访问/)
       await assert.rejects(() => open('a1', remote.id), /请选择本项目的本机成果/)
       await assert.rejects(() => reveal('web'), /请选择本项目的本机成果/)
@@ -966,7 +998,19 @@ async function createImagePreviewFixture(prefix: string) {
     writeFile(path.join(outside, 'secret.png'), pngBytes),
     mkdir(path.join(docs, 'folder.png'))
   ])
-  return { temp, dir, docs, outside, escapeLink, pngBytes, webpBytes, svgBytes }
+  const mismatch = path.join(dir, 'mismatch.png'), document = path.join(docs, 'notes.md')
+  let restore = () => {}
+  try {
+    await symlink(document, mismatch, 'file')
+  } catch (e) {
+    // Windows may require elevated privileges for file symlinks. Only emulate the final name resolution.
+    if (process.platform !== 'win32' || (e as NodeJS.ErrnoException).code !== 'EPERM') throw e
+    const resolve = fs.realpath
+    const stub = mock.method(fs, 'realpath', (file: string) => resolve(file === mismatch ? document : file))
+    syncBuiltinESMExports()
+    restore = () => { stub.mock.restore(); syncBuiltinESMExports() }
+  }
+  return { temp, dir, docs, outside, escapeLink, pngBytes, webpBytes, svgBytes, mismatch, restore }
 }
 
 async function readPreviewAll(temp: string, dir: string, fetchPart: (extra?: { offset?: number; key?: string }) => Promise<unknown>) {
@@ -988,7 +1032,7 @@ async function readPreviewAll(temp: string, dir: string, fetchPart: (extra?: { o
 }
 
 test('local artifactPreview streams whitelisted images and rejects unsafe, expired, unregistered or oversized files', async () => {
-  const { temp, dir, docs, escapeLink, pngBytes, webpBytes, svgBytes } = await createImagePreviewFixture('agentboat-artifact-preview-')
+  const { temp, dir, docs, outside, escapeLink, pngBytes, webpBytes, svgBytes, mismatch, restore } = await createImagePreviewFixture('agentboat-artifact-preview-')
   const ref = { ...refs[1], path: dir }, p = fresh(ref)
   const remote = { ...ref, id: 'remote', hostId: 'remote-host' }
   let c!: ReturnType<typeof createCoordinator>
@@ -1007,10 +1051,12 @@ test('local artifactPreview streams whitelisted images and rejects unsafe, expir
       artifact('missing', path.join(docs, 'missing.png')),
       artifact('folder', path.join(docs, 'folder.png')),
       artifact('link', path.join(escapeLink, 'secret.png')),
+      artifact('outside', path.join(outside, 'secret.png')),
+      artifact('mismatch', mismatch),
       artifact('web', 'https://example.com/pic.png')
     ], acceptance: [] })
     p.tasks[0].artifacts.find(a => a.id === 'expired')!.expired = true
-    p.tasks[0].artifacts.push(artifact('outside', `${dir}${path.sep}..${path.sep}outside${path.sep}secret.png`))
+    p.tasks[0].artifacts.push(artifact('invalid', 'file:///private.png'))
     const host = mockHost({ storage: { [`project:${ref.id}`]: p as any }, results: { 'workspace.list': { workspaces: [], truncated: false } } })
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [refs[0], ref, remote] }, undefined, path.join(temp, 'exports')) } }, { host })
     try {
@@ -1024,7 +1070,11 @@ test('local artifactPreview streams whitelisted images and rejects unsafe, expir
       assert.equal(md.bytes.toString(), '# markdown')
       assert.equal((await readDocument('pdf')).bytes.toString(), '%PDF-1.4')
       await assert.rejects(() => readDocument('html'), /不支持在面板预览/)
-      for (const id of ['outside', 'link', 'expired', 'web']) await assert.rejects(() => readDocument(id))
+      for (const id of ['outside', 'link']) {
+        assert.deepEqual((await readDocument(id)).bytes, pngBytes)
+        assert.deepEqual((await readAll(id)).bytes, pngBytes)
+      }
+      for (const id of ['expired', 'web', 'invalid', 'mismatch']) await assert.rejects(() => readDocument(id))
       const png = await readAll('png')
       assert.equal(png.info.name, 'shot.png')
       assert.equal(png.info.type, 'image/png')
@@ -1048,7 +1098,7 @@ test('local artifactPreview streams whitelisted images and rejects unsafe, expir
       await assert.rejects(() => preview('png', { taskId: 'other-task' }), /请选择本项目的本机成果/)
       await assert.rejects(() => preview('png', { projectId: refs[0].id }), /请选择本项目的本机成果/)
       await assert.rejects(() => preview('png', { projectId: remote.id }), /请选择本项目的本机成果/)
-      for (const [id, pattern] of [['outside', /不属于当前项目/], ['link', /不属于当前项目/], ['folder', /普通文件/], ['missing', /不存在或无法访问/]] as const) {
+      for (const [id, pattern] of [['invalid', /本机绝对路径/], ['mismatch', /实际文件类型与登记不符/], ['folder', /普通文件/], ['missing', /不存在或无法访问/]] as const) {
         await assert.rejects(() => preview(id), (err: unknown) => {
           assert.ok(err instanceof Error)
           assert.match(err.message, pattern)
@@ -1060,10 +1110,10 @@ test('local artifactPreview streams whitelisted images and rejects unsafe, expir
       await worker.request('project.visibility', { projectId: ref.id, revision: (await c.store.get(ref.id)).revision, hidden: true })
       await assert.rejects(() => preview('png'), /项目已隐藏/)
     } finally { c.stop(); await worker.deactivate() }
-  } finally { await rm(temp, { recursive: true, force: true }) }
+  } finally { restore(); await rm(temp, { recursive: true, force: true }) }
 })
 
-test('artifact actions retain old child files only through authoritative local repository workspaces', async () => {
+test('registered artifacts remain available when workspaces change or disappear', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'artifact-workspaces-'))
   const root = path.join(temp, 'official'), child = path.join(temp, 'old-child'), outside = child + '\u00a0'
   const repoId = 'artifact-repo', id = projectKey('local', repoId), childId = `${repoId}::${child}`
@@ -1113,15 +1163,15 @@ test('artifact actions retain old child files only through authoritative local r
       assert.deepEqual(revealed.at(-1), [await realpath(path.join(child, 'archive.zip')), false])
       for (const workspaces of [[], [{ ...spaces[0], projectId: 'another-repo' }], [{ ...spaces[0], hostId: 'runtime:other-host' }]]) {
         const saved = spaces; spaces = workspaces
-        await assert.rejects(() => open('web'), /不属于当前项目/)
-        await assert.rejects(() => reveal('folder'), /不属于当前项目/)
+        await open('web')
+        await reveal('folder')
         spaces = saved
       }
       const owned = spaces; spaces = []; truncated = true
-      await assert.rejects(() => open('web'), /工作区列表未完整返回/)
+      await open('web')
       spaces = owned; truncated = false
-      await assert.rejects(() => open('escape'), /不属于当前项目/)
-      await assert.rejects(() => reveal('escape'), /不属于当前项目/)
+      await open('escape')
+      await reveal('escape')
       const submit = async (artifacts: typeof project.tasks[number]['artifacts']) => worker.request('project.agent.submit', {
         projectId: id, operation: 'submit', revision: (await c.store.get(id)).revision, requestId: randomUUID(),
         task: { id: deliverable.id, phase: 'ready', artifacts, acceptance: [{ ...deliverable.acceptance[0], artifactIds: ['md'] }] }
@@ -1131,7 +1181,8 @@ test('artifact actions retain old child files only through authoritative local r
       await open('new')
       assert.equal((await c.store.get(id)).tasks[0].artifacts.find(a => a.id === 'md')!.label, 'Renamed old result')
       const saved = spaces; spaces = [{ ...spaces[0], projectId: 'another-repo' }]
-      await assert.rejects(() => submit([artifact('unowned', 'unowned.html')]), /不属于当前项目/)
+      await submit([artifact('external', 'preview.html')])
+      await open('external')
       spaces = saved
       assert.equal(host.callsOf('workspace.open').length, 0)
     } finally { c.stop(); await worker.deactivate() }
@@ -1204,11 +1255,13 @@ test('external artifact launches keep shell metacharacters in one argument and r
     const calls: string[][] = []
     const run = async (command: string, args: string[], options: { shell?: boolean | string }) => {
       assert.equal(options.shell, false)
+      assert.equal(command, platform === 'win32' ? path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe')
+        : platform === 'darwin' ? '/usr/bin/open' : 'xdg-open')
       calls.push(args)
     }
-    const allowed = [url, file, ...['html', 'htm', 'png', 'json', 'txt', 'csv', 'log', 'mp4', 'webm'].map(ext => file + '.' + ext)]
+    const allowed = [url, file, ...['html', 'htm', 'png', 'json', 'txt', 'csv', 'log', 'mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'opus', 'mov', 'mkv', 'mp4', 'webm'].map(ext => file + '.' + ext)]
     for (const source of allowed) await openArtifactExternally(source, platform, run)
-    for (const source of ['javascript:alert(1)', file + '.exe', '//server/share/a.html'])
+    for (const source of ['javascript:alert(1)', file + '.exe', file + '.zip', file + '.sh', file + '.cmd', '//server/share/a.html'])
       await assert.rejects(() => openArtifactExternally(source, platform, run), /不能在系统中直接打开/)
     assert.deepEqual(calls, allowed.map(value => [platform === 'win32' ? `"${value}"` : value]))
   }
@@ -2588,7 +2641,7 @@ test('summaryImage validates paths, allows empty details, bumps revisions and st
     id: 'dual-track', title: '双轨展示', goal: '图配纯文字版', phase: 'ready' as const,
     artifacts: [{ id: 'doc-v1', label: '成果文档', url: path.join(root, 'README.md'), version: 'v1' }]
   }
-  for (const bad of ['', '   ', 'relative/comic.png', 'data:image/png;base64,AAAA', path.join(path.dirname(root), 'outside.png'), 'https://' + 'a'.repeat(4096) + '.png']) {
+  for (const bad of ['', '   ', 'relative/comic.png', 'data:image/png;base64,AAAA', 'file:///outside.png', 'https://' + 'a'.repeat(4096) + '.png']) {
     assert.throws(() => submitTask(p, { ...baseTask, acceptance: [{ id: 'a1', title: '验收一', details: '说明', summaryImage: bad, artifactIds: ['doc-v1'] }] }), /摘要图/)
   }
   assert.throws(() => submitTask(p, { ...baseTask, artifacts: [{ id: 'summary:acceptance:a1', label: '冲突', url: path.join(root, 'README.md'), version: 'v1' }] }), /summary:/)
@@ -2648,8 +2701,8 @@ test('summaryImage validates paths, allows empty details, bumps revisions and st
   assert.equal(p.tasks[0].acceptance[0].summaryImage, undefined)
 })
 
-test('project.summaryImagePreview streams contained local comic images without registering artifacts and rejects unsafe targets', async () => {
-  const { temp, dir, docs: shots, escapeLink, pngBytes, webpBytes, svgBytes } = await createImagePreviewFixture('summary-image-preview-')
+test('project.summaryImagePreview streams registered local comic images without registering artifacts and rejects unsafe targets', async () => {
+  const { temp, dir, docs: shots, outside, escapeLink, pngBytes, webpBytes, svgBytes, mismatch, restore } = await createImagePreviewFixture('summary-image-preview-')
   try {
     const ref = { ...refs[0], id: 'p-sum', path: dir }
     const remote = { ...refs[1], id: 'p-rem', hostId: 'remote' }
@@ -2662,7 +2715,9 @@ test('project.summaryImagePreview streams contained local comic images without r
         { id: 'a-svg', title: 'SVG 卡片', details: '文字版', summaryImage: path.join(shots, 'vector.svg'), artifactIds: ['doc'] },
         { id: 'a-md', title: '非图卡片', details: '', summaryImage: path.join(shots, 'notes.md'), artifactIds: ['doc'] },
         { id: 'a-huge', title: '超限卡片', details: '', summaryImage: path.join(shots, 'huge.png'), artifactIds: ['doc'] },
-        { id: 'a-link', title: '逃逸卡片', details: '', summaryImage: path.join(escapeLink, 'secret.png'), artifactIds: ['doc'] },
+        { id: 'a-outside', title: '外部卡片', details: '', summaryImage: path.join(outside, 'secret.png'), artifactIds: ['doc'] },
+        { id: 'a-mismatch', title: '类型错误', details: '', summaryImage: mismatch, artifactIds: ['doc'] },
+        { id: 'a-link', title: '链接卡片', details: '', summaryImage: path.join(escapeLink, 'secret.png'), artifactIds: ['doc'] },
         { id: 'a-web', title: '外链卡片', details: '', summaryImage: 'https://example.com/comic.png', artifactIds: ['doc'] },
         { id: 'a-miss', title: '缺失卡片', details: '', summaryImage: path.join(shots, 'missing.png'), artifactIds: ['doc'] }
       ],
@@ -2672,23 +2727,16 @@ test('project.summaryImagePreview streams contained local comic images without r
     })
     // Confirm none of the summary images entered task.artifacts.
     assert.deepEqual(p.tasks[0].artifacts.map(a => a.id), ['doc'])
-    // Manually inject an outside path to verify handler defense-in-depth.
-    p.tasks[0].acceptance.push({
-      ...p.tasks[0].acceptance[0], id: 'a-outside', summaryImage: `${dir}${path.sep}..${path.sep}outside${path.sep}secret.png`
-    })
+    p.tasks[0].acceptance.push({ ...p.tasks[0].acceptance[0], id: 'a-invalid', summaryImage: 'file:///private.png' })
     const host = mockHost({ storage: { [`project:${ref.id}`]: p as any }, results: { 'workspace.list': { workspaces: [], truncated: false } } })
     let c!: ReturnType<typeof createCoordinator>
     const worker = await mountWorker({ default: api => { c = createCoordinator(api, { projects: async () => [ref, remote] }, undefined, path.join(temp, 'exports')) } }, { host })
     try {
       // RPC submit reports summaryImage path errors with the '摘要图' label rather than '成果'.
       await assert.rejects(() => worker.request('project.agent.submit', {
-        operation: 'submit', projectId: ref.id, revision: p.revision, requestId: 'bad-summary-rpc',
-        task: { id: 't-sum', phase: 'ready', acceptance: [{ id: 'a-bad', title: '越界摘要图', details: '', summaryImage: path.join(path.dirname(dir), 'outside', 'secret.png'), artifactIds: ['doc'] }] }
-      }), /摘要图路径不属于当前项目/)
-      await assert.rejects(() => worker.request('project.agent.submit', {
         operation: 'submit', projectId: ref.id, revision: p.revision, requestId: 'rel-summary-rpc',
         task: { id: 't-sum', phase: 'ready', acceptance: [{ id: 'a-rel', title: '相对摘要图', details: '', summaryImage: 'images/shot.png', artifactIds: ['doc'] }] }
-      }), /摘要图应为项目内绝对路径/)
+      }), /摘要图应为本机绝对路径/)
 
       const preview = (kind: 'acceptance' | 'decision', itemId: string, extra?: { offset?: number; key?: string; projectId?: string; taskId?: string }) =>
         worker.request('project.summaryImagePreview', {
@@ -2709,7 +2757,8 @@ test('project.summaryImagePreview streams contained local comic images without r
       await assert.rejects(() => preview('acceptance', 'a-web'), /仅支持预览本机摘要图/)
       await assert.rejects(() => preview('acceptance', 'a-png', { projectId: remote.id }), /本机摘要图/)
       await assert.rejects(() => preview('acceptance', 'missing-id'), /本机摘要图/)
-      for (const [id, pattern] of [['a-outside', /摘要图路径不属于当前项目/], ['a-link', /不属于当前项目/], ['a-miss', /不存在或无法访问/]] as const) {
+      for (const id of ['a-outside', 'a-link']) assert.deepEqual((await readAll('acceptance', id)).bytes, pngBytes)
+      for (const [id, pattern] of [['a-invalid', /本机绝对路径/], ['a-mismatch', /实际文件类型与登记不符/], ['a-miss', /不存在或无法访问/]] as const) {
         await assert.rejects(() => preview('acceptance', id), (err: unknown) => {
           assert.ok(err instanceof Error)
           assert.match(err.message, pattern)
@@ -2720,7 +2769,7 @@ test('project.summaryImagePreview streams contained local comic images without r
       await worker.request('project.visibility', { projectId: ref.id, revision: (await c.store.get(ref.id)).revision, hidden: true })
       await assert.rejects(() => preview('acceptance', 'a-png'), /项目已隐藏/)
     } finally { c.stop(); await worker.deactivate() }
-  } finally { await rm(temp, { recursive: true, force: true }) }
+  } finally { restore(); await rm(temp, { recursive: true, force: true }) }
 })
 
 test('evicted completed task worker_done within 24h does not trigger refreshQuestions alerts or backup pending backlog', async () => {

@@ -19,34 +19,27 @@ import { activeUserDataPath, localOrcaRequest, ownerMessages, pluginKey, release
 
 export const readTimeout = 5000
 export async function projectArtifactLocation(host: HostApi<'worker'> | undefined, ref: ProjectRef, value: unknown, label = '成果') {
-  const url = text(value, `${label}路径`, 4096)
-  try { return { root: ref.path, url: artifactUrl(url, ref.path, label), workspace: ref.workspace } }
-  catch (error) {
-    if (ref.hostId !== 'local' || !path.isAbsolute(url)) throw error
-    // Preserve canonical filenames under an authoritative root alias (for example macOS /var).
-    const canonical = await realpath(ref.path).catch(() => ref.path)
-    if (path.relative(ref.path, canonical)) {
-      try { return { root: canonical, url: artifactUrl(url, canonical, label), workspace: ref.workspace } } catch {}
-    }
-    if (!host) throw error
-    const list = await host.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) })
-    const candidates = list.workspaces.filter(w => {
-      if (w.projectId !== ref.repoId || (w.hostId ?? 'local') !== 'local') return false
-      try { artifactUrl(url, w.path, label); return true } catch { return false }
-    })
-    // Match the containing workspace, never an arbitrary workspace from this repository.
-    const workspace = candidates.sort((a, b) => b.path.length - a.path.length)[0]
-    if (!workspace) {
-      if (list.truncated) fail('工作区列表未完整返回，请刷新后重试')
-      throw error
-    }
-    return { root: workspace.path, url: artifactUrl(url, workspace.path, label),
-      workspace: /^(?:id:|identity:|folder:)/.test(workspace.id) ? workspace.id : `id:${workspace.id}` }
+  const url = artifactUrl(value, ref.path, label)
+  const project = { root: ref.path, url, workspace: ref.workspace }
+  const contains = (root: string) => {
+    const relative = path.relative(root, url)
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
   }
+  if (ref.hostId !== 'local' || !path.isAbsolute(url) || contains(ref.path)) return project
+  const canonical = await realpath(ref.path).catch(() => ref.path)
+  if (contains(canonical)) return { ...project, root: canonical }
+
+  // Workspace metadata is optional for registered local files.
+  const list = await host?.call('workspace.list', {}, { signal: AbortSignal.timeout(readTimeout) }).catch(() => undefined)
+  const workspace = list?.workspaces.filter(w => w.projectId === ref.repoId && (w.hostId ?? 'local') === 'local' && contains(w.path))
+    .sort((a, b) => b.path.length - a.path.length)[0]
+  if (!workspace) return { ...project, root: path.dirname(url) }
+  return { root: workspace.path, url,
+    workspace: /^(?:id:|identity:|folder:)/.test(workspace.id) ? workspace.id : `id:${workspace.id}` }
 }
 const execute = promisify(execFile)
 export const canBrowseArtifact = (file: string, paths = path) =>
-  /^\.(?:html?|pdf|jpe?g|png|gif|webp|svg|avif|bmp|ico|tiff?|heic|txt|json|csv|log|mp4|webm)$/i.test(paths.extname(file))
+  /^\.(?:html?|pdf|jpe?g|png|gif|webp|svg|avif|bmp|ico|tiff?|heic|txt|json|csv|log|mp3|wav|m4a|ogg|flac|aac|opus|mp4|webm|mov|m4v|mkv|avi|mpeg|mpg)$/i.test(paths.extname(file))
 export async function openArtifactExternally(source: string, platform = process.platform,
   run: (command: string, args: string[], options: ExecFileOptions) => Promise<unknown> = execute) {
   const windows = platform === 'win32'

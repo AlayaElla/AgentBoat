@@ -1,11 +1,11 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { mkdir, mkdtemp, truncate, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, symlink, truncate, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { testCoordinator as createCoordinator } from './test-runtime'
-import { FeishuSources, normalizeFeishu, publicImageAddress, type MessageTransport } from './feishu'
+import { FeishuSources, notifyFeishu, normalizeFeishu, publicImageAddress, type MessageTransport } from './feishu'
 import { deliverable, refs } from './fixtures'
-import { fresh, ProjectStore, fingerprint } from './store'
+import { fresh, submitTask, ProjectStore, fingerprint } from './store'
 import type { Delivery, SourceEvent } from './model'
 
 const config = { enabled: true, appId: 'app_demo', chatIds: ['chat_demo'], senderIds: ['user_demo'] }
@@ -271,12 +271,21 @@ test('Feishu API adapter posts inline local images, hides file paths, and replie
   const nested = path.join(dir, 'nested')
   await mkdir(nested)
   await source.send({ ...d, external: { ...d.external!, root: nested, artifacts: [d.external!.artifacts![0]] } })
-  assert.ok(calls[3].data.content.includes('图片未能上传'))
-  assert.equal(calls[3].data.content.includes('img_demo'), false)
+  assert.ok(calls[3].data.content.includes('img_demo'))
+  const mounted = path.join(nested, 'mounted')
+  const images = path.join(dir, 'images')
+  await mkdir(images); await symlink(images, mounted, 'junction')
+  await writeFile(path.join(images, 'summary.png'), 'image')
+  const ref = { ...refs[0], path: nested }, project = fresh(ref)
+  submitTask(project, { ...deliverable, acceptance: [{ ...deliverable.acceptance[0], summaryImage: path.join(mounted, 'summary.png') }] })
+  notifyFeishu(fresh(ref), project, config)
+  await source.send(project.deliveries[0])
+  assert.ok(calls[4].data.content.includes('img_demo'))
+  assert.equal(calls[4].data.content.includes('summary.png'), false)
   await truncate(file, 10 * 1024 * 1024 + 1)
   await source.send({ ...d, external: { ...d.external!, artifacts: [d.external!.artifacts![0]] } })
-  assert.ok(calls[4].data.content.includes('图片未能上传'))
-  assert.equal(calls[4].data.content.includes('img_demo'), false)
+  assert.ok(calls[5].data.content.includes('图片未能上传'))
+  assert.equal(calls[5].data.content.includes('img_demo'), false)
 })
 
 test('image download rejects local and reserved networks', () => {

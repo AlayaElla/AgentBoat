@@ -3,14 +3,17 @@ import { lstat, mkdir, open, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { Marked } from 'marked'
 import { pluginDataPath } from '../scripts/orca-cli.mjs'
-import { fileType, maxLinkFileBytes, maxLinkFiles, readContainedArtifact } from './link-files'
+import { fileType, maxLinkFileBytes, maxLinkFiles, readContainedFile, readRegisteredFile } from './link-files'
 import { fail, fingerprint } from './store'
 
 export const isMarkdownArtifact = (file: string) => /^\.(?:md|markdown)$/i.test(path.extname(file))
 const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
-export async function artifactMarkdownPage(root: string, file: string, directory = pluginDataPath()) {
-  const source = await readContainedArtifact(root, file, 1024 ** 2)
+export async function artifactMarkdownPage(root: string, file: string, directory = pluginDataPath(), cached = false) {
+  const { actual, data: source } = cached
+    ? { actual: file, data: await readContainedFile(root, file, 1024 ** 2) }
+    : await readRegisteredFile(file, 1024 ** 2)
+  const imageRoot = path.dirname(actual)
   const images = new Map<string, { id: number; source: string }>()
   const hrefs = new Set<string>()
   const linked = new Set<number>()
@@ -42,7 +45,7 @@ export async function artifactMarkdownPage(root: string, file: string, directory
     if (!name || name.startsWith('/') || /[\\:?#\u0000-\u001f\u007f]/.test(name)) continue
     const type = fileType(name)
     if (!/^image\/(?:png|jpeg|webp|gif)$/.test(type)) continue
-    const data = await readContainedArtifact(root, path.resolve(path.dirname(file), name), byteBudget).catch(() => undefined)
+    const data = await readContainedFile(imageRoot, path.resolve(imageRoot, name), byteBudget).catch(() => undefined)
     if (!data?.length) continue
     byteBudget -= data.length
     images.set(href, { id: images.size + 1, source: `data:${type};base64,${data.toString('base64')}` })

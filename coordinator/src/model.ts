@@ -59,7 +59,7 @@ export interface Delivery {
   targetRunId?: string
   state: 'pending' | 'sending' | 'sent' | 'uncertain'
   error?: string; requestId?: string
-  external?: { channel: 'feishu'; appId: string; chatId: string; replyTo?: string; messageId?: string; target?: FeedbackTarget; artifacts?: Artifact[]; root?: string }
+  external?: { channel: 'feishu'; appId: string; chatId: string; replyTo?: string; messageId?: string; target?: FeedbackTarget; artifacts?: Artifact[]; summaryImage?: string; root?: string }
 }
 export interface FeishuConfig { appId: string; chatIds: string[]; senderIds: string[]; enabled: boolean }
 export interface Messaging {

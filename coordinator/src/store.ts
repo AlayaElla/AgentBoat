@@ -49,17 +49,17 @@ export function fresh(ref: ProjectRef): Project {
   return { version: 1, ref, revision: 0, runId: '', roles: { design: 'codex', code: 'codex', review: 'codex' },
     tasks: [], events: [], deliveries: [], requests: [] }
 }
-export function artifactUrl(value: unknown, root: string | string[], label = '成果'): string {
+export function localArtifactPath(value: string) {
+  return path.isAbsolute(value) && !/^[\\/]{2}|[\u0000-\u001f\u007f]/.test(value) &&
+    (process.platform !== 'win32' || /^[a-z]:[\\/][^:"<>|?*]*$/i.test(value))
+}
+
+export function artifactUrl(value: unknown, _root: string | string[], label = '成果'): string {
   const url = text(value, `${label}路径`, 4096)
-  if (/^https?:\/\//i.test(url)) {
-    try { new URL(url) } catch { fail(`${label}应为项目内绝对路径或 HTTP(S) 链接`) }
-    return url
-  }
-  if (!path.isAbsolute(url)) fail(`${label}应为项目内绝对路径或 HTTP(S) 链接`)
-  if (!(Array.isArray(root) ? root : [root]).some(base => {
-    const relative = path.relative(base, url)
-    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
-  })) fail(`${label}路径不属于当前项目`)
+  const invalid = `${label}应为本机绝对路径或 HTTP(S) 链接`
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) fail(invalid)
+  if (/^https?:\/\//i.test(url) && URL.canParse(url)) return url
+  if (!localArtifactPath(url)) fail(invalid)
   return path.resolve(url)
 }
 

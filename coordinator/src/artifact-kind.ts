@@ -11,7 +11,7 @@ const extensions: [ArtifactKind, RegExp][] = [
   ['pdf', /^pdf$/],
   ['document', /^(?:txt|md|markdown|rtf|docx?|odt|pptx?|odp|xlsx?|ods|csv|tsv)$/],
   ['video', /^(?:mp4|webm|mov|m4v|mkv|avi|mpeg|mpg)$/],
-  ['file', /^(?:zip|7z|rar|tar|gz|apk|exe|json|mp3|wav)$/]
+  ['file', /^(?:zip|7z|rar|tar|gz|apk|exe|json|mp3|wav|m4a|ogg|flac|aac|opus)$/]
 ]
 
 export function kindFromFilename(name: string): ArtifactKind | undefined {

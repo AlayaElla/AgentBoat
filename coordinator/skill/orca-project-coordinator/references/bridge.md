@@ -51,8 +51,8 @@
 
 ```json
 {"projectId":"…","revision":1,"requestId":"唯一编号","task":{"id":"稳定编号","title":"…","goal":"…","phase":"ready","progress":"已完成内容和验证边界",
- "artifacts":[{"id":"delivery-v1","label":"成果","url":"项目内绝对路径或 HTTP(S) 链接","version":"v1"}],
- "acceptance":[{"id":"check-layout","title":"首页布局","details":"## 核对\n\n- 打开窄窗口\n- 确认主按钮可见","summaryImage":"项目内绝对路径或 HTTP(S) 链接","artifactIds":["delivery-v1"]}],
+ "artifacts":[{"id":"delivery-v1","label":"成果","url":"本机绝对路径或 HTTP(S) 链接","version":"v1"}],
+ "acceptance":[{"id":"check-layout","title":"首页布局","details":"## 核对\n\n- 打开窄窗口\n- 确认主按钮可见","summaryImage":"本机绝对路径或 HTTP(S) 链接","artifactIds":["delivery-v1"]}],
  "executions":[{"runId":"…","taskId":"…","dispatchId":"…","agent":"codex"}],"sourceIds":[]}}
 ```
 
@@ -69,7 +69,8 @@
 - **Markdown 正文**。`details`、`question`、`progress` 优先用小标题、分点、行内代码与换行（JSON 用 `\n`）。保留反馈 `note` 原文和换行。
 - 验收逐项显式给齐本轮 `artifactIds`，数组整体替换。列出新版合稿和仍需复核的旧成果，移除旧文档与片段。提交后 `read <projectId> --task <taskId>` 核版本和清单。核对内容、配图或关联成果改变会开新版。`revision`、`status`、`history` 由插件维护，旧结论看记录，旧成果查详情或 `--full`。
 - 决定的 `artifactIds` 选填，只引用本任务已登记且未过期的成果。保留阶段，用 `{"id":"原决定编号","artifactIds":["成果编号"]}` 单独更新关联，省略保留、`[]` 清除，问题、选项和答复方式不变。跨工作间打开需开放任务详情并允许代处理。
-- `acceptance[].summaryImage` 和 `decisions[].summaryImage` 仅存项目内绝对路径或 HTTP(S) 链接，禁嵌入图片字节或混入 `artifacts`/`artifactIds`。面板有图时默认折叠文字。字段可选，配图时接口允许 `details` 为空，双轨交付仍须附精炼 `details`/`question`。按项目技能「漫画双轨交付」自由分镜构图，按模型选对应形象。Agent 间只用纯文字沟通。待决定配图改变会更新 `presentationRevision`。
+- 成果和摘要图可以引用项目外文件或软链接目标。只登记允许向已授权工作间或飞书接收方分享的文件。
+- `acceptance[].summaryImage` 和 `decisions[].summaryImage` 仅存本机绝对路径或 HTTP(S) 链接，禁嵌入图片字节或混入 `artifacts`/`artifactIds`。面板有图时默认折叠文字。字段可选，配图时接口允许 `details` 为空，双轨交付仍须附精炼 `details`/`question`。按项目技能「漫画双轨交付」自由分镜构图，按模型选对应形象。Agent 间只用纯文字沟通。待决定配图改变会更新 `presentationRevision`。
 - `acceptance` 或 `decisions` 用 `{"id":"旧项编号","discarded":true,"reason":"已由新版取代"}` 撤下待验收、需修改或待决定项。`artifacts` 用 `{"id":"成果编号","expired":true,"reason":"已失效"}` 标过期，原因选填。先处理或撤下待验收引用，更新、撤下或处理待决定引用，可同次提交。过期成果仅见详情和完整读取。
 
 ### 执行者的业务决定

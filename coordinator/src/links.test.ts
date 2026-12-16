@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test as timedTest } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, rm, writeFile, truncate, symlink } from 'node:fs/promises'
-import { artifactChunkBytes, fileChunkBytes, maxLinkFileBytes } from './link-files'
+import { artifactChunkBytes, fileChunkBytes, LinkFiles, maxLinkFileBytes, readContainedFile } from './link-files'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { ArtifactProgress } from './link-artifacts'
 import { WorkspaceLinks, endpoint, invitationHost, report } from './links'
@@ -399,7 +399,28 @@ test('a late ordinary response cannot overwrite a newer report returned with a l
   } finally { resume(); a.links.stop(); b.links.stop() }
 })
 
-test('peer artifacts use authenticated loopback in both directions, retain owned child paths and recheck access', async () => {
+test('plugin storage and Markdown references reject directory junctions and traversal', async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'link-isolation-'))
+  try {
+    const root = path.join(temp, 'plugin'), files = new LinkFiles(root)
+    const target = { projectId: 'p1', taskId: 't', itemId: 'a', itemRevision: 1 }
+    const bytes = Buffer.from('outside')
+    const file = { id: randomUUID(), name: 'draft.png', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+    const outside = path.join(temp, 'external')
+    await mkdir(root); await mkdir(outside)
+    await writeFile(path.join(outside, file.name), bytes)
+    for (const folder of ['received', 'feedback', 'feedback-drafts']) await symlink(outside, path.join(root, folder), 'junction')
+    await assert.rejects(() => files.uploadFeedbackPart(target, file, 0, bytes.toString('base64')), /目录不安全/)
+    await assert.rejects(() => files.saveFeedback(target, file, bytes), /目录不安全/)
+    await assert.rejects(() => files.feedbackFile(target, file), /目录不安全/)
+    await assert.rejects(() => files.readArtifact('peer', 'workspace', 'key', 0), /目录不安全/)
+    for (const folder of [outside, path.join(root, 'received')]) {
+      await assert.rejects(() => readContainedFile(root, path.join(folder, file.name), bytes.length), /超出允许的目录/)
+    }
+  } finally { await rm(temp, { recursive: true, force: true }) }
+})
+
+test('peer artifacts use authenticated loopback in both directions and recheck access for registered external paths', async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'peer-artifact-'))
   const received = testFiles(), receive = received.receive.bind(received)
   let chunks = 0, afterChunk: (() => void) | undefined
@@ -450,13 +471,9 @@ test('peer artifacts use authenticated loopback in both directions, retain owned
       await unauthenticated.text()
     }
     const get = (s = b) => s.links.openArtifact(id, ref)
-    for (const patch of [{ projectId: 'another-repo' }, { hostId: 'runtime:other-host' }]) {
-      const saved = { ...a.workspaces[0] }
-      Object.assign(a.workspaces[0], patch)
-      await assert.rejects(get, /不属于/)
-      Object.assign(a.workspaces[0], saved)
-    }
+    a.workspaces[0].projectId = 'another-repo'
     const [first, concurrent] = await Promise.all([get(), get()])
+    a.workspaces[0].projectId = a.projects[0].ref.repoId
     assert.deepEqual(first, concurrent)
     assert.deepEqual([first.name, first.type, first.size], ['drawing.md', 'text/markdown', bytes.length])
     const parts = []
@@ -516,12 +533,20 @@ test('peer artifacts use authenticated loopback in both directions, retain owned
     a.projects[0].hidden = true; await assert.rejects(get, /未开放/); a.projects[0].hidden = false
     const outside = path.join(root, 'elsewhere.txt')
     await writeFile(outside, 'test')
-    local.url = path.join(dir, '..', 'elsewhere.txt'); await assert.rejects(get, /不属于/)
+    for (const bad of ['file:///elsewhere.txt', 'javascript:alert(1)', 'data:text/plain,test', 'relative.txt']) {
+      local.url = bad
+      await assert.rejects(get, /成果文件信息无效/)
+    }
+    local.url = outside
+    const external = await get()
+    assert.equal(Buffer.from(await b.links.readArtifact(id, external.key, 0), 'base64').toString(), 'test')
     local.url = dir; await assert.rejects(get, /普通文件/)
-    const subdir = path.join(dir, 'folder')
+    const subdir = path.join(root, 'folder')
     await mkdir(subdir); await writeFile(path.join(subdir, 'file'), 'test')
     await symlink(subdir, path.join(dir, 'alias'), 'junction')
-    local.url = path.join(dir, 'alias', 'file'); await assert.rejects(get, /普通文件/)
+    local.url = path.join(dir, 'alias', 'file')
+    const linked = await get()
+    assert.equal(Buffer.from(await b.links.readArtifact(id, linked.key, 0), 'base64').toString(), 'test')
     local.url = file; await truncate(file, maxLinkFileBytes + 1)
     await assert.rejects(get, /25 MB/)
     await rm(file); await assert.rejects(get, e => e instanceof Error && /不存在/.test(e.message) && !e.message.includes(dir))
@@ -1738,11 +1763,12 @@ test('scheduleCatalog serializes with peer changes (no TOCTOU hasPeers=false) an
 
 test('peer links share hasSummaryImage without leaking local paths, preserve empty details, and reject invalid summary images directly without fallback', async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), 'link-summary-image-'))
-  const root = path.join(temp, 'project'), shots = path.join(root, 'shots')
-  await mkdir(shots, { recursive: true })
+  const root = path.join(temp, 'project'), shots = path.join(temp, 'shots')
+  await mkdir(root); await mkdir(shots)
+  await symlink(shots, path.join(root, 'mounted'), 'junction')
   const accBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6])
   const decBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"></svg>')
-  const accPath = path.join(shots, 'comic-acc.png'), decPath = path.join(shots, 'comic-dec.svg')
+  const accPath = path.join(shots, 'comic-acc.png'), decPath = path.join(root, 'mounted', 'comic-dec.svg')
   const mdPath = path.join(shots, 'not-image.md'), realPath = path.join(shots, 'report.md')
   const hugePath = path.join(shots, 'huge-comic.png')
   await writeFile(accPath, accBytes); await writeFile(decPath, decBytes)
@@ -1812,6 +1838,8 @@ test('peer links share hasSummaryImage without leaking local paths, preserve emp
     await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-huge' }), /图片超过 10 MiB 预览上限/)
     await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:acc-web' }), /此成果是网页链接/)
     await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:acceptance:unknown' }), /没有登记此成果/)
+    p.tasks[0].decisions[0].answer = null
+    await assert.rejects(() => b.links.openArtifact(peerId, { projectId: 'p1', taskId: 't-comic', artifactId: 'summary:decision:dec-1' }), /未关联开放/)
     assert.equal(logs.includes('receive:fallback'), false)
 
     // Push-mode (listener A requesting from dialer B) rejects immediately without hitting the 5s fallback timeout.

@@ -5,7 +5,7 @@ import { constants, createReadStream } from 'node:fs'
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pluginDataPath } from '../scripts/orca-cli.mjs'
-import { artifactUrl, fail, fingerprint, object } from './store'
+import { localArtifactPath, fail, fingerprint, object } from './store'
 import { feedbackFileBytes, feedbackFileCount, feedbackPartBytes, type FeedbackAttachment, type FeedbackTarget } from './feedback-drafts'
 
 // Ordinary messages and streamed artifacts retain their own 25 MiB limit.
@@ -107,60 +107,62 @@ async function readChunk(input: Awaited<ReturnType<typeof open>>, size: number, 
   return { index, offset, data: data.toString('base64') }
 }
 
-// Check the registered name, its resolved location and the opened file before reading any bytes.
+// Private storage and Markdown references must stay inside their own directory.
 async function openContained(root: string, file: string, canonicalRoot = false, maxBytes = maxLinkFileBytes) {
   const base = await realpath(root)
   if (canonicalRoot && path.relative(root, base)) fail(reasonText('outside'))
-  // macOS can register a canonical filename while the project uses a root alias such as /var.
-  let anchor = root, target: string
-  try { target = artifactUrl(file, anchor) }
-  catch (e) {
-    if (root === base) throw e
-    anchor = base
-    target = artifactUrl(file, anchor)
-  }
-  if (!path.isAbsolute(target) || process.platform === 'win32' && (!/^[a-z]:[/\\]/i.test(target) || target.slice(2).includes(':'))) fail(reasonText('outside'))
+  const relative = path.relative(root, file)
+  if (!localArtifactPath(file) || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) fail(reasonText('outside'))
+  const actual = await realpath(file)
+  if (path.relative(actual, path.resolve(base, relative))) fail(reasonText('outside'))
+  return openVerified(file, actual, maxBytes, file)
+}
+
+async function openRegisteredFile(target: string, maxBytes: number) {
+  if (!localArtifactPath(target)) fail(reasonText('invalid'))
   const actual = await realpath(target)
-  const relative = path.relative(base, actual)
-  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) fail(reasonText('outside'))
-  const info = await lstat(target)
-  if (!info.isFile() || path.relative(actual, path.resolve(base, path.relative(anchor, target)))) fail(reasonText('special'))
-  if (info.size > maxBytes) fail(maxBytes === maxPreviewImageBytes ? reasonText('preview_too_large') : reasonText('too_large'))
+  if (!localArtifactPath(actual)) fail(reasonText('invalid'))
+  if (fileType(actual) !== fileType(target)) fail(reasonText('type_mismatch'))
+  return openVerified(target, actual, maxBytes)
+}
+
+async function openVerified(target: string, actual: string, maxBytes: number, checked = actual) {
+  const info = await lstat(checked)
+  if (!info.isFile()) fail(reasonText('special'))
+  if (info.size > maxBytes) {
+    if (maxBytes === maxPreviewImageBytes) fail(reasonText('preview_too_large'))
+    fail(maxBytes === maxLinkFileBytes ? reasonText('too_large') : '文件超过大小限制')
+  }
   const input = await open(actual, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
   try {
-    const [pinned, current] = await Promise.all([input.stat(), lstat(target)])
-    if (!pinned.isFile() || pinned.ino !== info.ino || pinned.dev !== info.dev || pinned.size !== info.size || !current.isFile() || current.ino !== pinned.ino || current.dev !== pinned.dev ||
-      path.relative(actual, await realpath(target))) fail(reasonText('changed'))
+    const [pinned, current, resolved] = await Promise.all([input.stat(), lstat(checked), realpath(target)])
+    if (resolved !== actual || [info, current].some(s => !s.isFile() || s.ino !== pinned.ino || s.dev !== pinned.dev || s.size !== pinned.size) ||
+      !pinned.isFile()) fail(reasonText('changed'))
     return { input, size: pinned.size, actual, stat: pinned }
   } catch (e) { await input.close(); throw e }
 }
 
-async function openContainedChecked(root: string, file: string, options?: { maxBytes?: number; imageOnly?: boolean; missingMessage?: string }) {
+async function openRegisteredChecked(file: string, options?: { maxBytes?: number; imageOnly?: boolean; missingMessage?: string }) {
   const declaredType = fileType(file)
   if (options?.imageOnly && !previewImageTypes.has(declaredType)) fail(reasonText('preview_type'))
   const limit = options?.maxBytes ?? (options?.imageOnly ? maxPreviewImageBytes : maxLinkFileBytes)
-  let opened: Awaited<ReturnType<typeof openContained>>
+  let opened: Awaited<ReturnType<typeof openRegisteredFile>>
   try {
-    opened = await openContained(root, file, false, limit)
+    opened = await openRegisteredFile(file, limit)
   } catch (e) {
     if (!options?.missingMessage || (e as { code?: string })?.code === 'invalid_request') throw e
     fail(options.missingMessage)
   }
-  if (options?.imageOnly && fileType(opened.actual) !== declaredType) {
-    await opened.input.close()
-    fail(reasonText('type_mismatch'))
-  }
   return { ...opened, declaredType, limit }
 }
 
-export async function readContainedPreview(root: string, file: string, offset?: number, expectedKey?: string, reader = false):
+export async function readContainedPreview(_root: string, file: string, offset?: number, expectedKey?: string, reader = false):
   Promise<{ name: string; type: string; size: number; key: string } | string> {
   if (reader && !readableArtifact(file)) fail('此格式不支持在面板预览')
-  const { input, size, actual, stat: pinned, declaredType } = await openContainedChecked(root, file,
+  const { input, size, stat: pinned, declaredType } = await openRegisteredChecked(file,
     { imageOnly: !reader, missingMessage: '成果文件不存在或无法访问' })
   const subject = reader ? '文件' : '图片'
   try {
-    if (fileType(actual) !== declaredType) fail(reasonText('type_mismatch'))
     const key = fingerprint([pinned.dev, pinned.ino, pinned.size, pinned.mtimeMs, pinned.ctimeMs])
     if (offset === undefined) {
       const [name] = safeNames([path.basename(file)])
@@ -175,10 +177,21 @@ export async function readContainedPreview(root: string, file: string, offset?: 
   } finally { await input.close() }
 }
 
-export async function readContainedArtifact(root: string, file: string, limit: number) {
-  const { input, size } = await openContained(root, file, true, Math.max(maxLinkFileBytes, limit))
+export async function readContainedFile(root: string, file: string, limit: number) {
+  return readBytes(await openContained(root, file, true, limit))
+}
+
+export async function readContainedArtifact(_root: string, file: string, limit: number) {
+  return (await readRegisteredFile(file, limit)).data
+}
+
+export async function readRegisteredFile(file: string, limit: number) {
+  const opened = await openRegisteredFile(file, limit)
+  return { actual: opened.actual, data: await readBytes(opened) }
+}
+
+async function readBytes({ input, size }: Awaited<ReturnType<typeof openVerified>>) {
   try {
-    if (size > limit) fail('成果预览超过大小限制')
     const data = Buffer.alloc(size)
     const { bytesRead } = await input.read(data, 0, size, 0)
     if (bytesRead !== size) fail(reasonText('changed'))
@@ -193,25 +206,23 @@ async function artifactMetadata(input: Awaited<ReturnType<typeof open>>, file: s
   return { name, size, type: fileType(name), sha256: hash.digest('hex') }
 }
 
-export async function openArtifactStream(root: string, file: string, signal: AbortSignal, options?: { maxBytes?: number; imageOnly?: boolean }) {
-  const { input, size, declaredType, limit } = await openContainedChecked(root, file, options)
+export async function openArtifactStream(_root: string, file: string, signal: AbortSignal, options?: { maxBytes?: number; imageOnly?: boolean }) {
+  const { input, size, actual, stat: before, limit } = await openRegisteredChecked(file, options)
   try {
-    const before = await input.stat()
     const metadata = await artifactMetadata(input, file, size, signal)
     const verify = async () => {
-      const current = await openContained(root, file, false, limit)
+      const current = await openRegisteredFile(file, limit)
       try {
-        if (options?.imageOnly && fileType(current.actual) !== declaredType) fail(reasonText('changed'))
-        const after = await current.input.stat()
-        if (before.ino !== after.ino || before.dev !== after.dev || before.size !== after.size || before.ctimeMs !== after.ctimeMs) fail(reasonText('changed'))
+        const after = current.stat
+        if (current.actual !== actual || before.ino !== after.ino || before.dev !== after.dev || before.size !== after.size || before.ctimeMs !== after.ctimeMs) fail(reasonText('changed'))
       } finally { await current.input.close() }
     }
     return { input, metadata, verify }
   } catch (e) { await input.close(); throw e }
 }
 
-export async function artifactPart(root: string, file: string, offset: number, options?: { maxBytes?: number; imageOnly?: boolean }) {
-  const { input, size } = await openContainedChecked(root, file, options)
+export async function artifactPart(_root: string, file: string, offset: number, options?: { maxBytes?: number; imageOnly?: boolean }) {
+  const { input, size } = await openRegisteredChecked(file, options)
   try {
     if (offset === -1) {
       return { files: [await artifactMetadata(input, file, size)] }
@@ -282,7 +293,7 @@ export class LinkFiles {
     const folder = await this.existingFolder('feedback-drafts'), location = folder && path.join(folder, this.feedbackKey(target, file))
     if (!location || !(await stat(location))?.isFile()) fail(`附件「${file.name}」已找不到，请重新附上文件`)
     const root = await realpath(folder!)
-    const bytes = await readContainedArtifact(root, path.join(root, path.basename(location)), file.size)
+    const bytes = await readContainedFile(root, path.join(root, path.basename(location)), file.size)
     checkFeedbackBytes(file, bytes)
     return bytes
   }
@@ -303,7 +314,7 @@ export class LinkFiles {
     if (!folder) fail(`附件「${file.name}」已找不到，请检查工作间备份`)
     const root = await realpath(folder), dest = path.join(root, staged ? key : name)
     if (offset === undefined) {
-      checkFeedbackBytes(file, await readContainedArtifact(root, dest, file.size))
+      checkFeedbackBytes(file, await readContainedFile(root, dest, file.size))
       return { path: dest, name }
     }
     if (!Number.isSafeInteger(offset) || offset < 0 || offset >= file.size) fail('附件读取位置不正确')

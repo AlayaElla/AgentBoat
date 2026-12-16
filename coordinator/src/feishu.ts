@@ -1,11 +1,10 @@
 import { Client, EventDispatcher, LoggerLevel, WSClient } from '@larksuiteoapi/node-sdk'
-import { realpath } from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import { lookup } from 'node:dns'
 import { isIP } from 'node:net'
 import type { Project, SourceEvent, ConnectionState, Delivery, Task } from './model'
-import { fail, fingerprint, workspaceNotices } from './store'
+import { localArtifactPath, fail, fingerprint, workspaceNotices } from './store'
 import { readContainedArtifact } from './link-files'
 
 const imageLimit = 10 * 1024 * 1024
@@ -47,7 +46,7 @@ async function imageBytes(url: string, root?: string): Promise<Buffer> {
     return downloadImage(url)
   }
   if (!root) fail('图片缺少项目路径')
-  return readContainedArtifact(await realpath(root), await realpath(url), imageLimit)
+  return readContainedArtifact(root, url, imageLimit)
 }
 
 export interface MessageTransport {
@@ -93,6 +92,7 @@ export function notifyFeishu(before: Project, after: Project, config: import('./
       itemId: String(itemId), itemRevision: a?.revision ?? 1, fingerprint: a?.fingerprint ?? fingerprint([d!.question, d!.options]),
       ...(n.presentation && { presentation: n.presentation.version }) } : undefined
     const artifacts = n.presentation?.artifacts ?? (a ? n.task.artifacts.filter(x => !x.expired && a.artifactIds.includes(x.id)) : [])
+    const summaryImage = (d ?? a)?.summaryImage
     const details = d ? `${d.question}\n${d.options.map((o, i) => `${i + 1}. ${o}`).join('\n')}\n回复此提醒：选项编号、完整选项或「决定：你的决定」。`
       : a ? `${a.title}\n${a.details}\n回复此提醒：「通过」或「修改：具体意见」。` : n.action
     for (const chatId of config.chatIds) {
@@ -100,7 +100,8 @@ export function notifyFeishu(before: Project, after: Project, config: import('./
       const id = `feishu:${fingerprint([config.appId, chatId, n.key])}`
       if (!after.deliveries.some(x => x.id === id)) after.deliveries.push({ id, subject: `${after.ref.name} · ${n.task.title}`,
         body: `${details}\n[项目 ${after.ref.id} / 任务 ${n.task.id}]`, state: 'pending',
-        external: { channel: 'feishu', appId: config.appId, chatId, ...(target ? { target } : {}), artifacts, root: after.ref.path } })
+        external: { channel: 'feishu', appId: config.appId, chatId, ...(target ? { target } : {}), artifacts, root: after.ref.path,
+          ...(summaryImage && localArtifactPath(summaryImage) && { summaryImage }) } })
     }
   }
 }
@@ -172,15 +173,20 @@ export class FeishuSources implements MessageTransport {
     const target = delivery.external!, api = this.clients.get(target.appId)?.api
     if (!api) fail('飞书应用未连接，消息保留待核对')
     const rows: any[][] = [[{ tag: 'text', text: delivery.body }]]
-    for (const a of target.artifacts ?? []) {
-      const remote = /^https?:/i.test(a.url)
-      rows.push([remote ? { tag: 'a', text: `${a.label} · ${a.version}`, href: a.url } : { tag: 'text', text: `${a.label} · ${a.version}：在 App 里查看` }])
-      if (!/\.(png|jpe?g|gif|webp|bmp)$/i.test(remote ? new URL(a.url).pathname : a.url)) continue
+    const appendImage = async (url: string) => {
+      if (!/\.(png|jpe?g|gif|webp|bmp)$/i.test(/^https?:/i.test(url) ? new URL(url).pathname : url)) return
       try {
-        const uploaded = await api.im.image.create({ data: { image_type: 'message', image: await this.loadImage(a.url, target.root) } })
+        const uploaded = await api.im.image.create({ data: { image_type: 'message', image: await this.loadImage(url, target.root) } })
         if (!uploaded?.image_key) throw new Error('image upload')
         rows.push([{ tag: 'img', image_key: uploaded.image_key }])
       } catch { rows.push([{ tag: 'text', text: '图片未能上传，请在 App 里查看。' }]) }
+    }
+    const artifacts = target.artifacts ?? []
+    if (target.summaryImage && !artifacts.some(a => a.url === target.summaryImage)) await appendImage(target.summaryImage)
+    for (const a of artifacts) {
+      const remote = /^https?:/i.test(a.url)
+      rows.push([remote ? { tag: 'a', text: `${a.label} · ${a.version}`, href: a.url } : { tag: 'text', text: `${a.label} · ${a.version}：在 App 里查看` }])
+      await appendImage(a.url)
     }
     const data = { msg_type: 'post', content: JSON.stringify({ zh_cn: { title: delivery.subject, content: rows } }), uuid: fingerprint(delivery.id).slice(0, 32) }
     try {
