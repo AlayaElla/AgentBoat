@@ -34,8 +34,9 @@ async function instance(name: string, configured = true, chooseHost = () => '127
     const initial = await links.snapshot()
     await links.configure({ revision: initial.revision, name, enabled: true, host: '127.0.0.1', port: 0, publicUrl: '', tls: false })
   }
-  return { links, storage, secrets, projects, create, logs, progress, counts, workspaces }
+  return { links, storage, secrets, api, projects, create, logs, progress, counts, workspaces }
 }
+const unreadableSecret = async () => { throw Error('failed to decrypt stored secret') }
 async function until(check: () => boolean | Promise<boolean>) {
   const end = performance.now() + 4000
   while (!await check()) { assert.ok(performance.now() < end, 'timed out waiting for link'); await delay(10) }
@@ -939,6 +940,21 @@ timedTest('listener diagnoses unavailable interfaces, changed Tailscale IPs and 
   } finally { links.stop() }
 })
 
+test('unreadable TLS credentials explain how to recover and do not prevent disabling TLS', async () => {
+  const { links, storage, api } = await instance('local', false)
+  const data = { ...await links.snapshot(), enabled: true, tls: true, port: 0 }
+  storage.set('workspace.links', data)
+  api.secrets.get = unreadableSecret
+  try {
+    await links.start()
+    assert.match((await links.snapshot()).error, /TLS 凭据已失效，请重新填写证书与私钥/)
+    await assert.rejects(links.configure(data), /TLS 凭据已失效/)
+    const saved = await links.configure({ ...data, tls: false })
+    assert.match(saved.listening, /^http:\/\//)
+    assert.equal(saved.error, '')
+  } finally { links.stop() }
+})
+
 test('listener preserves validation messages and rejects missing, corrupt or unusable TLS credentials', async () => {
   const { links, storage, secrets } = await instance('local', false)
   const data = { ...await links.snapshot(), enabled: true, tls: true, port: 50815 }
@@ -1114,6 +1130,39 @@ test('renaming preserves the listener and the next sync persists new names in bo
     assert.equal((await a.links.snapshot()).peers[0].name, 'B renamed')
     assert.equal((await a.create().snapshot()).peers[0].name, 'B renamed')
     assert.equal((await b.create().snapshot()).peers[0].name, 'A again')
+  } finally { a.links.stop(); b.links.stop() }
+})
+
+test('unreadable listener secret rejects sync, can be revoked and allows pairing again after peer refresh', async () => {
+  const a = await instance('A'), b = await instance('B')
+  try {
+    const invite = await a.links.invite()
+    const { id } = (await b.links.join(invite.invitation.code)).peers[0]
+    const key = `workspace-link:${id}`, token = a.secrets.get(key)!
+    assert.ok(token)
+    const get = a.api.secrets.get
+    a.api.secrets.get = k => k === key ? unreadableSecret() : get(k)
+    assert.equal(await post(invite.listening, '/sync', { id }, token), 401)
+    await a.links.revoke(id)
+    assert.equal(a.secrets.has(key), false)
+    assert.deepEqual((await a.links.snapshot()).peers, [])
+    assert.deepEqual((await b.links.refresh()).peers, [])
+    const rejoined = await b.links.join((await a.links.invite()).invitation.code)
+    assert.notEqual(rejoined.peers[0].id, id)
+    assert.equal(rejoined.peers[0].status, 'connected')
+  } finally { a.links.stop(); b.links.stop() }
+})
+
+test('unreadable dialer secret marks the peer offline, explains artifact failure and still revokes locally', async () => {
+  const a = await instance('A'), b = await instance('B')
+  try {
+    const { id } = (await b.links.join((await a.links.invite()).invitation.code)).peers[0]
+    b.api.secrets.get = unreadableSecret
+    assert.equal((await b.links.refresh()).peers[0].status, 'offline')
+    await assert.rejects(b.links.openArtifact(id, { projectId: 'p1', taskId: 't1', artifactId: 'doc' }), /本机连接凭据已失效，请断开后重新连接/)
+    assert.deepEqual((await b.links.revoke(id)).peers, [])
+    assert.equal(b.secrets.has(`workspace-link:${id}`), false)
+    assert.equal((await a.links.snapshot()).peers[0].id, id)
   } finally { a.links.stop(); b.links.stop() }
 })
 
