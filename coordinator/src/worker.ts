@@ -352,7 +352,7 @@ export function createCoordinator(api: OrcaWorkerApi, runtime: CoordinatorRuntim
       return Object.fromEntries(await Promise.all(files.map(async ({ target, file }) => [file.id, (await linkFiles.stagedFeedback(target, file)).toString('base64')])))
     })
   })
-  const secret = (id: string) => orca.secrets.get(`feishu:${id}`)
+  const secret = (id: string) => orca.secrets.get(`feishu:${id}`).catch(() => null)
   const sources = transport ?? new FeishuSources(ingest, () => changed())
   const mailbox = '@workspace'
   let inbound: Promise<unknown> = Promise.resolve()

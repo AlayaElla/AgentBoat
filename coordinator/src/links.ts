@@ -55,6 +55,8 @@ export const incompatibleLinksDirectory = '工作间连接记录不兼容，请�
 const peerFields = new Set<keyof Peer>(['id', 'workspaceId', 'name', 'endpoint', 'state', 'scope', 'allProjects', 'projectIds', 'delegateFeedback', 'relation', 'sharingSet', 'lastSyncAt'])
 const defaults = (): Sharing => ({ scope: 'none', allProjects: false, projectIds: [] })
 const secretKey = (id: string) => `workspace-link:${id}`
+const tlsSecretKey = 'workspace-links-tls'
+const tlsSecretError = 'TLS 凭据已失效，请重新填写证书与私钥'
 const id = (v: unknown) => {
   const s = text(v, '工作间编号', 64)
   if (!/^[\w-]+$/.test(s)) fail('工作间编号格式不正确')
@@ -490,6 +492,13 @@ export class WorkspaceLinks {
         ...summaries[i] }
     }) }
   }
+  private async readSecret(key: string, onError?: string) {
+    try { return await this.orca.secrets.get(key) }
+    catch {
+      if (onError) fail(onError)
+      return null
+    }
+  }
   async configure(input: Record<string, any>) {
     const generation = this.stopGeneration
     await this.serial(async () => {
@@ -499,18 +508,21 @@ export class WorkspaceLinks {
       const publicUrl = input.publicUrl ? endpoint(input.publicUrl) : ''
       const next = { ...d, name: input.name === undefined ? d.name : text(input.name, '工作间名称', 200), enabled: input.enabled, host: input.host, port: input.port, publicUrl, tls: input.tls, revision: d.revision + 1 }
       validateListener(next)
+      let tlsSecret: string | undefined
       if (input.certificate || input.privateKey) {
         if (!input.certificate || !input.privateKey) fail('请同时填写证书与私钥')
         // Validate before changing either live listener or secret storage.
         try { https.createServer({ cert: input.certificate, key: input.privateKey }).close() }
         catch { fail(tlsError(next)) }
-        await this.orca.secrets.set('workspace-links-tls', JSON.stringify({ cert: input.certificate, key: input.privateKey }))
+        tlsSecret = JSON.stringify({ cert: input.certificate, key: input.privateKey })
+        await this.orca.secrets.set(tlsSecretKey, tlsSecret)
+      } else if (next.enabled && next.tls) {
+        tlsSecret = await this.readSecret(tlsSecretKey, tlsSecretError) || fail('请填写 TLS 证书与私钥')
       }
-      if (input.enabled && input.tls && !await this.orca.secrets.get('workspace-links-tls')) fail('请填写 TLS 证书与私钥')
       await this.save(next)
       if (generation !== this.stopGeneration) return
       this.resetListenRetry()
-      await this.listen(next)
+      await this.listen(next, tlsSecret)
     })
     this.changed(); return this.snapshot()
   }
@@ -635,7 +647,7 @@ export class WorkspaceLinks {
     else this.error = `无法监听 ${address}，请检查监听地址与端口${d.tls ? '和 TLS 证书' : ''}`
     this.scheduleListenRetry()
   }
-  private async listen(d: LinkData) {
+  private async listen(d: LinkData, tlsSecret?: string) {
     const generation = this.stopGeneration
     this.closeListener()
     this.error = ''
@@ -650,8 +662,9 @@ export class WorkspaceLinks {
       }
       let server: http.Server | https.Server
       if (d.tls) {
+        const saved = tlsSecret ?? await this.readSecret(tlsSecretKey, tlsSecretError)
         try {
-          const credentials = JSON.parse(await this.orca.secrets.get('workspace-links-tls') || '{}')
+          const credentials = JSON.parse(saved || '{}')
           if (!credentials.cert || !credentials.key) fail(tlsError(d))
           server = https.createServer(credentials, serve)
         } catch { fail(tlsError(d)) }
@@ -774,7 +787,7 @@ export class WorkspaceLinks {
     const p = await this.serial(async () => {
       const d = await this.data(), p = d.peers.find(p => p.id === connectionId)
       if (!p) fail('连接不存在')
-      const token = await this.orca.secrets.get(secretKey(p.id))
+      const token = await this.readSecret(secretKey(p.id))
       await this.removePeer(d, p.id)
       return { ...p, token }
     })
@@ -798,9 +811,9 @@ export class WorkspaceLinks {
     const { result } = await this.serial(async () => {
       const p = (await this.data()).peers.find(p => p.id === connectionId && p.state === 'active')
       if (!p) fail(reasonText('offline'))
+      const token = await this.readSecret(secretKey(p.id), '本机连接凭据已失效，请断开后重新连接')
       const last = this.incoming.get(p.id)
       if (!last || last.offline || Date.now() - Date.parse(last.receivedAt) >= 35_000) fail('对方离线，暂时无法获取成果')
-      const token = await this.orca.secrets.get(secretKey(p.id))
       if (!token) fail(reasonText('offline'))
       const wake = () => {
         this.wake(p.id)
@@ -1260,7 +1273,7 @@ export class WorkspaceLinks {
   }
   private async authenticated(d: LinkData, peerId: unknown, authorization: string | undefined) {
     const p = d.peers.find(p => p.id === peerId && p.state === 'active')
-    const token = p && await this.orca.secrets.get(secretKey(p.id))
+    const token = p && await this.readSecret(secretKey(p.id))
     return p && token && equal(authorization || '', 'Bearer ' + token) ? p : undefined
   }
   private async serve(req: http.IncomingMessage, res: http.ServerResponse) {

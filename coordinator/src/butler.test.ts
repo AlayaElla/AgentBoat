@@ -13,7 +13,7 @@ async function instance(url = 'http://127.0.0.1:9900', failNotification = false,
     secrets: { get: async (k: string) => secrets.get(k) ?? null, set: async (k: string, v: string) => { secrets.set(k, v) } } }
   const b = new Butler(api as any, async () => 'run_mock', async (runId, id, body) => { notices.push({ runId, id, body }); if (failNotification) throw Error('Mock notification unavailable') }, () => {}, 'butler', () => name)
   await b.handle({ operation: 'save', revision: 0, enabled: true, port: 0, url, inboundToken: token, outboundToken: other })
-  return { b, storage, secrets, notices, before }
+  return { b, storage, secrets, api, notices, before }
 }
 async function rpc(b: Butler, method: string, params: any, bearer = token) {
   const r = await fetch(b.listening, { method: 'POST', headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 'rpc-test', method, params }) })
@@ -21,6 +21,29 @@ async function rpc(b: Butler, method: string, params: any, bearer = token) {
 }
 const params = (id: string, text = '模拟Hermes提醒', immediate = true) => ({ message: { messageId: id, role: 'ROLE_USER', contextId: 'ctx-daily', parts: [{ text }] }, configuration: { returnImmediately: immediate } })
 async function until(fn: () => Promise<boolean>) { for (let i = 0; i < 100; i++) { if (await fn()) return; await new Promise(r => setTimeout(r, 10)) }; throw Error('Condition timed out') }
+
+test('unreadable A2A tokens deny requests but settings and replacement tokens remain usable', async () => {
+  const { b, api } = await instance()
+  const get = api.secrets.get
+  api.secrets.get = async key => {
+    const value = await get(key)
+    if (value === token || value === other) throw Error('failed to decrypt stored secret')
+    return value
+  }
+  try {
+    const state = await b.handle({ operation: 'read' })
+    assert.equal(state.inboundSecretSaved, false)
+    assert.equal(state.outboundSecretSaved, false)
+    assert.equal((await rpc(b, 'GetTask', { id: 'unknown' })).code, 401)
+    await assert.rejects(b.handle({ operation: 'send', runId: 'run_mock', requestId: 'broken', text: '测试' }), /请重新填写对方的令牌/)
+    const save = { operation: 'save' as const, revision: state.revision, enabled: true, url: state.url, port: 0 }
+    await assert.rejects(b.handle(save), /请先填写两个方向的令牌/)
+    const saved = await b.handle({ ...save, inboundToken: token + 'new', outboundToken: other + 'new' })
+    assert.equal(saved.inboundSecretSaved, true)
+    assert.equal(saved.outboundSecretSaved, true)
+    assert.equal((await rpc(b, 'GetTask', { id: 'unknown' }, token + 'new')).code, 200)
+  } finally { b.stop() }
+})
 
 test('incoming message preserves a Unicode character split between HTTP chunks', async () => {
   const { b } = await instance()

@@ -50,6 +50,13 @@ export class Butler {
   private get key() { return `workspace.a2a:${this.id}` }
   private get inboundKey() { return `${this.id}:inbound` }
   private get outboundKey() { return `${this.id}:outbound` }
+  private async readSecret(key: string) {
+    try { return await this.api.secrets.get(key) }
+    catch { return undefined }
+  }
+  private async outboundToken() {
+    return await this.readSecret(this.outboundKey) || fail('本机连接凭据已失效，请重新填写对方的令牌并保存')
+  }
   private async data(clone = true): Promise<Data> {
     const saved = await this.api.storage.get(this.key)
     const d: Data = saved == null ? { version: 1, revision: 0, enabled: false, port: 0, url: '', entries: [] }
@@ -105,8 +112,8 @@ export class Butler {
   async snapshot(existing?: Data): Promise<ButlerSnapshot> {
     const [d, inbound, outbound] = await Promise.all([
       existing ? Promise.resolve(structuredClone(existing)) : this.data(),
-      this.api.secrets.get(this.inboundKey),
-      this.api.secrets.get(this.outboundKey)
+      this.readSecret(this.inboundKey),
+      this.readSecret(this.outboundKey)
     ])
     return { ...d, listening: this.listening, connection: this.connection, error: this.error,
       inboundSecretSaved: !!inbound, outboundSecretSaved: !!outbound }
@@ -145,7 +152,7 @@ export class Butler {
           if (token.length < 32 || /\s/.test(token)) fail('令牌至少 32 字符且不能包含空白')
           tokens.push([k!, token])
         }
-        if (input.enabled) for (const key of [this.inboundKey, this.outboundKey]) if (!tokens.some(([k]) => k === key) && !await this.api.secrets.get(key)) fail('请先填写两个方向的令牌')
+        if (input.enabled) for (const key of [this.inboundKey, this.outboundKey]) if (!tokens.some(([k]) => k === key) && !await this.readSecret(key)) fail('请先填写两个方向的令牌')
         d.enabled = input.enabled!; d.port = input.port!; d.url = url
         return d
       })
@@ -160,10 +167,11 @@ export class Butler {
     let saved: Data
     if (input.operation === 'send') {
       const contextId = input.contextId ? text(input.contextId, '会话编号', 200) : randomUUID()
-      saved = await this.mutate(d => {
+      saved = await this.mutate(async d => {
         const old = d.entries.find(e => e.id === requestId), hash = fingerprint([value, input.contextId || ''])
         if (old) { if (old.direction !== 'outgoing' || old.hash !== hash) fail('同编号内容不同'); return d }
         if (!d.enabled) fail(`请先启用「${this.name()}」`)
+        await this.outboundToken()
         d.entries.push({ id: requestId, direction: 'outgoing', hash, notification: 'none', task: { id: requestId, contextId, status: status('TASK_STATE_SUBMITTED'), history: [message(requestId, value, 'ROLE_USER', contextId)] } })
         return d
       })
@@ -182,7 +190,7 @@ export class Butler {
     return this.snapshot(saved)
   }
   private async fetch(url: string, body?: unknown): Promise<any> {
-    const token = await this.api.secrets.get(this.outboundKey)
+    const token = await this.outboundToken()
     // Hermes stable can block SendMessage for its 300-second reply window even with returnImmediately.
     let r: Response
     try {
@@ -203,9 +211,10 @@ export class Butler {
     }
     if (!r.ok || reply?.error) {
       const rpcCode = typeof reply?.error?.code === 'number' ? reply.error.code : undefined
-      let detail = typeof reply?.error?.message === 'string' ? reply.error.message : ''
+      const inbound = await this.readSecret(this.inboundKey)
+      let detail = inbound !== undefined && typeof reply?.error?.message === 'string' ? reply.error.message : ''
       // A peer may echo credentials or message text in its error; persist only the redacted diagnostic.
-      const hidden = [JSON.stringify(body), ...((body as any)?.params?.message?.parts ?? []).map((p: any) => p.text), token, await this.api.secrets.get(this.inboundKey)]
+      const hidden = [JSON.stringify(body), ...((body as any)?.params?.message?.parts ?? []).map((p: any) => p.text), token, inbound]
       for (const value of hidden) if (typeof value === 'string' && value) detail = detail.replaceAll(value, '[已隐藏]').replaceAll(JSON.stringify(value).slice(1, -1), '[已隐藏]')
       detail = detail.replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ').slice(0, 2000)
       throw Object.assign(new Error(`HTTP ${r.status}${rpcCode === undefined ? '' : `；JSON-RPC ${rpcCode}`}${detail ? `：${detail}` : ''}`), { httpStatus: r.status, rpcCode })
@@ -322,7 +331,7 @@ export class Butler {
   private async serve(req: http.IncomingMessage, res: http.ServerResponse) {
     const send = (code: number, value: unknown) => { if (!res.destroyed) { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'A2A-Version': '1.0' }); res.end(JSON.stringify(value)) } }
     if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress || '') || req.headers.origin) return send(403, { error: 'Forbidden' })
-    const token = await this.api.secrets.get(this.inboundKey), auth = req.headers.authorization || '', expected = `Bearer ${token}`
+    const token = await this.readSecret(this.inboundKey), auth = req.headers.authorization || '', expected = `Bearer ${token}`
     if (!token || Buffer.byteLength(auth) !== Buffer.byteLength(expected) || !timingSafeEqual(Buffer.from(auth), Buffer.from(expected))) return send(401, { error: 'Unauthorized' })
     if (req.method === 'GET' && req.url === '/.well-known/agent-card.json') return send(200, {
       name: 'Orca 主 agent', description: '外部 A2A 连接的主 agent 联系人', version: '1.0.0', supportedInterfaces: [{ url: this.listening, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }], capabilities: { streaming: false, pushNotifications: false }, defaultInputModes: ['text/plain'], defaultOutputModes: ['text/plain'],
