@@ -1841,9 +1841,17 @@ const feedbackSelection = () => draftProjectIds().flatMap(id => {
   const items = selectedChoices(id)
   return items.length ? [{ id, items }] : []
 })
+function dockItemTitle(raw: string) {
+  const line = raw.trimStart().split(/[\r\n]/, 1)[0]
+    .replace(/^(?:#{1,6}\s+|>\s*|(?:[-+*]|\d+\.)\s+)+/, '')
+    .replace(/\[([^\[\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\*\*|__|~~|`/g, '').replace(/\s+/g, ' ').trim()
+  const chars = Array.from(line)
+  return chars.length > 24 ? chars.slice(0, 24).join('') + '…' : line
+}
 function dock() {
   const groups = feedbackSelection(), selectedKeys = new Set(groups.flatMap(g => g.items.map(([k]) => `${g.id}\0${k}`)))
-  const items = groups.flatMap(({ id: projectId, items }) => items.map(([id, d]) => ({ projectId, id, d, field: missingFeedbackField(d) })))
+  const items = groups.flatMap(({ id: projectId, items }) => items.map(([id, d]) => ({ projectId, id, d, title: dockItemTitle(d.title), field: missingFeedbackField(d) })))
   const saved = draftProjectIds().flatMap(projectId => Object.entries(choices(projectId)).flatMap(([id, d]) => {
     if (selectedKeys.has(`${projectId}\0${id}`)) return []
     const attempt = openAttempt(projectId), state = feedbackDraftState(projectId, d)
@@ -1886,13 +1894,13 @@ function dock() {
       button('', closeToast, 'text sm icon', false, '关闭提示', 'close')) : overviewIssue ? el('div', { class: 'toast', role: 'status' },
         el('span', { class: 'grow any' }, overviewIssue), button('重试', () => refresh(true), 'sm')) : null),
     expansion(count > 0 || saved.length > 0 || attempts.length > 0, el('section', { class: 'sheet', 'aria-label': count ? '待提交' : '反馈草稿', 'data-sheet': '' },
-      expansion(trayOpen && !!label, el('div', { class: 'tray-list' }, items.map(({ projectId, id, d, field }) => keyed(el('div', { class: 'tray-row' },
-        tag(d.result ? feedbackActions[d.result] : d.kind === 'blocked' ? '受阻答复' : '决定'), el('span', { class: 'grow any' }, [d.title, field && `缺${field}`, inboxProjectName(projectId)].filter(Boolean).join(' · ')),
-        button('', () => removeChoice(projectId, id), 'text icon sm', false, `移除 ${d.title}`, 'close')), projectId + id)), saved.map(({ projectId, id, d, attempt }) => {
+      expansion(trayOpen && !!label, el('div', { class: 'tray-list' }, items.map(({ projectId, id, d, title, field }) => keyed(el('div', { class: 'tray-row' },
+        tag(d.result ? feedbackActions[d.result] : d.kind === 'blocked' ? '受阻答复' : '决定'), el('span', { class: 'grow trunc' }, [title, field && `缺${field}`, inboxProjectName(projectId)].filter(Boolean).join(' · ')),
+        button('', () => removeChoice(projectId, id), 'text icon sm', false, `移除 ${title}`, 'close')), projectId + id)), saved.map(({ projectId, id, d, attempt }) => {
         const status = attempt && attempt.keys.includes(id) ? '待核对' : '待同步'
-        const title = [d.title, inboxProjectName(projectId)].filter(Boolean).join(' · ')
+        const title = [dockItemTitle(d.title), inboxProjectName(projectId)].filter(Boolean).join(' · ')
         return keyed(el('div', { class: 'row g2' }, el('details', { class: 'grow any' },
-          el('summary', { class: 'any' }, `${status} · ${title}`), d.result ? tag(feedbackActions[d.result]) : null,
+          el('summary', { class: 'trunc' }, `${status} · ${title}`), d.result ? tag(feedbackActions[d.result]) : null,
           [d.answer, d.note].filter(Boolean).map(value => el('div', { class: 'any', style: 'white-space:pre-wrap' }, value)),
           (d.attachments ?? []).map(file => button(file.name, () => previewDraftFile(projectId, id, file), 'sm'))),
           button('', () => removeChoice(projectId, id), 'text icon sm', !!attempt, `移除 ${title}`, 'close')), projectId + id)
@@ -1904,7 +1912,9 @@ function dock() {
           button('核对提交', () => retryFeedback(id, attempt), 'sm', checking || !!unavailable)), id)
       }),
       firstField ? el('div', { class: 'row g2', 'data-key': 'missing-feedback' },
-        el('span', { class: 'grow any', role: 'status' }, trayOpen ? `${missing.length} 条待填写` : `${firstMissing.d.title} · 缺${firstField}`),
+        el('span', { class: 'grow row', role: 'status' }, trayOpen ? `${missing.length} 条待填写` : [
+          el('span', { class: 'trunc', title: firstMissing.title }, firstMissing.title),
+          el('span', { class: 'missing-field' }, ` · 缺${firstField}`)]),
         button('去填写', () => revealFeedbackField(firstMissing.projectId, firstMissing.id, firstMissing.d, firstField))) : null,
       label ? el('div', { class: 'row g2' }, el('button', { class: 'btn text grow trunc tray-toggle', type: 'button', disabled: busy, title: label, 'aria-expanded': String(trayOpen), onclick: () => { trayOpen = !trayOpen; render() } }, label),
         count ? button('清空', () => { for (const { id, items } of groups) editChoices(id, items.map(([key]) => [key, null])); trayOpen = false; render() }, 'sm') : null,

@@ -96,7 +96,7 @@ async function setup(options = {}, hub) {
       }
       projects.push(other);
       project.tasks.push({ ...clone(task), id: 't3', title: '动效交付', acceptance: [acceptance('a3')] },
-        { ...clone(task), id: 'd1', title: '设计决定', phase: 'working', acceptance: [], decisions: [{ id: 'd1', question: '选择方案', options: ['方案一'], history: [] }] });
+        { ...clone(task), id: 'd1', title: '设计决定', phase: 'working', acceptance: [], decisions: [{ id: 'd1', question: options.designQuestion ?? '选择方案', options: ['方案一'], history: [] }] });
     }
     if (options.blocked) project.tasks.push({ ...clone(task), id: 'blocked', title: '等待补建', phase: 'blocked', blockedRevision: 2, acceptance: [] });
     const p = (id, relation, status = 'connected') => ({ id, name: '工作间 ' + id, workspaceId: 'ws-' + id, state: status === 'pending' ? 'pending' : 'active', relation, sharingSet: false, status, scope: 'none', projectIds: [], lastSyncAt: new Date(now - 100000).toISOString(), receivedAt: new Date(now).toISOString(),
@@ -606,6 +606,34 @@ async function leadCapture(name) {
 }
 try {
   for (const theme of ['light', 'dark']) {
+    for (const width of [320, 400, 1040]) await test(`长决定的底栏提示和抽屉保持单行 · ${theme} · ${width}`, async () => {
+      const designQuestion = '\n### **移动端**   `首页`的[布局](https://example.com)要如何调整才能更方便地查看待处理任务？\n\n' +
+        '目前首页先显示项目列表，再显示待处理任务。请考虑不同屏幕宽度下的阅读和操作体验。\n\n'.repeat(15);
+      const title = '移动端 首页的布局要如何调整才能更方便地查看待处理任务？'.slice(0, 24) + '…';
+      await setup({ width, inboxBatch: true, designQuestion });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.evaluate(theme => { document.documentElement.className = theme; }, theme);
+      await row('设计决定').click();
+      await page.getByRole('radio', { name: '其他', exact: true }).check();
+      const compact = async line => {
+        const box = await line.boundingBox();
+        assert.ok(box.height > 0 && box.height < 48, JSON.stringify(box));
+        assert.ok(await page.locator('html, .home-layer, .dock, .sheet, .tray-list').evaluateAll(nodes =>
+          nodes.every(node => node.scrollWidth <= node.clientWidth)));
+      };
+      const missing = dock().locator('[data-key="missing-feedback"]');
+      await compact(missing);
+      assert.equal(await missing.getByRole('status').textContent(), title + ' · 缺你的决定');
+      const field = await missing.getByText('· 缺你的决定', { exact: true }).boundingBox();
+      assert.ok(field.x >= 0 && field.x + field.width <= (await missing.getByRole('button').boundingBox()).x);
+      if (width === 400) await capture('dock-missing-' + theme);
+      await missing.getByRole('button', { name: '去填写' }).click();
+      await page.getByRole('textbox', { name: '你的决定', exact: true }).and(page.locator(':focus')).waitFor();
+      await dock().getByRole('button', { name: /已选 1 条/ }).click();
+      const trayRow = dock().locator('.tray-row');
+      await compact(trayRow);
+      await trayRow.getByText(title + ' · 缺你的决定 · 示例项目', { exact: true }).waitFor();
+    });
     await test('提交栏与底板分色、顶部投影 · ' + theme, async () => {
       await setup({ width: 400, inboxBatch: true });
       await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -1244,12 +1272,14 @@ try {
     });
     // Re-seed oldSheet while report is truncated to verify unavailable drafts are retained as 待同步.
     await page.evaluate(([peerId, s]) => {
+      Object.values(s.entries)[0].title = '> 1. __旧验收__\n\n' + '详细说明'.repeat(150);
       fixture.stored['panel.feedbackState'][peerId] = s;
     }, [peerId, oldSheet()]);
     await page.getByRole('button', { name: '刷新', exact: true }).click();
     await page.waitForFunction(() => !document.querySelector('.top button.spin'));
     await savedFeedback().getByRole('button', { name: '1 条保留草稿' }).click();
     await savedFeedback().getByText(new RegExp('待同步 · 旧验收 · ' + state)).waitFor();
+    assert.ok((await savedFeedback().locator('summary').boundingBox()).height < 32);
     assert.equal(await savedFeedback().getByText(/第 1 版/).count(), 0);
     assert.equal(await dock().count(), 0);
     await page.evaluate(() => {

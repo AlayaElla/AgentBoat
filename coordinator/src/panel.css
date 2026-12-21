@@ -393,6 +393,7 @@ html.dark .dock>.xp.open{background:color-mix(in oklab,var(--orca-foreground) 11
 .tabs[aria-label="切换方式"] .tab{padding:0 2px;font-size:14px}
 .tray-list{display:flex;flex-direction:column;gap:2px;max-height:200px;overflow-y:auto;scrollbar-width:thin}
 .tray-row{display:flex;align-items:center;gap:8px;min-height:28px;min-width:0;font-size:14px;line-height:20px}
+.missing-field{flex:none;white-space:nowrap;margin-left:.25em}
 .toasts{position:absolute;left:12px;right:12px;bottom:100%;display:flex;justify-content:center;padding-bottom:8px;pointer-events:none}
 .toast{pointer-events:auto;display:flex;align-items:center;gap:8px;max-width:min(420px,100%);padding:6px 6px 6px 12px;border-radius:var(--r-lg);background:var(--orca-primary);color:var(--orca-primary-foreground);box-shadow:var(--shadow-sm);font-size:14px;line-height:20px;animation:ab-in-up var(--ab-t-open) var(--ab-ease) both}
 .toast.danger{background:var(--orca-destructive);color:var(--orca-destructive-foreground)}
