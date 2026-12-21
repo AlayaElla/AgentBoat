@@ -1576,6 +1576,91 @@ try {
     await dialog.getByRole('status').filter({ hasText: '已保存' }).waitFor();
     assert.deepEqual(await page.evaluate(() => fixture.calls.find(c => c.name === 'files.saveAs').input), { suggestedName: '决定记录.txt', data: '文本附件内容' });
   });
+  const addMissedReview = () => page.evaluate(() => {
+    const project = fixture.project;
+    project.revision++;
+    project.tasks.unshift({ ...structuredClone(project.tasks[0]), id: 'missed', title: '补到的验收', updatedAt: new Date().toISOString() });
+    fixture.calls.length = 0;
+  });
+  const overviewReads = () => page.evaluate(() => fixture.calls.filter(c => c.name === 'workspace.overview').length);
+  const refocus = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await setup({ clock: true });
+  await test('returning to a visible document recovers a missed review once across visibility and focus events', async () => {
+    const hide = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    await hide(true);
+    await addMissedReview();
+    await page.clock.fastForward(2100);
+    await refocus();
+    assert.equal(await overviewReads(), 0);
+    await hide(false);
+    await row('补到的验收').waitFor();
+    await refocus();
+    assert.deepEqual(await page.evaluate(() => fixture.calls.map(c => c.name)), ['workspace.overview']);
+  });
+  await setup({ clock: true });
+  await test('focus reuses an in-flight workspace open without showing the manual refresh spinner', async () => {
+    await addMissedReview();
+    await page.clock.fastForward(2100);
+    await page.evaluate(() => { fixture.delayOverview = true; fixture.openWorkspace(); });
+    await page.waitForFunction(() => !!fixture.finishOverview);
+    await refocus();
+    assert.equal(await overviewReads(), 1);
+    assert.equal(await page.locator('.top button.spin').count(), 0);
+    await page.evaluate(() => fixture.finishOverview());
+    await row('补到的验收').waitFor();
+  });
+  await setup({ clock: true });
+  await test('focus sync waits for draft edits and preserves the expanded review, editor and selection', async () => {
+    const body = await openReview();
+    await body.getByRole('button', { name: '需要修改', exact: true }).first().click();
+    const input = body.getByRole('textbox', { name: '修改意见' });
+    await addMissedReview();
+    await page.clock.fastForward(2100);
+    await input.fill('请调整按钮位置');
+    await input.evaluate(e => { e.setSelectionRange(2, 4); window.originalEditor = e; });
+    await refocus();
+    assert.equal(await overviewReads(), 0);
+    await page.clock.fastForward(300);
+    await refocus();
+    await row('补到的验收').waitFor();
+    assert.equal(await overviewReads(), 1);
+    assert.equal(await row('页面交付').getAttribute('aria-expanded'), 'true');
+    assert.deepEqual(await input.evaluate(e => [e === originalEditor, e === document.activeElement, e.selectionStart, e.selectionEnd, e.value]),
+      [true, true, 2, 4, '请调整按钮位置']);
+  });
+  await setup({ clock: true });
+  await test('a zero-width panel skips polling and catches up when its container reopens', async () => {
+    await page.evaluate(() => new Promise(resolve => {
+      const panel = document.getElementById('panel');
+      const observer = new ResizeObserver(([entry]) => {
+        if (!entry.contentRect.width) { observer.disconnect(); resolve(); }
+      });
+      observer.observe(panel);
+      panel.style.display = 'none';
+    }));
+    await addMissedReview();
+    await page.clock.fastForward(16000);
+    assert.equal(await overviewReads(), 0);
+    await page.evaluate(() => document.getElementById('panel').style.removeProperty('display'));
+    await row('补到的验收').waitFor();
+    assert.equal(await overviewReads(), 1);
+  });
+  await setup({ clock: true });
+  await test('visible polling recovers a missed review and clears the background failure notice without a push', async () => {
+    await addMissedReview();
+    await page.evaluate(() => { fixture.overviewFailures = 3; });
+    await page.clock.fastForward(16000);
+    const notice = page.getByRole('status').filter({ hasText: '当前显示上次的内容' });
+    await notice.waitFor();
+    assert.equal(await overviewReads(), 3);
+    await page.clock.fastForward(15000);
+    await row('补到的验收').waitFor();
+    assert.equal(await notice.count(), 0);
+    assert.equal(await overviewReads(), 4);
+  });
   await setup({ inboxBatch: true, width: 400 });
   await test('background overview retries silently, retains content on failure and clears the notice after recovery', async () => {
     const failReads = (count, name) => page.evaluate(([count, name]) => {

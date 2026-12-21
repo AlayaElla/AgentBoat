@@ -142,9 +142,10 @@ const inlineRows = new Map<string, Frame>()
 const expandedRows = new Set<string>()
 const collapsedInboxGroups = new Set<string>()
 const expandedGalleries = new Set<string>()
-let error = '', notice = '', busy = false, more = false, nav = 0, refreshing = false, refreshSeq = 0
+let error = '', notice = '', busy = false, more = false, nav = 0, refreshSeq = 0
+let refreshing: false | 'manual' | 'background' = false
 let changesDuringFeedback: Map<string, number> | undefined
-let overviewIssue = ''
+let overviewIssue = '', lastOverviewAt = 0
 let direction = '', leaving: Frame | undefined, lastInline = '', organizationScroll = 0, trayOpen = false
 let toastAction: { label: string; run: () => void } | undefined, toastTimer = 0, toastText = ''
 let clickedAction = '', busyAction = ''
@@ -166,7 +167,11 @@ const remember = () => persist('panel.home', {
     return p?.kind === 'task' ? [p] : []
   })
 })
-document.addEventListener('visibilitychange', () => { if (document.hidden) { flushDrafts(); if (all) remember() } })
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { flushDrafts(); if (all) remember() }
+  else syncIfStale(2000)
+})
+window.addEventListener('focus', () => syncIfStale(2000))
 const key = (t: string, k: string, id: string) => JSON.stringify([t, k, id])
 const draftProjectIds = () => bufferedDrafts.size ? [...new Set([...Object.keys(drafts), ...bufferedDrafts.keys()])] : Object.keys(drafts)
 const choices = (id: string) => {
@@ -537,6 +542,7 @@ function back(toHome = false, preserveToast = false) {
   void loadPage(restored).then(() => { if (active === restored) render() })
 }
 async function readOverview(seq: number, manual = false) {
+  if (!manual) refreshing = 'background'
   for (const delay of [0, 400, 1200]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay))
     if (seq !== refreshSeq) return false
@@ -551,6 +557,7 @@ async function readOverview(seq: number, manual = false) {
       }
       visibleProjectIds = new Set(next.projects.map(p => p.ref.id))
       overviewIssue = ''
+      lastOverviewAt = Date.now()
       return true
     } catch (e) {
       if (seq !== refreshSeq) return false
@@ -618,6 +625,11 @@ function loadAgents(force: boolean) {
     })
 }
 let queuedProjects: Set<string> | undefined, readingChanges = false
+function syncIfStale(minAgeMs: number) {
+  if ((!all && !overviewIssue) || document.hidden || busy || refreshing || readingChanges || changesDuringFeedback) return
+  if (pendingEdits || bufferedDrafts.size || (!overviewIssue && Date.now() - lastOverviewAt < minAgeMs)) return
+  if (root.clientWidth) refreshChanged([''])
+}
 function refreshChanged(projectIds: Iterable<string> = []) {
   queuedProjects ??= new Set()
   for (const id of projectIds) queuedProjects.add(id)
@@ -634,7 +646,7 @@ function refreshChanged(projectIds: Iterable<string> = []) {
 async function refresh(forceAgents = false, projectIds?: ReadonlySet<string>) {
   const n = ++refreshSeq
   if (forceAgents) {
-    refreshing = true
+    refreshing = 'manual'
     clearInlineImageErrors()
     if (active.approvalMode !== null) active.approvalMode = undefined
     render()
@@ -2814,7 +2826,8 @@ function render() {
   try {
     beginRender()
     const atHome = active === homeFrame, depth = stack.length - 1, masked = !wideInbox && !atHome
-    const refreshButton = button('', () => refresh(true), `text icon${refreshing ? ' spin' : ''}`, refreshing, '刷新', 'refresh')
+    const manual = refreshing === 'manual'
+    const refreshButton = button('', () => refresh(true), `text icon${manual ? ' spin' : ''}`, manual, '刷新', 'refresh')
     const homeButton = !wideInbox && depth > 1 ? button('', () => back(true), 'text sm', false, '回首页', 'home') : null
     if (homeButton && total()) homeButton.append(pill(total())!)
     const header = toolbar(true, busy,
@@ -2902,7 +2915,10 @@ document.addEventListener('keydown', e => {
   else return
   e.preventDefault()
 })
+let panelHidden = false
 new ResizeObserver(([entry]) => {
+  if (!entry.contentRect.width) { panelHidden = true; return }
+  if (panelHidden) { panelHidden = false; syncIfStale(2000) }
   const wide = entry.contentRect.width >= 620
   if (wide) resizeRail()
   if (wide === wideInbox) return
@@ -2971,6 +2987,7 @@ async function start() {
   } catch (e) { error = (e as Error).message; render() }
 }
 void start()
+setInterval(() => syncIfStale(15000), 15000)
 setInterval(() => {
   if (page.kind === 'main' && all?.workspace.takeover ||
     page.kind === 'project-settings' && projectLeadPanel?.binding.takeover ||
