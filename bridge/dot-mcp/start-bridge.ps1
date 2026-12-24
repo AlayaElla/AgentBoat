@@ -1,10 +1,15 @@
 # Windows PowerShell 5.1 / PowerShell 7. No public listener or tunnel is created.
 [CmdletBinding()]
 param(
-    [Alias('PublicUrl')][string]$ExternalUrl = $env:EXTERNAL_URL,
+    [Alias('PublicUrl')][string]$ExternalUrl = $(if ($env:EXTERNAL_URL) { $env:EXTERNAL_URL } else { 'https://alayabook.taila6e9ad.ts.net' }),
     [string]$ListenHost = $(if ($env:DOT_MCP_LISTEN_HOST) { $env:DOT_MCP_LISTEN_HOST } else { '127.0.0.1' }),
-    [ValidateRange(1, 65535)][int]$Port = 18765,
+    [ValidateRange(0, 65535)][int]$Port = 18765,
     [string]$Password,
+    [string]$AllowedPeers = $env:DOT_MCP_ALLOWED_PEERS,
+    [switch]$RotatePassword,
+    [switch]$ResetAuth,
+    [switch]$PrepareOnly,
+    [switch]$Background,
     [switch]$InstallProxy,
     [switch]$DryRun
 )
@@ -17,6 +22,8 @@ $root = Join-Path $env:USERPROFILE '.agentboat'
 $bin = Join-Path $root 'bin'
 $proxy = Join-Path $bin 'mcp-auth-proxy.exe'
 $data = Join-Path $root 'dot-mcp-proxy'
+$secretFile = Join-Path $root 'dot-mcp-password'
+$pidFile = Join-Path $root 'dot-mcp-background.pid'
 $server = Join-Path $PSScriptRoot 'stdio-server.mjs'
 $relay = Join-Path $PSScriptRoot 'no-buffer-proxy.mjs'
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
@@ -47,13 +54,24 @@ if ($Password -and ([string]::IsNullOrWhiteSpace($Password) -or [Text.Encoding]:
 }
 $origin = $uri.GetLeftPart([UriPartial]::Authority)
 $arguments = """$relay"" $ListenHost $Port ""$proxy"" --no-auto-tls --external-url $origin --data-path ""$data"" " +
-    "--refresh-token-grace-period 0s --consent-title AgentBoat --consent-description ""Read-only workspace_overview"" -- ""$node"" ""$server"""
+    "--refresh-token-grace-period 0s --consent-title AgentBoat --consent-description ""Read projects, exchange messages and images, submit feedback"" -- ""$node"" ""$server"""
 if ($DryRun) {
     Write-Output "DryRun $version (PASSWORD via child environment only)"
     if ($InstallProxy) { Write-Output "Download $download and verify SHA256 $digest" }
     Write-Output "Node listener ${ListenHost}:$Port -> mcp-auth-proxy --listen 127.0.0.1:<auto>"
     Write-Output """$node"" $arguments"
+    if ($ResetAuth) { Write-Output "Archive $data and reset OAuth" }
+    if ($RotatePassword -or $ResetAuth) { Write-Output 'Rotate login credential' }
+    if ($AllowedPeers) { Write-Output "AllowedPeers: $AllowedPeers" }
     return
+}
+if (-not $Port -and -not $PrepareOnly) { throw 'Use a fixed port when starting the service.' }
+if (($Background -or $RotatePassword -or $ResetAuth -or $Password) -and (Test-Path -LiteralPath $pidFile)) {
+    $runningId = [int][IO.File]::ReadAllText($pidFile)
+    $running = Get-CimInstance Win32_Process -Filter "ProcessId=$runningId"
+    if ($running -and $running.Name -eq 'node.exe' -and $running.CommandLine.Contains("""$relay""")) {
+        throw 'Background bridge already running. Stop it before restarting or changing credentials.'
+    }
 }
 
 if ($InstallProxy -and (-not (Test-Path -LiteralPath $proxy) -or (Get-FileHash -LiteralPath $proxy).Hash -ne $digest)) {
@@ -79,21 +97,48 @@ $info.UseShellExecute = $false
 $info.RedirectStandardInput = $true
 $info.Arguments = $arguments
 $info.EnvironmentVariables.Clear()
-foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH') {
+foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH','ORCA_CLI_COMMAND','DOT_MCP_CONFIG_FILE') {
     $value = [Environment]::GetEnvironmentVariable($key)
     if ($value) { $info.EnvironmentVariables[$key] = $value }
 }
-if (-not $Password) {
+if ($PSBoundParameters.ContainsKey('AllowedPeers') -or $null -ne $env:DOT_MCP_ALLOWED_PEERS) {
+    $info.EnvironmentVariables['DOT_MCP_ALLOWED_PEERS'] = $AllowedPeers
+}
+if ($ResetAuth -and (Test-Path -LiteralPath $data)) {
+    Move-Item -LiteralPath $data -Destination ($data + '.archive-' + [guid]::NewGuid().ToString('N'))
+}
+$generated = $false
+if ($RotatePassword -or $ResetAuth -or (-not $Password -and -not (Test-Path -LiteralPath $secretFile))) {
     $bytes = New-Object byte[] 24
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
     $Password = [Convert]::ToBase64String($bytes).Replace('+','-').Replace('/','_')
-    [Console]::Error.WriteLine("AgentBoat password (shown once): $Password")
+    $generated = $true
 }
+if ($Password) {
+    $temp = Join-Path $root ([IO.Path]::GetRandomFileName())
+    try {
+        [IO.File]::WriteAllText($temp, $Password)
+        $acl = New-Object Security.AccessControl.FileSecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow'))
+        Set-Acl -LiteralPath $temp -AclObject $acl
+        Move-Item -LiteralPath $temp -Destination $secretFile -Force
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
+    }
+    if ($generated -and -not $Background) { [Console]::Error.WriteLine("AgentBoat password (shown once): $Password") }
+} else {
+    $Password = [IO.File]::ReadAllText($secretFile)
+    if ([string]::IsNullOrWhiteSpace($Password) -or [Text.Encoding]::UTF8.GetByteCount($Password) -gt 72) { throw 'Invalid password file.' }
+}
+if ($PrepareOnly) { return }
 $info.EnvironmentVariables['PASSWORD'] = $Password
+if ($Background) { $info.EnvironmentVariables['DOT_MCP_BACKGROUND'] = '1' }
 Write-Host "AgentBoat $version http://${ListenHost}:$Port/mcp -> $origin/mcp (Ctrl+C to stop)"
 $process = [Diagnostics.Process]::Start($info)
 try {
+    if ($Background) { [IO.File]::WriteAllText($pidFile, [string]$process.Id) }
     while (-not $process.WaitForExit(300)) { }
     if ($process.ExitCode -ne 0) { throw "Proxy exited with code $($process.ExitCode)." }
 } finally {
@@ -102,6 +147,9 @@ try {
         if (-not $process.WaitForExit(3000)) {
             & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F | Out-Null
         }
+    }
+    if ($Background -and (Test-Path -LiteralPath $pidFile) -and [IO.File]::ReadAllText($pidFile) -eq [string]$process.Id) {
+        Remove-Item -LiteralPath $pidFile -Force
     }
     $process.Dispose()
 }

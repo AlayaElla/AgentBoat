@@ -1,3 +1,9 @@
+import { createHmac } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { request as httpRequest } from 'node:http';
+import { readdirSync, utimesSync } from 'node:fs';
+import { cleanupMedia, ingestInboundImage, mediaSettings } from './media-store.mjs';
+import { projectRead, taskRead } from '../../coordinator/src/cli-projection.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,7 +18,7 @@ import { createHandler, formatWorkspaceOverviewForVoice } from './stdio-server.m
 function fixture(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'dot-mcp-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return { dir, auditFile: path.join(dir, 'audit.jsonl') };
+  return { dir, home: dir, env: {}, auditFile: path.join(dir, 'audit.jsonl') };
 }
 
 const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
@@ -40,7 +46,7 @@ const links = {
 async function runChild(t, frames, profile) {
   const { dir, auditFile } = fixture(t);
   const child = spawn(process.execPath, [path.join(import.meta.dirname, 'stdio-server.mjs')], {
-    env: { ...process.env, DOT_MCP_AUDIT_FILE: auditFile, ORCA_USER_DATA_PATH: profile ?? dir },
+    env: { ...process.env, DOT_MCP_ALLOWED_PEERS: "", DOT_MCP_CONFIG_FILE: "", USERPROFILE: dir, HOME: dir, DOT_MCP_AUDIT_FILE: auditFile, ORCA_USER_DATA_PATH: profile ?? dir },
     windowsHide: true, timeout: 10000,
   });
   let out = '', err = '';
@@ -59,7 +65,7 @@ async function runChild(t, frames, profile) {
   return out.trimEnd().split('\n').map(line => JSON.parse(line));
 }
 
-test('真实 stdio 帧协商版本，通知静默，ping 和唯一只读工具清单', async t => {
+test('真实 stdio 帧协商版本，通知静默，ping 和九项工具清单', async t => {
   const frames = await runChild(t, [
     rpc(0, 'initialize', { protocolVersion: '2025-06-18' }),
     rpc(undefined, 'notifications/initialized'), rpc(1, 'ping'), rpc('工具', 'tools/list'),
@@ -70,7 +76,13 @@ test('真实 stdio 帧协商版本，通知静默，ping 和唯一只读工具�
   assert.deepEqual(frames[0].result.capabilities, { tools: { listChanged: false } });
   assert.deepEqual(frames[1].result, {});
   const { tools } = frames[2].result;
-  assert.deepEqual(tools.map(t => t.name), ['workspace_overview']);
+  assert.deepEqual(tools.map(t => t.name), ['workspace_overview', 'project_read', 'links_read', 'get_image', 'read_agent_replies',
+    'send_to_workspace_agent', 'send_to_project', 'send_to_peer', 'submit_feedback']);
+  for (const [i, tool] of tools.entries()) {
+    assert.deepEqual(tool.annotations, { readOnlyHint: i < 5, destructiveHint: false, idempotentHint: i < 5, openWorldHint: false });
+    assert.deepEqual(tool._meta, i >= 5 && i < 8 ? { 'openai/fileParams': ['image'] } : undefined);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+  }
   assert.deepEqual(tools[0].annotations, {
     readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
   });
@@ -87,7 +99,7 @@ test('兼容旧版协商，未知版本回退到 2025-06-18', async t => {
 });
 
 test('超长行、坏 JSON 和无效请求不影响下一帧', async t => {
-  const frames = await runChild(t, ['x'.repeat(70000), '{', null, rpc(5, 'ping')]);
+  const frames = await runChild(t, ['x'.repeat(21 * 1024 ** 2 + 1), '{', null, rpc(5, 'ping')]);
   assert.deepEqual(frames.map(f => f.error?.code), [-32600, -32700, -32600, undefined]);
   assert.equal(frames[3].id, 5);
 });
@@ -167,9 +179,9 @@ test('面板未打开时仅返回可操作的中文提示', async t => {
 });
 
 test('审计轮转，只记固定字段，不记录令牌、输入、异常或工作间数据', async t => {
-  const { auditFile } = fixture(t);
+  const { auditFile, home } = fixture(t);
   writeFileSync(auditFile, ' '.repeat(5 * 1024 * 1024), { mode: 0o600 });
-  const handle = createHandler({ auditFile, requestBridge: () => { throw Error('private-exception'); } });
+  const handle = createHandler({ auditFile, home, env: {}, requestBridge: () => { throw Error('private-exception'); } });
   await handle(rpc('private-id', 'tools/call', { name: 'private-tool', arguments: { token: 'private-token' } }));
   await handle(call());
   assert.equal(statSync(auditFile + '.1').size, 5 * 1024 * 1024);
@@ -182,7 +194,7 @@ test('审计轮转，只记固定字段，不记录令牌、输入、异常或�
   assert.deepEqual(Object.keys(events[0]).sort(), ['durationMs', 'errorCode', 'event', 'ok', 'tool', 'ts']);
 });
 
-async function serveRelay(t, handler) {
+async function serveRelay(t, handler, media) {
   async function listen(server) {
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -190,11 +202,11 @@ async function serveRelay(t, handler) {
     return server.address().port;
   }
   const upstreamPort = await listen(createServer(handler));
-  return 'http://127.0.0.1:' + await listen(createNoBufferProxy(upstreamPort));
+  return 'http://127.0.0.1:' + await listen(createNoBufferProxy(upstreamPort, media));
 }
 
-test('DSM 透传 401、OAuth 发现和重定向，保留挑战与多个 Cookie', async t => {
-  const origin = 'https://mcp.alaya.myds.me:29543';
+test('反代透传 401、OAuth 发现和重定向，保留挑战与多个 Cookie', async t => {
+  const origin = 'https://mcp.funnel.invalid:29543';
   const challenge = 'Bearer resource_metadata="' + origin + '/.well-known/oauth-protected-resource/mcp"';
   const base = await serveRelay(t, (req, res) => {
     if (req.url === '/mcp') return res.writeHead(401, { 'WWW-Authenticate': challenge }).end('unauthorized');
@@ -223,7 +235,7 @@ test('透传查询串、请求体、认证、转发头和 MCP 会话头，支持
     res.writeHead(200, { 'Mcp-Session-Id': 'abc', 'X-Accel-Buffering': 'yes' });
     res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers, body }));
   });
-  const headers = { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'mcp.alaya.myds.me:29543',
+  const headers = { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'mcp.funnel.invalid:29543',
     'x-forwarded-for': '192.0.2.1', authorization: 'Bearer fixture', 'mcp-session-id': 'abc' };
   async function* payload() { yield 'pay'; yield 'load'; }
   const response = await fetch(base + '/mcp?q=%2F', { method: 'DELETE', headers, body: payload(), duplex: 'half' });
@@ -256,10 +268,10 @@ test('SSE 首块在上游结束前到达，客户端断开后上游也关闭', {
   await closed;
 });
 
-function dryRun(t, args, env = {}, success = true) {
+function dryRun(t, args, env = {}, success = true, script = 'start-bridge.ps1') {
   const { dir } = fixture(t);
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-File', path.join(import.meta.dirname, 'start-bridge.ps1'), '-DryRun', ...args], {
+    '-File', path.join(import.meta.dirname, script), '-DryRun', ...(script.startsWith('uninstall') ? [] : ['-Port', '0']), ...args], {
     cwd: dir, windowsHide: true, timeout: 20000, encoding: 'utf8',
     env: { ...process.env, USERPROFILE: dir, PSModuleAnalysisCachePath: path.join(dir, 'ModuleAnalysisCache'),
       EXTERNAL_URL: '', DOT_MCP_LISTEN_HOST: '', ...env },
@@ -272,25 +284,25 @@ function dryRun(t, args, env = {}, success = true) {
 }
 
 test('Windows DryRun 默认只绑定回环，兼容 PublicUrl，安装预览不下载、不泄露口令', t => {
-  const output = dryRun(t, ['-PublicUrl', 'https://alaya.myds.me/', '-InstallProxy', '-Password', 'private-password']);
+  const output = dryRun(t, ['-PublicUrl', 'https://funnel.invalid/', '-InstallProxy', '-Password', 'private-password']);
   assert.match(output, /v2\.11\.5\/mcp-auth-proxy-windows-amd64\.exe/);
-  assert.match(output, /Node listener 127\.0\.0\.1:18765 -> mcp-auth-proxy --listen 127\.0\.0\.1:<auto>/);
-  assert.match(output, /no-buffer-proxy\.mjs" 127\.0\.0\.1 18765 .*--no-auto-tls --external-url https:\/\/alaya\.myds\.me /);
+  assert.match(output, /Node listener 127\.0\.0\.1:0 -> mcp-auth-proxy --listen 127\.0\.0\.1:<auto>/);
+  assert.match(output, /no-buffer-proxy\.mjs" 127\.0\.0\.1 0 .*--no-auto-tls --external-url https:\/\/funnel\.invalid /);
   assert.match(output, / -- ".*node\.exe" ".*stdio-server\.mjs"/i);
-  assert.doesNotMatch(output, /0\.0\.0\.0|funnel|supergateway|--no-tls/);
+  assert.doesNotMatch(output, /0\.0\.0\.0|tailscale funnel|supergateway|--no-tls/);
 });
 
-test('Windows DryRun 读取 NAS 地址环境变量，显式参数优先', t => {
-  const env = { EXTERNAL_URL: 'https://alaya.myds.me:12345', DOT_MCP_LISTEN_HOST: '100.86.200.99' };
-  assert.match(dryRun(t, ['-Port', '18900'], env), /no-buffer-proxy\.mjs" 100\.86\.200\.99 18900 .*--external-url https:\/\/alaya\.myds\.me:12345 /);
+test('Windows DryRun 读取外部地址环境变量，显式参数优先', t => {
+  const env = { EXTERNAL_URL: 'https://funnel.invalid:12345', DOT_MCP_LISTEN_HOST: '100.86.200.99' };
+  assert.match(dryRun(t, [], env), /no-buffer-proxy\.mjs" 100\.86\.200\.99 0 .*--external-url https:\/\/funnel\.invalid:12345 /);
   assert.match(dryRun(t, ['-ExternalUrl', 'https://example.invalid', '-ListenHost', '127.0.0.1'], env),
-    /no-buffer-proxy\.mjs" 127\.0\.0\.1 18765 .*--external-url https:\/\/example\.invalid /);
+    /no-buffer-proxy\.mjs" 127\.0\.0\.1 0 .*--external-url https:\/\/example\.invalid /);
 });
 
 test('Windows DryRun 允许 RFC1918 的三段私网和 172.31 上边界', t => {
   for (const host of ['192.168.49.9', '10.0.0.5', '172.16.0.1', '172.31.255.254']) {
-    const output = dryRun(t, ['-ListenHost', host, '-ExternalUrl', 'https://mcp.alaya.myds.me:29543']);
-    assert.ok(output.includes('Node listener ' + host + ':18765'));
+    const output = dryRun(t, ['-ListenHost', host, '-ExternalUrl', 'https://mcp.funnel.invalid:29543']);
+    assert.ok(output.includes('Node listener ' + host + ':0'));
     assert.ok(output.includes('--listen 127.0.0.1:<auto>'));
   }
 });
@@ -299,4 +311,425 @@ test('Windows DryRun 拒绝通配网卡、公网地址和带路径的外部地�
   for (const host of ['0.0.0.0', '8.8.8.8', '172.32.0.1', '172.15.255.255'])
     dryRun(t, ['-ListenHost', host, '-ExternalUrl', 'https://example.invalid'], {}, false);
   dryRun(t, ['-ExternalUrl', 'https://example.invalid/mcp'], {}, false);
+});
+
+test('自启与卸载只预演，不写用户目录，保留隐藏启动和撤销授权选项', t => {
+  const output = dryRun(t, ['-AllowedPeers', 'Mac'], {}, true, 'install-autostart.ps1');
+  assert.match(output, /AgentBoatDotMcpBridge.*AtLogOn/);
+  assert.match(output, /dot-mcp-hidden.vbs.*dot-mcp-bridge.log/);
+  assert.match(output, /shell\.Run .*WindowStyle Hidden.*", 0, False/);
+  assert.match(output, /AllowedPeers: Mac/);
+  const decoded = Buffer.from(output.match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)[1], 'base64').toString('utf16le');
+  assert.match(decoded, /-Background \*>> \$log/);
+  assert.match(dryRun(t, ['-StopBridge'], {}, true, 'uninstall-autostart.ps1'), /Unregister-ScheduledTask.*\r?\nStop verified/);
+  assert.match(dryRun(t, ['-ResetAuth']), /Archive .*dot-mcp-proxy.*reset OAuth/);
+  assert.match(dryRun(t, ['-RotatePassword']), /Rotate login credential/);
+});
+
+test('macOS 启动和 launchd 安装卸载离线预演，XML 转义，目录不落盘', t => {
+  const { dir } = fixture(t);
+  const bash = process.platform === 'win32' ? path.join(process.env.ProgramFiles, 'Git/bin/bash.exe') : '/bin/bash';
+  const scripts = ['start-bridge', 'install-autostart-macos', 'uninstall-autostart-macos'];
+  // Windows checkouts may use core.autocrlf. Exercise the LF content a Mac checkout receives.
+  for (const script of scripts) {
+    const source = readFileSync(path.join(import.meta.dirname, script + '.sh'), 'utf8');
+    writeFileSync(path.join(dir, script + '.sh'), source.replaceAll('\r\n', '\n'));
+  }
+  for (const script of scripts) {
+    const args = script.startsWith('uninstall') ? [] : ['--port', '0', '--allowed-peers', 'Mac&A'];
+    const r = spawnSync(bash, [script + '.sh', '--dry-run', ...args], {
+      cwd: dir, env: { ...process.env, HOME: dir, EXTERNAL_URL: '', DOT_MCP_LISTEN_HOST: '' },
+      windowsHide: true, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    if (script === 'start-bridge') assert.match(r.stdout, /v2.11.5\/mcp-auth-proxy-darwin-(arm64|amd64) sha256 [a-f0-9]{64}/);
+    if (script.startsWith('install')) {
+      assert.match(r.stdout, /alayamac-mini\.taila6e9ad\.ts\.net/);
+      assert.match(r.stdout, /Mac&amp;A/);
+      assert.match(r.stdout, /RunAtLoad<\/key><true\/>[\s\S]*KeepAlive<\/key><true\/>[\s\S]*agentboat-dot-mcp.log/);
+    }
+    if (script.startsWith('uninstall')) assert.match(r.stdout, /launchctl bootout .*com.agentboat.dot-mcp/);
+    assert.equal(existsSync(path.join(dir, '.agentboat')), false);
+    assert.equal(existsSync(path.join(dir, 'Library')), false);
+  }
+});
+
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZEAAAAASUVORK5CYII=', 'base64');
+const imageBase64 = png.toString('base64');
+const jpg = Buffer.from('ffd8ffe000104a46494600010100000100010000ffd9', 'hex');
+const task = {
+  id: 't', title: '测试任务', phase: 'ready', progress: '已完成开发', executions: [],
+  decisions: [{ id: 'd', question: '颜色？', options: ['黄', '绿'], summaryImage: 'private/d.jpg' }],
+  acceptance: [{ id: 'a', status: 'pending', title: '新功能', revision: 4, details: '说明', artifactIds: ['f'], summaryImage: 'private/a.png' },
+    { id: 'r', title: '旧功能', status: 'changes_requested', revision: 1, artifactIds: [], history: [{ note: '改字' }] }],
+  artifacts: [{ id: 'f', label: '设计', version: 'v2', url: 'private/a.png' },
+    { id: 'url', label: '远程', version: 'v3', url: 'https://example.invalid/b.png' }],
+};
+const blocked = { ...task, id: 'b', phase: 'blocked', blockedRevision: 7, acceptance: [], decisions: [], artifacts: [] };
+const project = { ref: { id: 'p1', name: 'AgentBoat' }, tasks: [task, blocked], revision: 9, events: [] };
+const peer = { id: 'mac', name: 'Mac', status: 'connected', delegateFeedback: false,
+  report: { mainAgent: { title: '天才管家小章' }, projects: [
+    { id: 'p1', name: 'AgentBoat', pending: 2, feedback: { revision: 17, tasks: [task, blocked] } },
+    { id: 'locked', name: '未授权', pending: 0 },
+  ] }, recentMessages: [{ requestId: 'recent', at: '2026-01-01', state: 'received', files: [{ name: '小章.png' }] }] };
+const friend = { ...peer, name: '朋友', id: 'hidden' };
+const feedbackArgs = { taskId: 't', itemId: 'a', projectId: 'p1', kind: 'acceptance', result: 'passed', confirmText: '我验收通过' };
+const inboundMail = p => ({ from_handle: 'plugin:alayaella.agentboat', run_id: 'run_workspace', to_handle: 'run:run_workspace',
+  subject: '来自工作间「' + p.name + '」的主 agent', body: '回复用 links-send，id 填 ' + p.id + '。\n\n' + p.name +
+    '的正文\n\n附件（不执行、不自动打开）：\n- 展示.png · 120 字节 · image/png\n  private/path', created_at: '2026-01-02' });
+
+function setup(t, options = {}) {
+  const f = fixture(t);
+  const env = { DOT_MCP_EXTERNAL_URL: 'https://bridge.invalid', DOT_MCP_MEDIA_KEY: 'b'.repeat(64), ...options.env };
+  const calls = [], cli = [];
+  const media = mediaSettings(env, f.dir);
+  const handle = createHandler({ ...f, env, media, requestBridge: async (name, input) => {
+    calls.push([name, input]);
+    const custom = options.request?.(name, input);
+    if (custom !== undefined) return custom;
+    switch (name) {
+      case 'workspace.overview.brief': return overview;
+      case 'workspace.agent': return { runId: 'run_workspace', session: { title: '小二' } };
+      case 'workspace.links': return { name: '本地', peers: [peer, friend] };
+      case 'project.agent.read': return input.taskId ? taskRead(project, project.tasks.find(t => t.id === input.taskId)) : projectRead(project);
+      case 'workspace.message.receipt': return { nativeMail: { messageId: 'native' }, queued: false };
+      case 'workspace.linkFeedback': return { state: 'submitted' };
+      case 'project.feedback': return { revision: 10 };
+      default: throw Error('unexpected');
+    }
+  }, orca: async (args, body) => {
+    cli.push([args, body]);
+    if (args[1] === 'run-create') return { run: { id: 'run_dot' } };
+    if (args[1] === 'send') return { message: { id: 'msg_sent' } };
+    if (args[1] === 'chats') return { chats: [{ home: false, lastSaid: '其它' }, { home: true, lastActivityAt: 'now', lastAsked: '进度', lastSaid: '已好' }] };
+    if (args[1] === 'inbox') return { messages: [
+      inboundMail(friend), inboundMail(peer), { ...inboundMail(peer), from_handle: 'other', body: inboundMail(peer).body + '泄漏' },
+      { type: 'status', thread_id: 'msg_sent', id: 'msg_reply', run_id: 'run_dot', to_handle: 'run:run_dot', body: '已办妥', created_at: '2026-01-02' },
+    ] };
+    throw Error('unexpected');
+  } });
+  const invoke = async (name, args = {}) => {
+    const reply = await handle(rpc(1, 'tools/call', { name, arguments: args }));
+    return reply.result ?? reply.error;
+  };
+  return { ...f, calls, cli, media, invoke, env };
+}
+
+test('项目按名精确匹配，真实 CLI 投影补查任务、进度、指纹、返修与本机图片索引', async t => {
+  const { invoke, calls } = setup(t);
+  const view = (await invoke('project_read', { projectName: 'agentBOAT' })).structuredContent;
+  assert.equal(view.revision, 9);
+  assert.deepEqual(view.images.map(i => i.kind), ['summary_decision', 'summary_acceptance', 'artifact']);
+  assert.equal(view.images[2].artifactId, 'f');
+  assert.equal(view.tasks[0].rework[0].note, '改字');
+  assert.equal(view.tasks[0].acceptance[0].revision, 4);
+  assert.match(view.tasks[0].decisions[0].fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(view.tasks[1].blocked.revision, 7);
+  assert.doesNotMatch(JSON.stringify(view), /private\/|https:/);
+  assert.equal(calls.length, 4);
+  assert.equal((await invoke('project_read', { projectName: 'agent' })).isError, true);
+  assert.equal((await invoke('project_read', { projectId: 'p1', taskId: 't' })).structuredContent.tasks.length, 1);
+});
+
+test('同名项目和助手不自动猜测，非法路径、空消息与缺少确认不投递', async t => {
+  const { invoke, calls } = setup(t, { request: name => name === 'workspace.overview.brief'
+    ? { projects: [{ id: '1', name: 'p' }, { id: '2', name: 'P' }] } : undefined });
+  const res = await invoke('send_to_project', { projectName: 'p', message: '不要投递' });
+  assert.equal(res.isError, true);
+  assert.equal(res.structuredContent.candidates.length, 2);
+  assert.equal((await invoke('send_to_peer', { peerName: '小章', message: 'hi' })).isError, true);
+  assert.equal((await invoke('send_to_peer', { peerName: 'Mac' })).isError, true);
+  assert.equal((await invoke('get_image', { kind: 'artifact', taskId: 't', path: 'secret' })).code, -32602);
+  const { confirmText, ...rest } = feedbackArgs;
+  assert.equal((await invoke('submit_feedback', rest)).code, -32602);
+  assert.equal((await invoke('submit_feedback', { ...rest, confirmText: '  ' })).code, -32602);
+  assert.equal(calls.length, 2);
+});
+
+test('白名单在总览、刷新、收件、发送、代录均生效，严格匹配插件来源和对端编号', async t => {
+  const { invoke, calls } = setup(t, { env: { DOT_MCP_ALLOWED_PEERS: ' Mac ' } });
+  const overview = await invoke('workspace_overview');
+  assert.deepEqual(overview.structuredContent.peers.map(p => p.name), ['Mac']);
+  const links = await invoke('links_read', { refresh: true, peerName: '小章' });
+  assert.deepEqual(calls.slice(2, 4).map(c => c[1].operation), ['refresh', 'read']);
+  const mac = links.structuredContent.peers[0];
+  assert.equal(mac.projects[0].revision, 17);
+  assert.equal(mac.delegateFeedback, true);
+  assert.equal(mac.projects[0].tasks[0].decisions[0].itemId, 'd');
+  const reply = await invoke('read_agent_replies', { target: 'peer', limit: 1 });
+  assert.equal(reply.structuredContent.peers[0].text, 'Mac的正文');
+  assert.deepEqual(reply.structuredContent.peers[0].attachments, ['展示.png']);
+  for (const data of [overview, links, reply]) assert.doesNotMatch(JSON.stringify(data), /朋友|hidden|private|泄漏/);
+  assert.equal((await invoke('send_to_peer', { peerId: 'hidden', message: 'hi' })).isError, true);
+  assert.equal((await invoke('submit_feedback', { ...feedbackArgs, scope: 'peer', peerName: '朋友' })).isError, true);
+  assert.ok(!calls.some(([n, a]) => a.operation === 'send' || n === 'workspace.linkFeedback'));
+});
+
+test('配置文件默认、空数组、坏配置拒绝、环境变量优先和按 ID 匹配', async t => {
+  const { invoke, dir, env } = setup(t);
+  const file = path.join(dir, 'dot-mcp-config.json');
+  writeFileSync(file, '{"allowedPeers":["hidden"]}');
+  assert.equal((await invoke('links_read')).structuredContent.peers[0].id, 'hidden');
+  writeFileSync(file, '{"allowedPeers":[]}');
+  assert.equal((await invoke('links_read')).structuredContent.peers.length, 2);
+  env.DOT_MCP_CONFIG_FILE = path.join(dir, 'bad');
+  writeFileSync(env.DOT_MCP_CONFIG_FILE, '{');
+  assert.equal((await invoke('links_read')).isError, true);
+  env.DOT_MCP_ALLOWED_PEERS = 'mac';
+  assert.equal((await invoke('links_read')).structuredContent.peers[0].name, 'Mac');
+});
+
+
+test('专用 Run 持久化、主助手图片转达与按消息编号等待回复，主聊天独立摘要', async t => {
+  const { invoke, dir, cli } = setup(t);
+  const before = await invoke('read_agent_replies', { target: 'workspace' });
+  assert.equal(before.structuredContent.workspace.homeChat.lastSaid, '已好');
+  assert.deepEqual(cli.map(([a]) => a[1]), ['chats']);
+  const sent = await invoke('send_to_workspace_agent', { message: '看图', imageBase64, subject: '测试' });
+  assert.equal(sent.structuredContent.status, 'pending');
+  assert.equal(JSON.parse(readFileSync(path.join(dir, 'dot-mcp-bridge-state.json'))).bridgeRunId, 'run_dot');
+  const [args, text] = cli.find(([a]) => a[1] === 'send');
+  assert.deepEqual(args, ['orchestration', 'send', '--run', 'run_dot', '--to', 'bot:小二', '--type', 'handoff',
+    '--subject', '【点点转达】测试', '--body-file', '-', '--environment', 'local', '--json']);
+  assert.deepEqual(readFileSync(text.split('：').at(-1)), png);
+  const next = await invoke('send_to_workspace_agent', { message: '如何', waitSeconds: 2 });
+  assert.equal(next.structuredContent.reply.body, '已办妥');
+  assert.equal(cli.filter(([a]) => a[1] === 'run-create').length, 1);
+  const all = await invoke('read_agent_replies');
+  assert.equal(all.structuredContent.workspace.replies[0].replyTo, 'msg_sent');
+  assert.equal(all.structuredContent.workspace.homeChat.lastAsked, '进度');
+  assert.equal(cli.find(([a]) => a[1] === 'inbox')[0].at(-1), '--full');
+  assert.equal((await invoke('send_to_workspace_agent', { message: 'hi', waitSeconds: 16 })).code, -32602);
+});
+
+test('项目回执直达或排队，对端图片使用原生 files，不暴露对端快照', async t => {
+  const { invoke, calls, dir } = setup(t, { env: { DOT_MCP_ALLOWED_PEERS: 'mac' } });
+  const sent = await invoke('send_to_project', { projectName: 'AgentBoat', message: '看图', imageBase64 });
+  assert.equal(sent.structuredContent.nativeMail.messageId, 'native');
+  const projectInput = calls.at(-1)[1];
+  assert.equal(projectInput.projectId, 'p1');
+  assert.equal(projectInput.runId, 'run_workspace');
+  assert.match(projectInput.text, /^\[点点语音转达\] 看图/);
+  assert.deepEqual(readFileSync(projectInput.text.split('：').at(-1)), png);
+  const queued = setup(t, { request: n => n === 'workspace.message.receipt' ? { queued: '已排队' } : undefined });
+  assert.equal((await queued.invoke('send_to_project', { projectId: 'p1', message: 'hi' })).structuredContent.queued, '已排队');
+  const response = await invoke('send_to_peer', { peerName: '小章', imageBase64, imageFileName: '../../bad.exe' });
+  assert.doesNotMatch(JSON.stringify(response), /朋友|hidden/);
+  const [name, input] = calls.at(-1);
+  assert.equal(name, 'workspace.links');
+  assert.equal(input.operation, 'send');
+  assert.equal(input.id, 'mac');
+  assert.equal(input.runId, 'run_workspace');
+  assert.equal('text' in input, false);
+  assert.equal(path.dirname(input.files[0]), path.join(dir, 'dot-mcp-inbox'));
+  assert.deepEqual(readFileSync(input.files[0]), png);
+  assert.notEqual(input.requestId, projectInput.requestId);
+});
+
+test('本机验收、受阻、决定、版本冲突及原 Orca 业务决定来源限制', async t => {
+  const { invoke, calls } = setup(t);
+  assert.equal((await invoke('submit_feedback', feedbackArgs)).structuredContent.state, 'submitted');
+  assert.equal(calls.at(-1)[0], 'project.feedback');
+  assert.equal(calls.at(-1)[1].revision, 9);
+  assert.equal(calls.at(-1)[1].items[0].itemRevision, 4);
+  assert.equal(calls.at(-1)[1].items[0].note, '我验收通过');
+  assert.equal((await invoke('submit_feedback', { ...feedbackArgs, itemRevision: 2 })).isError, true);
+  assert.equal(calls.at(-1)[0], 'project.agent.read');
+  const decision = { taskId: 't', projectId: 'p1', itemId: 'd', kind: 'decision', answer: '黄', confirmText: '选黄' };
+  await invoke('submit_feedback', decision);
+  assert.equal(calls.at(-1)[1].items[0].answer, '黄');
+  assert.match(calls.at(-1)[1].items[0].fingerprint, /^[a-f0-9]{64}$/);
+  await invoke('submit_feedback', { taskId: 'b', projectId: 'p1', itemId: 'b', kind: 'blocked', note: '已恢复', confirmText: '已恢复' });
+  assert.equal(calls.at(-1)[1].items[0].itemRevision, 7);
+  const refusal = setup(t, { request: n => n === 'project.feedback'
+    ? { ok: false, error: { message: '代录原 Orca 业务决定需要提供用户消息来源和版本' } } : undefined });
+  assert.match((await refusal.invoke('submit_feedback', decision)).content[0].text, /send_to_workspace_agent/);
+});
+
+test('对端反馈仅用对方开放的项目授权与版本，不接受本机反向授予的权限', async t => {
+  const { invoke, calls } = setup(t);
+  const args = { ...feedbackArgs, scope: 'peer', peerId: 'mac', result: 'changes_requested', note: '请修改' };
+  const r = await invoke('submit_feedback', args);
+  assert.equal(r.structuredContent.state, 'submitted');
+  const [name, input] = calls.at(-1);
+  assert.equal(name, 'workspace.linkFeedback');
+  assert.equal(input.id, 'mac');
+  assert.equal(input.revision, 17);
+  assert.equal(input.items[0].itemRevision, 4);
+  assert.equal((await invoke('submit_feedback', { ...args, projectId: 'locked' })).isError, true);
+  assert.equal(calls.filter(([n]) => n === 'workspace.linkFeedback').length, 1);
+});
+
+function previews(bytes = png) {
+  return (name, args) => {
+    if (!name.endsWith('Preview')) return;
+    const { offset, key } = args;
+    const result = offset === undefined ? { key: 'private-key', type: 'image/png', size: bytes.length, name: '展示.png' } :
+      key === 'private-key' ? bytes.subarray(offset, offset + (bytes.length > 1024 ? 262144 : 13)).toString('base64') : '';
+    return { ok: true, result: { result } };
+  };
+}
+test('登记图预检与逐块读取，经真实代理流式取图，拒绝篡改、过期、丢失、穿越', async t => {
+  const { invoke, calls, media } = setup(t, { request: previews() });
+  let forwarded = 0;
+  const base = await serveRelay(t, (_, res) => { forwarded++; res.end(); }, media);
+  for (const kind of ['summary_acceptance', 'summary_decision', 'artifact']) {
+    calls.length = 0;
+    const args = kind === 'artifact' ? { artifactId: 'f' } : { itemId: 'a' };
+    const r = await invoke('get_image', { projectId: 'p1', taskId: 't', kind, ...args, includeBase64: true });
+    assert.equal(calls[0][0], kind === 'artifact' ? 'project.artifactPreview' : 'project.summaryImagePreview');
+    assert.equal(calls[0][1].kind, kind === 'artifact' ? undefined : kind.slice(8));
+    assert.equal('offset' in calls[0][1], false);
+    assert.equal(calls[1][1].offset, 0);
+    assert.equal(calls[2][1].offset, 13);
+    assert.equal(calls[2][1].key, 'private-key');
+    const { imageUrl, bytes } = r.structuredContent;
+    assert.equal(bytes, png.length);
+    assert.equal(r.content[0].text, '![展示.png](' + imageUrl + ')');
+    assert.deepEqual(r.content[1], { type: 'image', data: imageBase64, mimeType: 'image/png' });
+    const u = new URL(imageUrl);
+    assert.match(u.pathname, /^\/media\/[0-9a-f]{32}\.png$/);
+    const response = await fetch(base + u.pathname + u.search);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('cache-control'), 'private, max-age=300');
+    assert.equal(response.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+    const signed = (file, exp) => '/media/' + file + '?exp=' + exp + '&sig=' +
+      createHmac('sha256', Buffer.from(media.key, 'hex')).update(file + '\n' + exp).digest('hex');
+    assert.equal((await fetch(base + signed(path.basename(u.pathname), Date.now() - 10))).status, 403);
+    assert.equal((await fetch(base + signed('0'.repeat(32) + '.png', Date.now() + 1000))).status, 404);
+    u.searchParams.set('sig', '0'.repeat(64));
+    assert.equal((await fetch(base + u.pathname + u.search)).status, 403);
+    const traversal = await new Promise((resolve, reject) => httpRequest(base, { path: signed('../secret.png', Date.now() + 1000) },
+      res => { res.resume(); resolve(res.statusCode); }).on('error', reject).end());
+    assert.equal(traversal, 403);
+  }
+  assert.equal(forwarded, 0);
+});
+
+test('MCP 图片块必须显式打开且最多 1.5 MiB，超大或断片预览失败', async t => {
+  const args = { projectId: 'p1', taskId: 't', kind: 'artifact', artifactId: 'f' };
+  for (const delta of [0, 1]) {
+    const { invoke } = setup(t, { request: previews(Buffer.concat([png], 1572864 + delta)) });
+    assert.equal((await invoke('get_image', args)).content.length, 1);
+    const response = await invoke('get_image', { ...args, includeBase64: true });
+    assert.equal(response.content.length, delta ? 1 : 2);
+    if (delta) assert.match(response.content[0].text, /1.5 MiB/);
+  }
+  for (const size of [10485761, 42]) {
+    const { invoke } = setup(t, { request: (_, a) => a.offset === undefined ? { size, type: 'image/png', key: 'k' } : '' });
+    assert.equal((await invoke('get_image', args)).isError, true);
+  }
+});
+
+
+const hydrated = { image: { download_url: 'https://files.invalid/tmp?sig=private-signature', file_name: '../disk.exe' } };
+const publicIP = { family: 4, address: '8.8.8.8' };
+function httpImage(data, statusCode = 200, headers = {}) {
+  return Object.assign(Readable.from([data]), { statusCode, headers });
+}
+test('水合地址仅接受 HTTPS，全地址检查和逐跳复核，拒绝私网、混合解析与超跳', async t => {
+  const { media } = setup(t);
+  let downloads = 0;
+  const request = async () => { downloads++; return httpImage(png); };
+  for (const address of ['127.2.3.4', '10.0.0.1', '172.31.255.255', '192.168.0.1', '100.64.0.1', '100.127.1.1', '169.254.1.1',
+    '0.0.0.0', '::1', '::', 'fe80::1', 'febf::1', 'fc00::1', 'fd00::1', '::ffff:8.8.8.8', '::ffff:7f00:1']) {
+    const resolve = async () => [publicIP, { family: address.includes(':') ? 6 : 4, address }];
+    await assert.rejects(ingestInboundImage(hydrated, { ...media, resolve, request }), /公网/);
+  }
+  for (const url of ['http://example.invalid', 'file:///tmp/x', 'https://user:password@files.invalid'])
+    await assert.rejects(ingestInboundImage({ image: { download_url: url } }, { ...media, request }), /HTTPS/);
+  assert.equal(downloads, 0);
+  const resolve = async host => [host === 'files.invalid' ? publicIP : { address: '::1', family: 6 }];
+  for (const location of ['http://files.invalid', 'https://private.invalid', '/redirect']) {
+    let n = 0;
+    await assert.rejects(ingestInboundImage(hydrated, { ...media, resolve, request: async () => {
+      n++; return httpImage(png, 302, { location });
+    } }));
+    assert.equal(n, location === '/redirect' ? 4 : 1);
+  }
+  assert.equal(existsSync(media.inboxDir), false);
+});
+
+test('下载 PNG/JPEG 和 Base64 使用魔数与随机文件名，拦截伪装和超限内容', async t => {
+  const { media } = setup(t);
+  const resolve = async (host, options) => {
+    assert.equal(host, 'files.invalid');
+    assert.deepEqual(options, { all: true });
+    return [publicIP];
+  };
+  const download = data => ingestInboundImage(hydrated, { ...media, resolve, request: async (url, pinned) => {
+    assert.deepEqual(pinned, publicIP);
+    return httpImage(data);
+  } });
+  for (const data of [png, jpg]) {
+    const file = await download(data);
+    assert.equal(path.dirname(file), media.inboxDir);
+    assert.match(path.basename(file), /^\d{13}-[0-9a-f-]{36}\.(png|jpg)$/);
+    assert.deepEqual(readFileSync(file), data);
+  }
+  assert.deepEqual(readFileSync(await ingestInboundImage({ imageBase64 }, media)), png);
+  for (const data of [Buffer.from('<svg>'), Buffer.alloc(15 * 1024 ** 2 + 1)]) {
+    await assert.rejects(download(data));
+    await assert.rejects(ingestInboundImage({ imageBase64: data.toString('base64') }, media));
+  }
+  await assert.rejects(ingestInboundImage({ imageBase64, imageMimeType: 'image/jpeg' }, media));
+  await assert.rejects(ingestInboundImage({ imageBase64, ...hydrated }, media));
+  assert.equal(readdirSync(media.inboxDir).length, 3);
+});
+
+test('定期清理只处理自有命名的过期媒体及超过百张的收件', async t => {
+  const { media } = setup(t);
+  for (const dir of [media.inboxDir, media.mediaDir]) {
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, 'retain.png'), png);
+  }
+  for (let i = 0; i < 102; i++) writeFileSync(path.join(media.inboxDir, (Date.now() + i) + '-' + 'a'.repeat(36) + '.jpg'), jpg);
+  for (const dir of [media.inboxDir, media.mediaDir]) {
+    const file = path.join(dir, dir === media.inboxDir ? '1234567890000-' + 'b'.repeat(36) + '.png' : '0'.repeat(32) + '.png');
+    writeFileSync(file, png);
+    utimesSync(file, 0, 0);
+  }
+  await cleanupMedia(media);
+  assert.equal(readdirSync(media.inboxDir).length, 101);
+  assert.deepEqual(readdirSync(media.mediaDir), ['retain.png']);
+});
+
+test('审计仅记录工具和状态，不留正文、图链签名、密钥、口令、Base64 或异常', async t => {
+  const { invoke, auditFile, media } = setup(t, { env: { PASSWORD: 'private-password' }, request: previews() });
+  await invoke('send_to_workspace_agent', { message: '私密正文', imageBase64 });
+  const response = await invoke('get_image', { projectId: 'p1', taskId: 't', kind: 'artifact', artifactId: 'f' });
+  const log = readFileSync(auditFile, 'utf8');
+  assert.match(log, /send_to_workspace_agent/);
+  for (const secret of [media.key, 'private-', imageBase64, '私密正文', 'sig=', new URL(response.structuredContent.imageUrl).searchParams.get('sig')])
+    assert.ok(!log.includes(secret));
+});
+
+test('等待超时不重发，桥接 Run 与工作间绑定冲突时拒绝投递', async t => {
+  const { invoke, dir, cli } = setup(t);
+  const res = await invoke('send_to_workspace_agent', { message: '在吗', waitSeconds: 1 });
+  assert.equal(res.structuredContent.status, 'pending');
+  assert.match(res.content[0].text, /read_agent_replies/);
+  writeFileSync(path.join(dir, 'dot-mcp-bridge-state.json'), '{"bridgeRunId":"run_workspace"}');
+  assert.equal((await invoke('send_to_workspace_agent', { message: '测试' })).isError, true);
+  assert.equal(cli.filter(([a]) => a[1] === 'send').length, 1);
+});
+
+test('对端不可用时保留本机近况，回执不明和未授权项目不会显示已提交', async t => {
+  const local = setup(t, { request: n => n === 'workspace.links' ? { ok: false } : undefined });
+  const all = (await local.invoke('read_agent_replies')).structuredContent;
+  assert.equal(all.workspace.homeChat.lastSaid, '已好');
+  assert.deepEqual(all.warnings, ['对端查询失败']);
+  const { invoke } = setup(t, { request: n => n === 'workspace.linkFeedback' ? { state: 'uncertain' } : undefined });
+  const receipt = await invoke('submit_feedback', { ...feedbackArgs, scope: 'peer', peerId: 'mac' });
+  assert.equal(receipt.isError, true);
+  assert.equal(receipt.structuredContent.state, 'uncertain');
+});
+
+test('同一工具不能混用两种图片，未通过白名单前不下载或写入', async t => {
+  const { invoke, media, calls } = setup(t, { env: { DOT_MCP_ALLOWED_PEERS: 'mac' } });
+  assert.equal((await invoke('send_to_project', { projectId: 'p1', message: '测试', ...hydrated, imageBase64 })).isError, true);
+  assert.equal((await invoke('send_to_peer', { peerId: 'hidden', imageBase64 })).isError, true);
+  assert.equal(existsSync(media.inboxDir), false);
+  assert.deepEqual(calls, [['workspace.links', { operation: 'read' }]]);
 });
