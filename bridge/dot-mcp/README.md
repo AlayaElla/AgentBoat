@@ -3,14 +3,14 @@
 独立进程复用 AgentBoat 已有的本机只读接口，不改插件、不装 npm 包。只提供 `workspace_overview`，没有写入、终端或文件工具。
 
 ```text
-ChatGPT / Dot → https://alaya.myds.me:<HTTPS端口>/mcp
+ChatGPT / Dot → https://mcp.alaya.myds.me:29543/mcp
   → 群晖 Nginx（终止 TLS，透传整个站点）
-  → Tailscale → Windows 100.86.200.99:18765
-  → mcp-auth-proxy（OAuth、DCR、PKCE、Streamable HTTP）
+  → 家庭局域网 → AlayaBook 固定 IP:18765（Node 流式透传）
+  → 127.0.0.1:随机端口 → mcp-auth-proxy（OAuth、DCR、PKCE、Streamable HTTP）
   → stdio → Node.js → installedRequest → Orca 工作间
 ```
 
-**公网 HTTPS 端口待 NAS 管理方确认**。下文的 `<HTTPS端口>`、`<NAS的Tailscale地址>` 和证书路径都需替换。Windows 默认仅绑定回环，脚本不配置 NAS、防火墙、端口转发或 Funnel。
+推荐独立子域名和高端口 **https://mcp.alaya.myds.me:29543**。据 NAS 管理方核对，家宽公网 80/443 不可用，泛解析和 Let's Encrypt 泛域名证书覆盖 `*.alaya.myds.me`（本次证书有效至 2027-03-02）。备选 38443、39443，已占 8088、28443、32775、39247，预留 29443。若 ChatGPT 云端拒连高端口，另备可达的标准 443 入口，改 `EXTERNAL_URL`、调整反代并重新绑定即可，无需改代码。脚本不会配置 NAS、防火墙或公网转发。
 
 ## Windows 快速开始
 
@@ -18,8 +18,8 @@ ChatGPT / Dot → https://alaya.myds.me:<HTTPS端口>/mcp
 
 ```powershell
 $start = '.\bridge\dot-mcp\start-bridge.ps1'
-# 仅预演，不下载、不启动。此处不带端口只用于展示命令。
-& $start -ExternalUrl https://alaya.myds.me -InstallProxy -DryRun
+# 仅预演，不下载、不启动。默认仅绑定回环。
+& $start -ExternalUrl https://mcp.alaya.myds.me:29543 -InstallProxy -DryRun
 
 # 本机回环自测。example.invalid 只用于生成发现地址，不访问该域名。
 & $start -ExternalUrl https://example.invalid -InstallProxy
@@ -28,35 +28,69 @@ $start = '.\bridge\dot-mcp\start-bridge.ps1'
 另开终端执行 `curl.exe -i http://127.0.0.1:18765/mcp`，应返回 401 和带 `resource_metadata` 的挑战。检查 `/.well-known/oauth-protected-resource/mcp` 和 `/.well-known/oauth-authorization-server` 应返回 JSON。按 **Ctrl+C** 停止本机自测，再切换到正式基址。正式使用前按文末方法重置自测状态。
 
 - `-ExternalUrl`（别名 `-PublicUrl`）优先于 `EXTERNAL_URL`，必须是 HTTPS 根地址，不填 `/mcp`。外部端口与本机 `-Port` 独立。
-- `-ListenHost` 优先于 `DOT_MCP_LISTEN_HOST`，默认 `127.0.0.1`。仅接受回环或 `100.64.0.0/10` 范围的 IPv4，联调时核对确实属于本机 Tailscale 网卡。
+- `-ListenHost` 优先于 `DOT_MCP_LISTEN_HOST`，默认 `127.0.0.1`。另允许 [RFC 1918](https://www.rfc-editor.org/rfc/rfc1918) 的 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 和 Tailscale 地址段 `100.64.0.0/10`。拒绝 `0.0.0.0` 和公网 IPv4。
 - 首次 `-InstallProxy` 从 [v2.11.5 官方 Release](https://github.com/sigbit/mcp-auth-proxy/releases/tag/v2.11.5) 下载 `mcp-auth-proxy-windows-amd64.exe`，校验脚本固定的 SHA-256 后安装为 `~\.agentboat\bin\mcp-auth-proxy.exe`。后续启动仍会校验。
 - 默认每次启动随机生成 24 字节口令，在终端显示一次，本次进程内可重复登录。也可传 `-Password $secret`，请用安全输入取得变量，避免明文写入历史。口令经子进程环境提供，勿转发终端记录或环境转储。
-- [官方说明](https://github.com/sigbit/mcp-auth-proxy/blob/v2.11.5/README.md)和[实现](https://github.com/sigbit/mcp-auth-proxy/blob/v2.11.5/pkg/backend/proxy.go)确认 `-- node ...` 直接托管 stdio 并提供无状态 Streamable HTTP `/mcp`，无需 supergateway。Windows 实测参数为 `--no-auto-tls --listen 127.0.0.1:18765 --external-url <基址> --data-path <目录>`，关闭自动 TLS 用 `--no-auto-tls`，没有 `--no-tls`。脚本设置 `--refresh-token-grace-period 0s`，认证和令牌策略由代理管理。
+- [官方说明](https://github.com/sigbit/mcp-auth-proxy/blob/v2.11.5/README.md)和[实现](https://github.com/sigbit/mcp-auth-proxy/blob/v2.11.5/pkg/backend/proxy.go)确认 `-- node ...` 直接托管 stdio 并提供无状态 Streamable HTTP `/mcp`，无需 supergateway。Windows 实测参数为 `--no-auto-tls --listen 127.0.0.1:<随机端口> --external-url <基址> --data-path <目录>`，关闭自动 TLS 用 `--no-auto-tls`，没有 `--no-tls`。脚本设置 `--refresh-token-grace-period 0s`，认证和令牌策略由代理管理。
 
-## 群晖反代清单
+## 家庭局域网与 DSM 原生反代
 
-1. 给 `alaya.myds.me` 分配独立 HTTPS 端口、有效证书和对应入口。保留根路径，避免子路径破坏 RFC 9728/8414 发现与 OAuth 回调。只发布 NAS 的 HTTPS 入口，Windows 的 18765 不做公网端口映射。
-2. 确认 NAS 能通过 Tailscale 访问 Windows。联调获准后，在管理员 PowerShell 核对下方网卡别名与 NAS 源 IP，确认默认入站阻止、没有更宽的既有放行规则。仅允许 NAS 从 Tailscale 网卡进入该本机地址与端口，避免在系统弹窗中放行所有网络。[防火墙规则说明](https://learn.microsoft.com/powershell/module/netsecurity/new-netfirewallrule)
+NAS 未安装 Tailscale。路由器为 AlayaBook 的实际入网网卡绑定固定 IPv4，候选地址为 `192.168.49.9` 或 `192.168.50.141`。选择 NAS 可以直达的一个地址，下文以 `192.168.49.9` 为例。回源 HTTP 会传输登录信息和令牌，仅使用可信、隔离的家庭网络。
+
+### 1. 限定 Windows 入站来源
+
+联调时在管理员 PowerShell 确认网卡、固定 IP 和 NAS 实际源地址。检查入站默认阻止，并移除冲突的宽泛 Node 放行规则。不要在系统弹窗中放行所有网络。下例的 `$node` 必须与启动脚本 `-DryRun` 打印的 **node.exe 完整路径**相同，替换 NAS 地址后再执行。[防火墙规则说明](https://learn.microsoft.com/powershell/module/netsecurity/new-netfirewallrule)
 
 ```powershell
-Get-NetIPAddress -IPAddress 100.86.200.99 | Select-Object InterfaceAlias,IPAddress
+$pc = '192.168.49.9'
+$nas = '<NAS局域网IP>'
+$nic = (Get-NetIPAddress -AddressFamily IPv4 -IPAddress $pc -ErrorAction Stop).InterfaceAlias
+$node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 New-NetFirewallRule -Name AgentBoatDotMcp -DisplayName AgentBoatDotMcp -Direction Inbound -Action Allow `
-  -Protocol TCP -LocalPort 18765 -InterfaceAlias 'Tailscale' -LocalAddress 100.86.200.99 `
-  -RemoteAddress '<NAS的Tailscale地址>' -Program "$env:USERPROFILE\.agentboat\bin\mcp-auth-proxy.exe"
+  -Protocol TCP -LocalPort 18765 -LocalAddress $pc -InterfaceAlias $nic -RemoteAddress $nas -Program $node
 ```
 
-3. 由 NAS 管理方在受管理的反代配置中应用以下模板。保留 `/.well-known/*`、`/.idp/*`、`/.auth/*`、`/mcp` 全部路径、查询参数、请求方法和认证头。关闭缓冲、缓存及带查询串的访问日志，建议在入口限制登录/注册频率。确认 Nginx 配置检查通过再加载。[Nginx 代理指令](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)
+### 2. 启动 Windows 桥接
+
+```powershell
+$env:EXTERNAL_URL = 'https://mcp.alaya.myds.me:29543'
+$env:DOT_MCP_LISTEN_HOST = '192.168.49.9'
+& .\bridge\dot-mcp\start-bridge.ps1 -Port 18765 -InstallProxy
+```
+
+`node.exe` 监听指定地址的 18765，`mcp-auth-proxy.exe` 仅听随机回环端口。若更改 `-Port`，同步更新 Windows 防火墙和 DSM 目的地。用 NAS 从内网请求 `http://192.168.49.9:18765/mcp`，应返回 401、`WWW-Authenticate` 和 `X-Accel-Buffering: no`。其他局域网设备应无法连接。
+
+### 3. 填写群晖原生面板
+
+在 **DSM 控制面板 → 登录门户 → 高级 → 反向代理服务器 → 新增** 中按下表填写。[群晖配置说明](https://kb.synology.com/en-me/DSM/help/DSM/AdminCenter/system_login_portal_advanced)
+
+| 字段 | 设置 |
+| --- | --- |
+| 名称 | AgentBoat Dot |
+| 来源 | HTTPS / `mcp.alaya.myds.me` / `29543` |
+| 目的地 | HTTP / `192.168.49.9`（AlayaBook 固定局域网 IP） / `18765` |
+| 路径 | 独占根路径，不加前缀，原样转发 `/.well-known/*`、`/.idp/*`、`/.auth/*` 和 `/mcp`，保留查询串 |
+| 自定义标题 | 保留标准转发头。核对 Host、X-Forwarded-Host 均含外部端口，X-Forwarded-Proto 为 https，X-Forwarded-For 来自可信入口。保留 Authorization、Cookie 和 MCP 会话头，避免重复添加 |
+| 高级设置 | 上游 HTTP/1.1，读取超时 3600 秒，启用目标服务器错误页面以保留 OAuth 401，勿强制 WebSocket 升级 |
+
+在 DSM 证书设置中为该规则指定泛域名证书。路由器只将外部 TCP 29543 转至 NAS 的 29543，Windows 的 18765 不做公网映射。确认域名、证书链和两条发现路径后再绑定。
+
+**禁缓冲依据**　Windows x64 回环实测官方 v2.11.5 原版在 `POST /mcp` 的 401、已授权 initialize / tools/list / tools/call 的 200，以及已授权 `GET /mcp` 的 SSE 200 都缺少该头。加上 `no-buffer-proxy.mjs` 后以上响应均有 `X-Accel-Buffering: no`。这是上游响应头，无需在 DSM 中添加请求头或部署 Docker Nginx。[Nginx 默认据此关闭响应缓冲](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)，前提是未配置忽略该头。Nginx 可能消耗该头，公网端需按实际首块到达时间验收。DSM 和公网尚未实测。
+
+### 可选的手工 Nginx 配置
+
+仅供已有独立 Nginx 的环境使用。不要与 DSM 规则重复占用同一入口。
 
 ```nginx
 server {
-    listen <HTTPS端口> ssl;
-    server_name alaya.myds.me;
+    listen 29543 ssl;
+    server_name mcp.alaya.myds.me;
     ssl_certificate     <证书链路径>;
     ssl_certificate_key <私钥路径>;
     access_log off;
 
     location / {
-        proxy_pass http://100.86.200.99:18765;
+        proxy_pass http://192.168.49.9:18765;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $http_host;
@@ -70,18 +104,10 @@ server {
 }
 ```
 
-4. Windows 前台启动，替换占位符。若更改 `-Port`，同步调整防火墙和 `proxy_pass`。首次联调先用 `-DryRun` 核对参数。
-
-```powershell
-$env:EXTERNAL_URL = 'https://alaya.myds.me:<HTTPS端口>'
-$env:DOT_MCP_LISTEN_HOST = '100.86.200.99'
-& .\bridge\dot-mcp\start-bridge.ps1 -Port 18765 -InstallProxy
-```
-
 ## ChatGPT 与 Dot 实测
 
 1. 从外部检查上述两个发现路径，确认 `resource` 指向带正确端口的公网 `/mcp`，`authorization_servers` 与 `issuer` 一致。未登录访问 `/mcp` 应收到 401，不能跳到 DSM 登录页。
-2. 按 [OpenAI 接入说明](https://developers.openai.com/plugins/deploy/connect-chatgpt) 在 ChatGPT 网页端 Plugins 的加号菜单中选 **Add custom MCP server**，填 `https://alaya.myds.me:<HTTPS端口>/mcp`，选 OAuth。核对域名、回调和只读范围，仅在代理登录页输入口令，授权后检查工具列表只有 `workspace_overview`。
+2. 按 [OpenAI 接入说明](https://developers.openai.com/plugins/deploy/connect-chatgpt) 在 ChatGPT 网页端 Plugins 的加号菜单中选 **Add custom MCP server**，填 `https://mcp.alaya.myds.me:29543/mcp`，选 OAuth。核对域名、回调和只读范围，仅在代理登录页输入口令，授权后检查工具列表只有 `workspace_overview`。
 3. 先文字点名插件查询，再在 [Dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) 选择该连接，用语音问「帮我播报本机和 Mac 有哪些待处理的事」，再问「只说本机」。对照工作间与审计记录，确认有新调用、计数正确、离线待办为未知、没有朗读 Markdown 或长 ID。若账号没有添加或选用入口，记录具体限制。**Pro 账号和 Dot 语音可用性待实机确认**，见[账号权限说明](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)。
 4. 工具默认并发读取 `workspace.overview.brief` 和 `workspace.links`（固定 `operation: read`）。`includePeers: false` 跳过对端。链接失败仍返回本机，离线或未收到报告的对端 `pending: null`。授权会让客户端看到项目名、短摘要和共享的对端标题，请先确认分享范围。
 

@@ -18,15 +18,23 @@ $bin = Join-Path $root 'bin'
 $proxy = Join-Path $bin 'mcp-auth-proxy.exe'
 $data = Join-Path $root 'dot-mcp-proxy'
 $server = Join-Path $PSScriptRoot 'stdio-server.mjs'
+$relay = Join-Path $PSScriptRoot 'no-buffer-proxy.mjs'
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 if ([version](& $node -p 'process.versions.node') -lt [version]'22.0') {
     throw 'Node.js 22+ required.'
 }
 if (-not (Test-Path -LiteralPath $server -PathType Leaf)) { throw 'Missing stdio-server.mjs' }
+if (-not (Test-Path -LiteralPath $relay -PathType Leaf)) { throw 'Missing no-buffer-proxy.mjs' }
 $address = $ListenHost -as [ipaddress]
-if (-not $address -or $address.ToString() -cne $ListenHost -or
-    ($ListenHost -ne '127.0.0.1' -and $ListenHost -notmatch '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.\d+\.\d+$')) {
-    throw 'ListenHost must be 127.0.0.1 or a Tailscale IPv4 address (100.64.0.0/10).'
+if (-not $address -or $address.ToString() -cne $ListenHost -or $address.AddressFamily -ne 'InterNetwork') {
+    throw 'ListenHost must be a canonical IPv4 address.'
+}
+$ip = $address.GetAddressBytes()
+$private = $ip[0] -eq 10 -or ($ip[0] -eq 172 -and $ip[1] -ge 16 -and $ip[1] -le 31) -or
+    ($ip[0] -eq 192 -and $ip[1] -eq 168)
+$tailnet = $ip[0] -eq 100 -and $ip[1] -ge 64 -and $ip[1] -le 127
+if ($ListenHost -ne '127.0.0.1' -and -not $private -and -not $tailnet) {
+    throw 'ListenHost must be 127.0.0.1, RFC1918 or Tailscale IPv4 (100.64.0.0/10).'
 }
 $uri = $ExternalUrl -as [uri]
 if (-not $uri.IsAbsoluteUri -or $uri.Scheme -ne 'https' -or -not $uri.Host -or
@@ -38,12 +46,13 @@ if ($Password -and ([string]::IsNullOrWhiteSpace($Password) -or [Text.Encoding]:
     throw 'Password must be nonblank and at most 72 UTF-8 bytes.'
 }
 $origin = $uri.GetLeftPart([UriPartial]::Authority)
-$arguments = "--no-auto-tls --listen ${ListenHost}:$Port --external-url $origin --data-path ""$data"" " +
+$arguments = """$relay"" $ListenHost $Port ""$proxy"" --no-auto-tls --external-url $origin --data-path ""$data"" " +
     "--refresh-token-grace-period 0s --consent-title AgentBoat --consent-description ""Read-only workspace_overview"" -- ""$node"" ""$server"""
 if ($DryRun) {
     Write-Output "DryRun $version (PASSWORD via child environment only)"
     if ($InstallProxy) { Write-Output "Download $download and verify SHA256 $digest" }
-    Write-Output """$proxy"" $arguments"
+    Write-Output "Node listener ${ListenHost}:$Port -> mcp-auth-proxy --listen 127.0.0.1:<auto>"
+    Write-Output """$node"" $arguments"
     return
 }
 
@@ -65,8 +74,9 @@ if (-not (Test-Path -LiteralPath $proxy -PathType Leaf) -or (Get-FileHash -Liter
 
 # Do not inherit arbitrary proxy settings (including TLS, other identity providers or debug mode).
 $info = New-Object System.Diagnostics.ProcessStartInfo
-$info.FileName = $proxy
+$info.FileName = $node
 $info.UseShellExecute = $false
+$info.RedirectStandardInput = $true
 $info.Arguments = $arguments
 $info.EnvironmentVariables.Clear()
 foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH') {
@@ -87,6 +97,11 @@ try {
     while (-not $process.WaitForExit(300)) { }
     if ($process.ExitCode -ne 0) { throw "Proxy exited with code $($process.ExitCode)." }
 } finally {
-    if (-not $process.HasExited) { $process.Kill() }
+    if (-not $process.HasExited) {
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit(3000)) {
+            & "$env:SystemRoot\System32\taskkill.exe" /PID $process.Id /T /F | Out-Null
+        }
+    }
     $process.Dispose()
 }

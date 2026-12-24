@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { createNoBufferProxy } from './no-buffer-proxy.mjs';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -180,6 +182,80 @@ test('审计轮转，只记固定字段，不记录令牌、输入、异常或�
   assert.deepEqual(Object.keys(events[0]).sort(), ['durationMs', 'errorCode', 'event', 'ok', 'tool', 'ts']);
 });
 
+async function serveRelay(t, handler) {
+  async function listen(server) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    return server.address().port;
+  }
+  const upstreamPort = await listen(createServer(handler));
+  return 'http://127.0.0.1:' + await listen(createNoBufferProxy(upstreamPort));
+}
+
+test('DSM 透传 401、OAuth 发现和重定向，保留挑战与多个 Cookie', async t => {
+  const origin = 'https://mcp.alaya.myds.me:29543';
+  const challenge = 'Bearer resource_metadata="' + origin + '/.well-known/oauth-protected-resource/mcp"';
+  const base = await serveRelay(t, (req, res) => {
+    if (req.url === '/mcp') return res.writeHead(401, { 'WWW-Authenticate': challenge }).end('unauthorized');
+    if (req.url === '/.well-known/oauth-protected-resource/mcp')
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ resource: origin + '/mcp' }));
+    res.writeHead(302, { Location: '/.auth/login?rd=%2Fmcp', 'Set-Cookie': ['a=1; HttpOnly', 'b=2; Secure'] }).end();
+  });
+  const denied = await fetch(base + '/mcp', { method: 'POST' });
+  assert.equal(denied.status, 401);
+  assert.equal(denied.headers.get('www-authenticate'), challenge);
+  assert.equal(denied.headers.get('x-accel-buffering'), 'no');
+  assert.equal(await denied.text(), 'unauthorized');
+  const discovery = await fetch(base + '/.well-known/oauth-protected-resource/mcp');
+  assert.equal(discovery.headers.has('x-accel-buffering'), false);
+  assert.deepEqual(await discovery.json(), { resource: origin + '/mcp' });
+  const login = await fetch(base + '/.idp/auth', { redirect: 'manual' });
+  assert.equal(login.status, 302);
+  assert.equal(login.headers.get('location'), '/.auth/login?rd=%2Fmcp');
+  assert.deepEqual(login.headers.getSetCookie(), ['a=1; HttpOnly', 'b=2; Secure']);
+});
+
+test('透传查询串、请求体、认证、转发头和 MCP 会话头，支持 DELETE', async t => {
+  const base = await serveRelay(t, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.writeHead(200, { 'Mcp-Session-Id': 'abc', 'X-Accel-Buffering': 'yes' });
+    res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers, body }));
+  });
+  const headers = { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'mcp.alaya.myds.me:29543',
+    'x-forwarded-for': '192.0.2.1', authorization: 'Bearer fixture', 'mcp-session-id': 'abc' };
+  async function* payload() { yield 'pay'; yield 'load'; }
+  const response = await fetch(base + '/mcp?q=%2F', { method: 'DELETE', headers, body: payload(), duplex: 'half' });
+  assert.equal(response.headers.get('x-accel-buffering'), 'no');
+  assert.equal(response.headers.get('mcp-session-id'), 'abc');
+  const echoed = await response.json();
+  assert.equal(echoed.method, 'DELETE');
+  assert.equal(echoed.url, '/mcp?q=%2F');
+  assert.equal(echoed.body, 'payload');
+  for (const [name, value] of Object.entries(headers)) assert.equal(echoed.headers[name], value);
+});
+
+test('SSE 首块在上游结束前到达，客户端断开后上游也关闭', { timeout: 5000 }, async t => {
+  let stream, closed;
+  const base = await serveRelay(t, (_req, res) => {
+    stream = res;
+    closed = once(res, 'close');
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(': first\n\n');
+  });
+  const response = await fetch(base + '/mcp', { headers: { Accept: 'text/event-stream' } });
+  assert.equal(response.headers.get('x-accel-buffering'), 'no');
+  assert.equal(response.headers.get('content-type'), 'text/event-stream');
+  const reader = response.body.getReader();
+  const next = async () => Buffer.from((await reader.read()).value).toString();
+  assert.equal(await next(), ': first\n\n');
+  stream.write('data: next\n\n');
+  assert.equal(await next(), 'data: next\n\n');
+  await reader.cancel();
+  await closed;
+});
+
 function dryRun(t, args, env = {}, success = true) {
   const { dir } = fixture(t);
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
@@ -198,19 +274,29 @@ function dryRun(t, args, env = {}, success = true) {
 test('Windows DryRun 默认只绑定回环，兼容 PublicUrl，安装预览不下载、不泄露口令', t => {
   const output = dryRun(t, ['-PublicUrl', 'https://alaya.myds.me/', '-InstallProxy', '-Password', 'private-password']);
   assert.match(output, /v2\.11\.5\/mcp-auth-proxy-windows-amd64\.exe/);
-  assert.match(output, /--no-auto-tls --listen 127\.0\.0\.1:18765 --external-url https:\/\/alaya\.myds\.me /);
+  assert.match(output, /Node listener 127\.0\.0\.1:18765 -> mcp-auth-proxy --listen 127\.0\.0\.1:<auto>/);
+  assert.match(output, /no-buffer-proxy\.mjs" 127\.0\.0\.1 18765 .*--no-auto-tls --external-url https:\/\/alaya\.myds\.me /);
   assert.match(output, / -- ".*node\.exe" ".*stdio-server\.mjs"/i);
   assert.doesNotMatch(output, /0\.0\.0\.0|funnel|supergateway|--no-tls/);
 });
 
 test('Windows DryRun 读取 NAS 地址环境变量，显式参数优先', t => {
   const env = { EXTERNAL_URL: 'https://alaya.myds.me:12345', DOT_MCP_LISTEN_HOST: '100.86.200.99' };
-  assert.match(dryRun(t, ['-Port', '18900'], env), /--listen 100\.86\.200\.99:18900 --external-url https:\/\/alaya\.myds\.me:12345 /);
+  assert.match(dryRun(t, ['-Port', '18900'], env), /no-buffer-proxy\.mjs" 100\.86\.200\.99 18900 .*--external-url https:\/\/alaya\.myds\.me:12345 /);
   assert.match(dryRun(t, ['-ExternalUrl', 'https://example.invalid', '-ListenHost', '127.0.0.1'], env),
-    /--listen 127\.0\.0\.1:18765 --external-url https:\/\/example\.invalid /);
+    /no-buffer-proxy\.mjs" 127\.0\.0\.1 18765 .*--external-url https:\/\/example\.invalid /);
 });
 
-test('Windows DryRun 拒绝通配网卡和带路径的外部地址', t => {
-  dryRun(t, ['-ListenHost', '0.0.0.0', '-ExternalUrl', 'https://example.invalid'], {}, false);
+test('Windows DryRun 允许 RFC1918 的三段私网和 172.31 上边界', t => {
+  for (const host of ['192.168.49.9', '10.0.0.5', '172.16.0.1', '172.31.255.254']) {
+    const output = dryRun(t, ['-ListenHost', host, '-ExternalUrl', 'https://mcp.alaya.myds.me:29543']);
+    assert.ok(output.includes('Node listener ' + host + ':18765'));
+    assert.ok(output.includes('--listen 127.0.0.1:<auto>'));
+  }
+});
+
+test('Windows DryRun 拒绝通配网卡、公网地址和带路径的外部地址', t => {
+  for (const host of ['0.0.0.0', '8.8.8.8', '172.32.0.1', '172.15.255.255'])
+    dryRun(t, ['-ListenHost', host, '-ExternalUrl', 'https://example.invalid'], {}, false);
   dryRun(t, ['-ExternalUrl', 'https://example.invalid/mcp'], {}, false);
 });
