@@ -15,6 +15,8 @@ const rules = {
   gitRead: new Set(['status', 'log', 'diff', 'show']),
   gitMemory: new Set(['add', 'commit']),
   find: new Set(['-name', '-iname', '-path', '-ipath', '-type', '-maxdepth', '-mindepth', '-print']),
+  computer: new Set(['capabilities', 'list-apps', 'permissions', 'launch-app', 'list-windows', 'get-app-state', 'wait', 'click',
+    'perform-secondary-action', 'scroll', 'drag', 'type-text', 'press-key', 'hotkey', 'paste-text', 'set-value']),
   orca: new Set(['status', 'search', 'skills get', 'skills list', 'project list', 'repo list', 'worktree ps', 'worktree list', 'terminal list', 'agent list', 'plugin list', 'plugin logs',
     ...['run-create', 'run-current', 'run-list', 'run-show', 'send', 'check', 'reply', 'inbox', 'task-create', 'task-list', 'task-update', 'worker-start', 'worker-list', 'worker-show', 'worker-read', 'worker-stop', 'worker-release', 'worker-abandon', 'worker-keep-open', 'request-show', 'dispatch-show', 'dispatch', 'ask', 'gate-list', 'gate-resolve'].map(op => 'orchestration ' + op)]),
   scripts: new Map([
@@ -178,6 +180,9 @@ function primaryAllowed(name, args, cwd, bash) {
   }
   if (name === 'orca' && args[0] === 'bot') return args[1] === 'item' && ['list', 'show', 'add', 'set'].includes(args[2]) &&
     !args.slice(3).some(arg => /^--(?:for|bot|chat|environment|pairing-code|file)(?:=|$)/.test(arg));
+  if (name === 'orca' && args[0] === 'computer') return rules.computer.has(args[1]) &&
+    !process.env.ORCA_PAIRING_CODE && (!process.env.ORCA_ENVIRONMENT || process.env.ORCA_ENVIRONMENT === 'local') &&
+    !args.slice(2).some(arg => /^--(?:environment|on|pairing-code)(?:=|$)/.test(arg));
   if (name === 'orca') return rules.orca.has(args[0]) || rules.orca.has(args.slice(0, 2).join(' '));
   if (name !== 'git') return readAllowed(name, args);
   const withDirectory = args[0] === '-C' && !!args[1], op = args[withDirectory ? 2 : 0];

@@ -5,7 +5,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { backupInCharge, type Project, type Workspace } from './model'
 
 export const roleReminder = {
-  workspace: '工作间管理员先读 $agentboat-workspace，核绑定后用 client.mjs message 转达用户原话，由项目主会话组织执行。决定、验收沿原项。禁用 Computer Use 及真实桌面、窗口或键鼠操控。',
+  workspace: '工作间先读 $agentboat-workspace，核绑定后用 client.mjs message 转达用户原话，由项目主会话组织执行。决定、验收沿原项。无命令行或接口路径且主人要求或确需桌面 GUI 协助时可用 Computer Use，遵守登录、验证码与高风险授权边界。',
   project: '先读 $orca-project-coordinator，按已绑定角色核对当前会话、原 Run 和 Task。保留用户原话，派工、回报和验收沿用原任务及事项。禁用 Computer Use 及真实桌面、窗口或键鼠操控。'
 }
 

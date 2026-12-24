@@ -10,7 +10,8 @@ import { clientPath, roleRegistryPath } from '../../coordinator/scripts/orca-cli
 test('Claude role hooks scope actions by Orca identity and fail open', () => {
   const temp = mkdtempSync(path.join(os.tmpdir(), 'agentboat-hook-')), main = path.join(temp, 'main'),
     project = path.join(temp, 'project'), home = path.join(temp, 'home'), transcript = path.join(temp, 'transcript.jsonl');
-  const env = { ...process.env, ORCA_USER_DATA_PATH: temp, AGENTBOAT_HOME: home, TEMP: temp, NODE_OPTIONS: '' };
+  const env = { ...process.env, ORCA_USER_DATA_PATH: temp, AGENTBOAT_HOME: home, TEMP: temp, NODE_OPTIONS: '',
+    ORCA_ENVIRONMENT: '', ORCA_PAIRING_CODE: '' };
   const registry = roleRegistryPath(process.platform, env);
   const sessions = {
     'orca_session_id:10000000-0000-4000-9000-000000000001': { role: 'workspace-main', directory: main, bot: true },
@@ -51,20 +52,36 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     assert.equal(run('claude_workspace', '{}').decision, null);
     writeFileSync(registry, JSON.stringify({ version: 1, sessions }));
     for (const command of ['orca bot create --name test --purpose work', 'orca bot create --offer --name test --purpose work --on remote',
-      'orca automations list', 'orca bot reply', 'orca computer list-apps',
+      'orca automations list', 'orca bot reply', 'orca computer unknown', 'orca computer list-apps --environment remote',
+      'orca computer click --app demo --element-index 1 --on=remote', 'orca computer capabilities --pairing-code fixture',
+      'orca computer get-app-state --app demo --environment=remote', 'orca computer list-apps --on remote',
+      'orca computer list-apps --pairing-code=fixture',
       'orca bot item add --title test --for bot:other', 'orca bot item set 1 --status needs-you --environment remote',
       'orca bot item list --bot other', 'orca bot item add --title test --chat elsewhere', 'orca bot item set 1 --file profile.json']) {
-      assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000001'), 'deny');
+      assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000001'), 'deny', command);
+      assert.equal(pre('Bash', { command }, 'codex_workspace'), 'deny', command);
       assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000002'), undefined);
     }
     for (const command of ['orca bot create --offer --name test --purpose "test workspace" --json', 'orca bot item list --here --json', 'orca bot item show 1 --json',
-      'orca bot item add --title decision --done-means answered --json', 'orca bot item set 1 --status needs-you --ask "选择哪项?" --json']) {
-      assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000001'), undefined);
-      assert.equal(pre('Bash', { command }, 'codex_workspace'), undefined);
+      'orca bot item add --title decision --done-means answered --json', 'orca bot item set 1 --status needs-you --ask "选择哪项?" --json',
+      'orca computer list-apps', 'orca computer capabilities --json', 'orca computer get-app-state --app demo --json',
+      'orca computer click --app demo --element-index 1', 'orca computer type-text --app demo --text "test input"']) {
+      assert.equal(pre('Bash', { command }, '10000000-0000-4000-9000-000000000001'), undefined, command);
+      assert.equal(pre('Bash', { command }, 'codex_workspace'), undefined, command);
     }
+    env.ORCA_ENVIRONMENT = 'remote';
+    assert.equal(cmd('orca computer list-apps'), 'deny');
+    env.ORCA_ENVIRONMENT = 'local';
+    assert.equal(cmd('orca computer list-apps'), undefined);
+    env.ORCA_ENVIRONMENT = '';
+    env.ORCA_PAIRING_CODE = 'fixture';
+    assert.equal(cmd('orca computer list-apps'), 'deny');
+    env.ORCA_PAIRING_CODE = '';
     for (const source of ['startup', 'resume', 'compact', 'clear']) {
       const session = id => run(id, { hook_event_name: 'SessionStart', source }).decision?.hookSpecificOutput?.additionalContext;
-      assert.match(session('claude_workspace'), /工作间管理员.*同一待验收或待决定沿用原事项[\s\S]+工作间待处理 1 组/);
+      const workspace = session('claude_workspace');
+      assert.match(workspace, /工作间管理员.*同一待验收或待决定沿用原事项[\s\S]+工作间待处理 1 组/);
+      assert.match(workspace, /工作间主 agent 仅在无命令行或接口路径且主人要求或确需桌面 GUI 协助时可使用 Computer Use/);
       assert.match(session('claude_project'), /项目管理员.*等待已有事项的后续任务沿用原项[\s\S]+待验收 1 项/);
       for (const role of ['claude_workspace', 'claude_project']) {
         const context = session(role);
@@ -84,7 +101,7 @@ test('Claude role hooks scope actions by Orca identity and fail open', () => {
     const resume = run('codex_project', { hook_event_name: 'SessionStart', source: 'resume' }).decision.hookSpecificOutput.additionalContext;
     assert.match(resume, /用户原话.*原任务.*submit.*返修沿用原验收编号/);
     assert.match(resume, /无需触发词[\s\S]+submit[\s\S]+run-current 核对 Run run_fixture[\s\S]+read p1/);
-    assert.match(resume, /禁用 Computer Use.*按实际差异归并.*后续任务沿用原项.*回复原问题[\s\S]+先读 \$orca-project-coordinator/);
+    assert.match(resume, /项目主会话和执行者禁用 Computer Use 及桌面键鼠操控.*按实际差异归并.*后续任务沿用原项.*回复原问题[\s\S]+先读 \$orca-project-coordinator/);
     assert.match(resume, /沿用已有 Run[\s\S]+待验收 1 项/);
     const agyContext = (id, invocationNum) => run('10000000-0000-4000-9000-00000000000' + id,
       { invocationNum, lastUserInput: ordinary }, ['--antigravity']).decision.injectSteps?.[0].systemMessage.systemMessage;

@@ -11,10 +11,14 @@ test('compact prompts point to role skills and retain handoff, feedback and acce
   for (const [role, skill] of [['workspace', 'agentboat-workspace'], ['project', 'orca-project-coordinator']] as const) {
     assert.ok(roleReminder[role].length < 140)
     assert.ok(roleReminder[role].includes('$' + skill))
-    assert.match(roleReminder[role], /禁用 Computer Use.*真实桌面、窗口或键鼠/)
   }
+  assert.match(roleReminder.workspace, /无命令行或接口路径且主人要求或确需桌面 GUI 协助时可用 Computer Use.*登录、验证码与高风险授权边界/)
+  assert.ok(!roleReminder.workspace.includes('禁用 Computer Use'))
+  assert.match(roleReminder.project, /禁用 Computer Use.*真实桌面、窗口或键鼠/)
   const workspace = readFileSync(path.resolve(__dirname, '../../workspace/skill/agentboat-workspace/SKILL.md'), 'utf8')
   const project = readFileSync(path.resolve(__dirname, '../skill/orca-project-coordinator/SKILL.md'), 'utf8')
+  assert.match(workspace, /工作间主 agent 仅在无命令行或接口路径且主人要求或确需桌面 GUI 协助时可使用 Computer Use（`orca computer`）.*登录、验证码与高风险敏感授权边界/)
+  assert.match(workspace, /项目主会话和执行者禁用 Computer Use 及桌面键鼠操控，验证按实际差异归并/)
   assert.match(workspace, /工作间 Run 用 `worker-start`/)
   assert.match(workspace, /sourceId.*nativeMail\.messageId.*原请求.*原 Run/)
   assert.match(workspace, /已有目录留文件与 skill.*read.*核 Run/)
