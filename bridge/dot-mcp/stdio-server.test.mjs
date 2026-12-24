@@ -43,10 +43,11 @@ const links = {
   ],
 };
 
-async function runChild(t, frames, profile) {
+async function runChild(t, frames, profile, extraEnv = {}) {
   const { dir, auditFile } = fixture(t);
   const child = spawn(process.execPath, [path.join(import.meta.dirname, 'stdio-server.mjs')], {
-    env: { ...process.env, DOT_MCP_ALLOWED_PEERS: "", DOT_MCP_CONFIG_FILE: "", USERPROFILE: dir, HOME: dir, DOT_MCP_AUDIT_FILE: auditFile, ORCA_USER_DATA_PATH: profile ?? dir },
+    env: { ...process.env, DOT_MCP_ALLOWED_PEERS: "", DOT_MCP_CONFIG_FILE: "", USERPROFILE: dir, HOME: dir, DOT_MCP_AUDIT_FILE: auditFile, ORCA_USER_DATA_PATH: profile ?? dir, ...extraEnv },
+    cwd: profile ?? dir,
     windowsHide: true, timeout: 10000,
   });
   let out = '', err = '';
@@ -91,7 +92,7 @@ test('真实 stdio 帧协商版本，通知静默，ping 和九项工具清单',
 });
 
 test('兼容旧版协商，未知版本回退到 2025-06-18', async t => {
-  const handle = createHandler(fixture(t));
+  const handle = createHandler({ ...fixture(t), requestBridge: async () => { throw Error('offline'); } });
   for (const protocolVersion of ['2024-11-05', '2025-03-26', 'unknown']) {
     const { result } = await handle(rpc(1, 'initialize', { protocolVersion }));
     assert.equal(result.protocolVersion, protocolVersion === 'unknown' ? '2025-06-18' : protocolVersion);
@@ -316,12 +317,14 @@ test('Windows DryRun 拒绝通配网卡、公网地址和带路径的外部地�
 test('自启与卸载只预演，不写用户目录，保留隐藏启动和撤销授权选项', t => {
   const output = dryRun(t, ['-AllowedPeers', 'Mac'], {}, true, 'install-autostart.ps1');
   assert.match(output, /AgentBoatDotMcpBridge.*AtLogOn/);
-  assert.match(output, /dot-mcp-hidden.vbs.*dot-mcp-bridge.log/);
-  assert.match(output, /shell\.Run .*WindowStyle Hidden.*", 0, False/);
+  assert.match(output, /dot-mcp-autostart\.ps1.*dot-mcp-bridge\.log/);
+  assert.match(output, /conhost\.exe --headless .*powershell\.exe.*WindowStyle Hidden.*-File .*dot-mcp-autostart\.ps1/i);
+  assert.match(output, /-ExecutionTimeLimit \(\[TimeSpan\]::Zero\) -MultipleInstances IgnoreNew/);
   assert.match(output, /AllowedPeers: Mac/);
-  const decoded = Buffer.from(output.match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)[1], 'base64').toString('utf16le');
-  assert.match(decoded, /-Background \*>> \$log/);
-  assert.match(dryRun(t, ['-StopBridge'], {}, true, 'uninstall-autostart.ps1'), /Unregister-ScheduledTask.*\r?\nStop verified/);
+  assert.match(output, /-Background \*>> \$log/);
+  const removed = dryRun(t, ['-StopBridge'], {}, true, 'uninstall-autostart.ps1');
+  assert.match(removed, /Unregister-ScheduledTask.*dot-mcp-autostart\.ps1\r?\nStop verified/);
+  assert.doesNotMatch(output + removed, /wscript|\.vbs|encodedcommand/i);
   assert.match(dryRun(t, ['-ResetAuth']), /Archive .*dot-mcp-proxy.*reset OAuth/);
   assert.match(dryRun(t, ['-RotatePassword']), /Rotate login credential/);
 });
@@ -399,7 +402,8 @@ function setup(t, options = {}) {
     }
   }, orca: async (args, body) => {
     cli.push([args, body]);
-    if (args[1] === 'run-create') return { run: { id: 'run_dot' } };
+    const custom = options.orca?.(args, body, f.dir);
+    if (custom !== undefined) return custom;
     if (args[1] === 'send') return { message: { id: 'msg_sent' } };
     if (args[1] === 'chats') return { chats: [{ home: false, lastSaid: '其它' }, { home: true, lastActivityAt: 'now', lastAsked: '进度', lastSaid: '已好' }] };
     if (args[1] === 'inbox') return { messages: [
@@ -412,7 +416,7 @@ function setup(t, options = {}) {
     const reply = await handle(rpc(1, 'tools/call', { name, arguments: args }));
     return reply.result ?? reply.error;
   };
-  return { ...f, calls, cli, media, invoke, env };
+  return { ...f, calls, cli, media, invoke, env, initialize: async () => (await handle(rpc(1, 'initialize'))).result.instructions };
 }
 
 test('项目按名精确匹配，真实 CLI 投影补查任务、进度、指纹、返修与本机图片索引', async t => {
@@ -480,26 +484,167 @@ test('配置文件默认、空数组、坏配置拒绝、环境变量优先和�
 });
 
 
-test('专用 Run 持久化、主助手图片转达与按消息编号等待回复，主聊天独立摘要', async t => {
+test('真实 stdio 通过隔离子进程模拟 Orca CLI，移除终端身份并只记录白名单错误码', async t => {
+  const { dir, auditFile } = fixture(t);
+  const fake = createServer(async (req, res) => {
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    const { name } = JSON.parse(data);
+    assert.equal(name, 'workspace.agent');
+    res.end(JSON.stringify({ ok: true, result: { result: { session: { title: '小二' } } } }));
+  });
+  fake.listen(0, '127.0.0.1');
+  await once(fake, 'listening');
+  t.after(() => fake.close());
+  const plugin = path.join(dir, 'plugins-data', 'alayaella.agentboat');
+  mkdirSync(plugin, { recursive: true });
+  writeFileSync(path.join(plugin, 'cli-endpoint.json'), JSON.stringify({ port: fake.address().port, token: 'c'.repeat(64) }));
+  writeFileSync(path.join(dir, 'bot'), 'console.log(JSON.stringify({ok:true,result:{chats:[]}}))');
+  writeFileSync(path.join(dir, 'orchestration'), [
+    'const fs=require("node:fs");',
+    'const body=fs.readFileSync(0,"utf8");',
+    'const ok=!process.env.ORCA_TERMINAL_HANDLE && !process.env.ORCA_AGENT_SESSION_ID && !process.env.PASSWORD &&',
+    ' !process.env.DOT_MCP_MEDIA_KEY && process.argv[2]==="send" && process.argv[4]==="plugin:alayaella.agentboat" &&',
+    ' process.argv[6]==="bot:小二" && body.includes("dot-mcp-replies.jsonl");',
+    'if(!ok) process.exit(3);',
+    'if(body.includes("private-message")){',
+    ' console.error("private-stderr");',
+    ' console.log(JSON.stringify({ok:false,error:{code:"INVALID_ARGUMENT",message:body}}));process.exitCode=1;',
+    '}else console.log(JSON.stringify({ok:true,result:{message:{id:"msg_test"}}}));',
+  ].join('\n'));
+  const frames = ['正常投递', 'private-message'].map((message, i) =>
+    rpc(i, 'tools/call', { name: 'send_to_workspace_agent', arguments: { message } }));
+  const [ok, failed] = await runChild(t, frames, dir, {
+    ORCA_CLI_COMMAND: process.execPath, ORCA_TERMINAL_HANDLE: 'private-terminal', ORCA_AGENT_SESSION_ID: 'private-session',
+    DOT_MCP_MEDIA_KEY: 'private-key', PASSWORD: 'private-password', DOT_MCP_AUDIT_FILE: auditFile,
+  });
+  assert.equal(ok.result.structuredContent.messageId, 'msg_test');
+  assert.equal(failed.result.isError, true);
+  const log = readFileSync(auditFile, 'utf8');
+  assert.match(log, /orca_INVALID_ARGUMENT/);
+  assert.doesNotMatch(log + JSON.stringify(failed), /private-|dot-mcp-replies/);
+});
+
+test('投递主助手，使用插件来源和独立请求编号，不创建或写入 Run', async t => {
   const { invoke, dir, cli } = setup(t);
-  const before = await invoke('read_agent_replies', { target: 'workspace' });
-  assert.equal(before.structuredContent.workspace.homeChat.lastSaid, '已好');
-  assert.deepEqual(cli.map(([a]) => a[1]), ['chats']);
   const sent = await invoke('send_to_workspace_agent', { message: '看图', imageBase64, subject: '测试' });
-  assert.equal(sent.structuredContent.status, 'pending');
-  assert.equal(JSON.parse(readFileSync(path.join(dir, 'dot-mcp-bridge-state.json'))).bridgeRunId, 'run_dot');
-  const [args, text] = cli.find(([a]) => a[1] === 'send');
-  assert.deepEqual(args, ['orchestration', 'send', '--run', 'run_dot', '--to', 'bot:小二', '--type', 'handoff',
+  const { status, requestId } = sent.structuredContent;
+  assert.equal(status, 'pending');
+  assert.match(requestId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(cli.map(([a]) => a[1]), ['chats', 'send']);
+  assert.deepEqual(cli[0][0], ['bot', 'chats', '--bot', '小二', '--environment', 'local', '--json']);
+  const [args, text] = cli[1];
+  assert.deepEqual(args, ['orchestration', 'send', '--from', 'plugin:alayaella.agentboat', '--to', 'bot:小二', '--type', 'handoff',
     '--subject', '【点点转达】测试', '--body-file', '-', '--environment', 'local', '--json']);
-  assert.deepEqual(readFileSync(text.split('：').at(-1)), png);
-  const next = await invoke('send_to_workspace_agent', { message: '如何', waitSeconds: 2 });
-  assert.equal(next.structuredContent.reply.body, '已办妥');
-  assert.equal(cli.filter(([a]) => a[1] === 'run-create').length, 1);
-  const all = await invoke('read_agent_replies');
-  assert.equal(all.structuredContent.workspace.replies[0].replyTo, 'msg_sent');
-  assert.equal(all.structuredContent.workspace.homeChat.lastAsked, '进度');
-  assert.equal(cli.find(([a]) => a[1] === 'inbox')[0].at(-1), '--full');
+  assert.deepEqual(readFileSync(text.split('\n')[1].split('：')[1]), png);
+  assert.match(text, /直接在本对话回复.*dot-mcp-replies\.jsonl/);
+  assert.equal(JSON.parse(text.match(/\{.*\}/)[0]).replyTo, requestId);
+  assert.equal(existsSync(path.join(dir, 'dot-mcp-bridge-state.json')), false);
   assert.equal((await invoke('send_to_workspace_agent', { message: 'hi', waitSeconds: 16 })).code, -32602);
+});
+
+test('无 Bot 标题时直接投递工作间 Run，旧桥接收件箱只读兼容', async t => {
+  const { invoke, dir, cli } = setup(t, { request: n => n === 'workspace.agent' ? { runId: 'run_workspace' } : undefined });
+  const state = path.join(dir, 'dot-mcp-bridge-state.json');
+  writeFileSync(state, '{"bridgeRunId":"run_dot"}');
+  const sent = await invoke('send_to_workspace_agent', { message: '如何', waitSeconds: 1 });
+  assert.equal(sent.structuredContent.reply.body, '已办妥');
+  assert.deepEqual(cli[0][0].slice(0, 6), ['orchestration', 'send', '--from', 'plugin:alayaella.agentboat', '--to', 'run:run_workspace']);
+  assert.deepEqual(cli[1][0], ['orchestration', 'inbox', '--run', 'run_dot', '--environment', 'local', '--json', '--full']);
+  const all = await invoke('read_agent_replies', { target: 'workspace' });
+  assert.equal(all.structuredContent.workspace.replies[0].replyTo, 'msg_sent');
+  assert.equal(readFileSync(state, 'utf8'), '{"bridgeRunId":"run_dot"}');
+});
+
+test('JSONL 逐行容错、按请求编号命中完整长回复、时间排序及文件上限', async t => {
+  const body = '完整回复\n' + '长'.repeat(5000);
+  let sentAlready = false;
+  const { invoke, dir, auditFile } = setup(t, { orca(args, text, home) {
+    if (args[1] === 'chats' && sentAlready) {
+      sentAlready = false;
+      return new Promise(() => {}); // A stalled Home Chat read must not block JSONL.
+    }
+    if (args[1] !== 'send') return;
+    sentAlready = true;
+    const { replyTo } = JSON.parse(text.match(/\{.*\}/)[0]);
+    const lines = ['{坏行', 'null', '{"replyTo": 1}', JSON.stringify({ replyTo: 'else', text: '其它', at: '2026-12-01' }),
+      JSON.stringify({ replyTo, text: body, at: '2026-11-01' })];
+    setTimeout(() => writeFileSync(path.join(home, 'dot-mcp-replies.jsonl'), lines.join('\n')), 60);
+  } });
+  const start = Date.now();
+  const sent = (await invoke('send_to_workspace_agent', { message: '进度', waitSeconds: 1 })).structuredContent;
+  assert.ok(Date.now() - start < 900);
+  assert.equal(sent.reply.replyTo, sent.requestId);
+  assert.equal(sent.reply.body, body);
+  assert.equal(sent.reply.source, 'jsonl');
+  const all = (await invoke('read_agent_replies', { target: 'workspace' })).structuredContent;
+  assert.deepEqual(all.workspace.replies.map(r => r.replyTo), ['else', sent.requestId]);
+  assert.equal(all.workspace.homeChat.lastAsked, '进度');
+  const file = path.join(dir, 'dot-mcp-replies.jsonl');
+  writeFileSync(file, '{"replyTo":"noTime","text":"未指定日期"}');
+  assert.equal((await invoke('read_agent_replies')).structuredContent.workspace.replies[0].replyTo, 'noTime');
+  writeFileSync(file, 'a'.repeat(2 * 1024 ** 2 + 1));
+  const oversized = (await invoke('read_agent_replies')).structuredContent;
+  assert.deepEqual(oversized.workspace.replies, []);
+  assert.match(oversized.warnings.join(), /长回复文件/);
+  assert.doesNotMatch(readFileSync(auditFile, 'utf8'), /完整回复|未指定日期/);
+});
+
+test('Home Chat 仅把发送后时间前进且内容更新的答复作为实时近况', async t => {
+  let n = 0;
+  const { invoke, cli } = setup(t, { orca: args => args[1] === 'chats' ? {
+    chats: [{ home: true, lastActivityAt: 1700000000000 + n, lastSaid: n++ ? '新答复' : '旧答复' }],
+  } : undefined });
+  const sent = await invoke('send_to_workspace_agent', { message: '如何', waitSeconds: 1 });
+  assert.equal(sent.structuredContent.reply.body, '新答复');
+  assert.equal(sent.structuredContent.reply.source, 'homeChat');
+  assert.deepEqual(cli.map(([args]) => args[1]), ['chats', 'send', 'chats']);
+});
+
+test('initialize 按角色和白名单路由，别名支持名称、ID、数组和环境白名单', async t => {
+  const { dir, initialize, invoke, calls } = setup(t, { env: { DOT_MCP_ALLOWED_PEERS: 'mac' },
+    request: n => n === 'workspace.agent' ? { session: { title: '天才程序员小二' }, runId: 'run_workspace' } : undefined });
+  writeFileSync(path.join(dir, 'dot-mcp-config.json'), JSON.stringify({ selfAlias: '二哥', allowedPeers: ['hidden'],
+    peerAliases: { Mac: ['阿章', '小管家'], mac: '章哥', hidden: '隐藏同事' } }));
+  const instructions = await initialize();
+  assert.match(instructions, /前台沟通总管.*明确点名具体项目/);
+  assert.match(instructions, /二哥.*天才程序员小二.*send_to_workspace_agent/);
+  assert.match(instructions, /阿章.*小管家.*天才管家小章.*Mac.*send_to_peer/);
+  assert.doesNotMatch(instructions, /隐藏同事|朋友/);
+  const data = (await invoke('links_read', { peerName: '阿章' })).structuredContent;
+  assert.ok(data.peers[0].aliases.includes('章哥'));
+  await invoke('send_to_peer', { peerName: '章哥', message: '转告' });
+  assert.equal(calls.at(-1)[1].id, 'mac');
+  assert.equal(calls.at(-1)[1].operation, 'send');
+  assert.equal((await invoke('send_to_peer', { peerName: '隐藏同事', message: '转告' })).isError, true);
+});
+
+test('别名冲突或格式错误拒绝发送，面板超时和离线回退通用路由', async t => {
+  const { dir, invoke, calls } = setup(t);
+  for (const config of [{ selfAlias: [] }, { peerAliases: null }, { peerAliases: [] }, { peerAliases: { Mac: [''] } },
+    { peerAliases: { Mac: 4 } }, { peerAliases: { Mac: [] } }, { peerAliases: { Mac: '同名', hidden: '同名' } }]) {
+    writeFileSync(path.join(dir, 'dot-mcp-config.json'), JSON.stringify(config));
+    assert.equal((await invoke('send_to_peer', { peerName: '同名', message: '测试' })).isError, true);
+    if (!config.peerAliases?.hidden) assert.equal((await invoke('links_read')).isError, true);
+  }
+  assert.ok(!calls.some(([, a]) => a.operation === 'send'));
+  for (const request of [() => { throw Error('offline'); }, () => new Promise(() => {})]) {
+    const start = Date.now();
+    const instructions = await setup(t, { request }).initialize();
+    assert.ok(Date.now() - start < 1500);
+    assert.match(instructions, /主助手统筹.*send_to_workspace_agent.*links_read.*send_to_peer/);
+  }
+});
+
+test('项目、对端和本地或委托反馈写入仅走插件 HTTP 接口', async t => {
+  const { invoke, cli, calls } = setup(t);
+  await invoke('send_to_project', { projectId: 'p1', message: '项目' });
+  await invoke('send_to_peer', { peerId: 'mac', message: '消息' });
+  await invoke('submit_feedback', feedbackArgs);
+  await invoke('submit_feedback', { ...feedbackArgs, scope: 'peer', peerId: 'mac' });
+  assert.deepEqual(cli, []);
+  assert.deepEqual(calls.filter(([n, a]) => a.operation === 'send' || a.requestId).map(([n]) => n),
+    ['workspace.message.receipt', 'workspace.links', 'project.feedback', 'workspace.linkFeedback']);
 });
 
 test('项目回执直达或排队，对端图片使用原生 files，不暴露对端快照', async t => {
@@ -705,13 +850,12 @@ test('审计仅记录工具和状态，不留正文、图链签名、密钥、�
     assert.ok(!log.includes(secret));
 });
 
-test('等待超时不重发，桥接 Run 与工作间绑定冲突时拒绝投递', async t => {
+test('等待超时不重发，无有效时间的主聊天记录不会冒充本次回复', async t => {
   const { invoke, dir, cli } = setup(t);
   const res = await invoke('send_to_workspace_agent', { message: '在吗', waitSeconds: 1 });
   assert.equal(res.structuredContent.status, 'pending');
   assert.match(res.content[0].text, /read_agent_replies/);
-  writeFileSync(path.join(dir, 'dot-mcp-bridge-state.json'), '{"bridgeRunId":"run_workspace"}');
-  assert.equal((await invoke('send_to_workspace_agent', { message: '测试' })).isError, true);
+  assert.equal(existsSync(path.join(dir, 'dot-mcp-bridge-state.json')), false);
   assert.equal(cli.filter(([a]) => a[1] === 'send').length, 1);
 });
 

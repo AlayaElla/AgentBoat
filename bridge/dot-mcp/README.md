@@ -1,6 +1,6 @@
 # AgentBoat × ChatGPT Pro Dot｜Phase 1
 
-两台电脑各自运行 Bridge，分别连接本机 Orca 和 AgentBoat。在 ChatGPT 添加两个连接并分别授权，按要找的工作间选入口。Windows 也可以通过 AgentBoat 现有连接向 Mac 小章转达。两端不共享 OAuth、桥接 Run、图片或消息记录，不能自动故障切换。不要把同一条指令同时发往两个入口。
+两台电脑各自运行 Bridge，分别连接本机 Orca 和 AgentBoat。在 ChatGPT 添加两个连接并分别授权，按要找的工作间选入口。Windows 也可以通过 AgentBoat 现有连接向 Mac 小章转达。两端不共享 OAuth、回复文件、图片或消息记录，不能自动故障切换。不要把同一条指令同时发往两个入口。
 
 | 入口 | ChatGPT 的 MCP 地址 | 本机默认监听 |
 | --- | --- | --- |
@@ -17,14 +17,25 @@
 4. 在 ChatGPT 对原连接刷新工具列表，确认有下表九项，再用 `workspace_overview` 核对当前机器。若连接失效，按新口令重新授权。把同一提交和本指南同步给 Mac 小章，在 Mac 配置反向白名单、启动并添加第二个连接。
 5. 依次核对两端的消息、回信和一张普通测试图。若需回退，先停止新版自启，再从上个稳定版本启动原 Bridge，保留原数据目录，刷新 ChatGPT 工具列表。已发送消息和已提交反馈不会自动撤回。
 
-## 限制可见工作间
+## 用小二、小章等称呼路由
 
 推荐每台机器各自写入 `~/.agentboat/dot-mcp-config.json`，Windows 的 `~` 为当前用户目录。下面示例只允许 Windows 看 Mac，Mac 应填 Windows 侧在连接列表中的实际名称或 ID。
 
 ```json
-{ "allowedPeers": ["AlayadeMac"] }
+{
+  "selfAlias": "小二",
+  "allowedPeers": ["AlayadeMac"],
+  "peerAliases": {
+    "AlayadeMac": ["小章", "章管家"],
+    "公司的工作间": "小龟"
+  }
+}
 ```
 
+点点负责前台沟通。说「给小二发条消息」时，Windows 入口用 `send_to_workspace_agent` 找本机主助手。说「告诉小章」时，用 `send_to_peer` 把 `peerName` 填成「小章」。日常任务优先让工作间主助手统筹，只有主人明确点名项目时才直接调用 `send_to_project`。Mac 入口把 `selfAlias` 设为「小章」，给 Windows 连接配置「小二」别名。
+
+- `selfAlias` 是可选的本机称呼。`peerAliases` 使用对端名称或连接 ID 作键，值为非空字符串或非空字符串数组。别名不改变白名单。上例中的「小龟」仍然隐藏，只有把对应工作间加入白名单才可见。别名重复时先用 `links_read` 核对连接 ID。非法别名配置会拒绝访问对端。
+- `initialize` 读取本机主助手名和白名单内的对端名称及别名。约 1.2 秒仍未取到时返回通用路由说明。修改配置后重新连接或刷新 ChatGPT 工具，更新会话里的称呼。连接和发送工具每次重新读取配置。
 - 优先使用稳定、唯一的连接 ID。名称或 ID 必须完全匹配，白名单不使用助手简称。未配置或空数组会显示全部在线和离线对端，未完成配对的连接不显示。无效配置会暂停对端访问。
 - `DOT_MCP_CONFIG_FILE` 指定其他文件。环境变量 `DOT_MCP_ALLOWED_PEERS=AlayadeMac,公司的工作间` 优先于文件，Windows 可传 `-AllowedPeers`，Mac 可传 `--allowed-peers`。安装时传入的名单会保存在自启配置中。以后要随时修改文件，安装时不要设置名单参数或相应环境变量。
 - 白名单约束总览、连接、对端来信、对端发送和代处理。它不屏蔽本机的项目正文和主聊天摘要。本机文本可能提到其他工作间。只授权可信的 ChatGPT 账号。
@@ -48,9 +59,9 @@ $bridge = '.\bridge\dot-mcp'
 Start-ScheduledTask -TaskName AgentBoatDotMcpBridge
 ```
 
-- 任务为 `AgentBoatDotMcpBridge`，普通用户权限，登录时通过 `~/.agentboat/dot-mcp-hidden.vbs` 隐藏窗口启动。日志为 `~/.agentboat/dot-mcp-bridge.log`。WScript 启动后即返回，任务状态不能证明 HTTP 已就绪。
+- 任务为 `AgentBoatDotMcpBridge`，普通用户权限，登录时通过 `conhost.exe --headless` 启动隐藏的 PowerShell，执行 `~/.agentboat/dot-mcp-autostart.ps1`。无需 Windows Script Host 或 VBS。参数和日志重定向保存在启动脚本，日志为 `~/.agentboat/dot-mcp-bridge.log`。任务运行时限设为零，避免 72 小时后被终止。重复启动请求由 `IgnoreNew` 忽略。请用下文 HTTP 检查确认服务就绪。
 - 前台调试可单独运行 `& "$bridge\start-bridge.ps1" -InstallProxy`。按 Ctrl+C 停止。支持 `-ExternalUrl`（兼容 `-PublicUrl` 和 `EXTERNAL_URL`）、`-ListenHost`、`-Port`、`-AllowedPeers`、`-Password`。自定义口令只用安全输入取得的变量传入，勿写入命令历史。外部地址只填 HTTPS 根地址。
-- 卸载并停止该路径的后台 Bridge 用 `& "$bridge\uninstall-autostart.ps1" -StopBridge`。省略 `-StopBridge` 只移除任务和 VBS，现有进程继续运行。脚本会按 PID、进程名和桥接路径核对进程，不按端口终止。
+- 卸载并停止该路径的后台 Bridge 用 `& "$bridge\uninstall-autostart.ps1" -StopBridge`。卸载会清理启动脚本和旧版脚本残留。省略 `-StopBridge` 不主动终止后台进程。停止前会核对任务动作、PID、进程名、桥接路径和授权目录，仅停止匹配的进程树。升级旧任务时先在原安装路径执行新版卸载，再重新安装。
 - 固定校验 Windows amd64 SHA-256 为 `7fdbed7e1fece8849102514b59aef78fb9111a2c1dd1eef4809dbfd23ee78665`。
 
 ## macOS
@@ -92,15 +103,23 @@ bash uninstall-autostart-macos.sh
 | --- | --- |
 | `workspace_overview` | 本机待处理、工作中项目和对端状态。传 `includePeers: false` 只查本机。 |
 | `project_read` | 用 `projectId` 或完整 `projectName`，可加 `taskId`。名称忽略大小写，重名时返回候选。读任务、进度、决定指纹、验收版本、返修、受阻、近期成果及 `images[]`。 |
-| `links_read` | 用 `peerId`、`peerName` 或唯一的主助手简称筛选。`refresh: true` 先刷新再读取。查看开放项目、代处理事项、收发状态和附件名。 |
+| `links_read` | 用 `peerId`、`peerName` （支持配置的别名）或唯一的主助手简称筛选。`refresh: true` 先刷新再读取。查看开放项目、代处理事项、收发状态和附件名。 |
 | `get_image` | 使用图片索引的 `taskId`、`kind` 和 `itemId` 或 `artifactId`，以及本机项目标识。 |
 | `read_agent_replies` | `target` 可选 `workspace`、`peer` 或默认 `all`。每路默认 5 条，最多 20 条。直接回信与 Home Chat 近况分开返回。 |
-| `send_to_workspace_agent` | 指定 `message`，可加 `subject`、图片和 `waitSeconds`（0–15，默认 0）。仅用专用 Run 投递，等待时每 1.5 秒按消息编号查收。 |
+| `send_to_workspace_agent` | 指定 `message`，可加 `subject`、图片和 `waitSeconds`（0–15，默认 0）。优先投递本机主 Bot，缺少 Bot 标题时使用工作间已绑定的 Run。 |
 | `send_to_project` | 指定本机项目和 `message`，可带图。沿用绑定工作间的消息回执接口，区分直达、排队与待核对。 |
 | `send_to_peer` | 明确指定工作间，文字和图片至少一项。通过 AgentBoat 原生消息和文件通道跨机投递。 |
 | `submit_feedback` | 必须先取得主人明确指示，严禁自作主张。`confirmText` 保留主人原话。默认本机，代办需 `scope: "peer"` 和工作间标识。 |
 
-**收件边界**　首次转给本机主助手时才创建 `AgentBoat Dot Bridge` 专用 Run，编号保存在 `~/.agentboat/dot-mcp-bridge-state.json`，不改任何绑定。超时返回 `pending`，稍后主动调用 `read_agent_replies`。Home Chat 仅提供最近问答摘要，不能证明某条消息已办妥。对端快照只保留待发预览及近期状态，已收正文取自工作间主收件箱中来源、标题和连接 ID 均匹配的 AgentBoat 来信。收件箱窗口、改名或插件投递延迟都会影响可见记录。附件返回文件名，不提供任意下载。项目结果回查 `project_read`。投递或反馈回执不明时先查原记录，避免重复提交。
+### 主助手回信与对端收件
+
+桥接通过 `plugin:alayaella.agentboat` 通道投递 handoff，正文从标准输入传递，使用 `bot:<主助手标题>` 或 `run:<工作间已有编号>`。无需终端身份，不创建或重绑 Run。项目消息、对端发送和反馈继续使用 AgentBoat 本机 HTTP 接口。
+
+1. **直接回复**　主助手在当前对话答复即可。发送前桥接记下 Home Chat 的最近活动时间和答复。在等待期内只有时间前进、答复非空且内容变化时才返回 `source: "homeChat"`。这类答复可能来自同时进行的其他对话，不能当作本次任务的完成凭证。
+2. **完整长回复**　投递正文末尾会给主助手本次唯一的 `requestId`。可在该机器的 `~/.agentboat/dot-mcp-replies.jsonl` 用 UTF-8 追加一行，例如 `{"replyTo":"本次请求编号","text":"完整答复","at":"2026-12-24T18:30:00Z"}`。将示意编号替换为正文里的实际值。`at` 可省略，建议写 ISO 时间。等待时按 `replyTo` 精确匹配，完整正文见 `reply.body`，来源为 `jsonl`。文件超过 2 MiB 时停止读取，请先归档。坏行单独跳过，文件含原文，请限制访问。
+3. **稍后查收**　超时返回 `pending`，不要重复发信。调用 `read_agent_replies`，指定 `target: "workspace"`，在 `workspace.replies` 按请求编号核对回复，在 `workspace.homeChat` 查看近况。旧版 `~/.agentboat/dot-mcp-bridge-state.json` 若含有效 `bridgeRunId`，仍只读查询其收件箱。
+
+**对端与项目**　对端快照只保留待发预览及近期状态，已收正文取自工作间主收件箱中来源、标题和连接 ID 均匹配的 AgentBoat 来信。收件箱窗口、改名或插件投递延迟都会影响可见记录。附件返回文件名，不提供任意下载。项目结果回查 `project_read`。投递或反馈回执不明时先查原记录，避免重复提交。
 
 **反馈**　先查当前任务和事项，传入 `taskId`、`itemId`、`kind` 和主人原话。决定用 `answer`，验收用 `result: "passed"` 或 `"changes_requested"` 并在 `note` 说明修改，受阻项编号用任务编号并填 `note`。丢弃用 `result: "discarded"`。建议传看到的 `itemRevision`，省略时按当前待处理版本补齐。遇到原 Orca 业务决定要求用户消息来源，改用 `send_to_workspace_agent` 让小二核对真实来源和版本，不伪造来源。
 
@@ -128,4 +147,6 @@ bash bridge/dot-mcp/start-bridge.sh --reset-auth --prepare-only
 
 桥接审计文件 `~/.agentboat/dot-mcp-audit.jsonl` 超过 5 MiB 轮转到 `.1`，仅记事件、工具名、时间、耗时、状态和错误码。业务消息、主人反馈和图片按各自通道保存，不写入审计。排错时先核对监听、OAuth 发现、Orca 主助手绑定、对端开放范围和 `warnings`。不要分享口令、授权目录、签名 URL 或环境转储。
 
-在 Windows 仓库根目录执行 `node --test bridge/dot-mcp/stdio-server.test.mjs`。测试依赖 PowerShell 和 Git Bash，使用临时目录和随机回环端口，模拟 AgentBoat、Orca 和下载服务，不注册自启、不更改 Funnel。上线后仍需验证真实回信、项目回执、跨机附件、用户明确授权的反馈、两端重新登录后的自启和 ChatGPT 授权延续。
+在 Windows 仓库根目录执行 `node --test bridge/dot-mcp/stdio-server.test.mjs`。测试依赖 PowerShell 和 Git Bash，使用临时目录和随机回环端口，模拟 AgentBoat、Orca 和下载服务，不注册自启、不更改 Funnel。另行验证 Windows 登录任务时，使用独立任务名、临时用户目录和空闲回环端口，避免与正式服务共用口令、授权库或进程。
+
+2026-12-24 在 Windows 实机手动触发隔离任务 `AgentBoatDotMcpSmokeTest-1d572669b1`。计划任务设置读回 `PT0S` 和 `IgnoreNew`，进程链为 conhost、PowerShell、Node、代理与 stdio Node，主窗口句柄均为零。启动日志 190 字节，回环端口 58457 的 `/mcp` 返回 401 和 `X-Accel-Buffering: no`。卸载后复查无临时任务、监听、进程或目录。未进行注销重登。新版上线后仍需在 Dot 核对真实回信、别名路由、项目回执、跨机附件、明确授权的反馈、两端重新登录后的自启和 ChatGPT 授权延续。
