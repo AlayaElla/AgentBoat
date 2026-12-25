@@ -97,7 +97,7 @@ $info.UseShellExecute = $false
 $info.RedirectStandardInput = $true
 $info.Arguments = $arguments
 $info.EnvironmentVariables.Clear()
-foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH','ORCA_CLI_COMMAND','DOT_MCP_CONFIG_FILE') {
+foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH','ORCA_CLI_COMMAND','DOT_MCP_CONFIG_FILE','DOT_MCP_OUTBOX_DIR') {
     $value = [Environment]::GetEnvironmentVariable($key)
     if ($value) { $info.EnvironmentVariables[$key] = $value }
 }

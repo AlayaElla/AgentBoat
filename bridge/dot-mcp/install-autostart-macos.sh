@@ -30,7 +30,7 @@ const esc = s => s.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">"
 const str = s => "<string>"+esc(s)+"</string>";
 const entry = (k,v) => "<key>"+k+"</key>"+v;
 const env = { PATH: require("path").dirname(process.execPath)+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Orca.app/Contents/Resources/bin" };
-for (const k of ["ORCA_CLI_COMMAND","ORCA_USER_DATA_PATH","DOT_MCP_ALLOWED_PEERS","DOT_MCP_CONFIG_FILE"])
+for (const k of ["ORCA_CLI_COMMAND","ORCA_USER_DATA_PATH","DOT_MCP_ALLOWED_PEERS","DOT_MCP_CONFIG_FILE","DOT_MCP_OUTBOX_DIR"])
   if (k in process.env) env[k]=process.env[k];
 console.log('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>');
 console.log(entry("Label",str(label)));

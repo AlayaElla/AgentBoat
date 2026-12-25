@@ -1,8 +1,8 @@
 import { createHmac } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { request as httpRequest } from 'node:http';
-import { readdirSync, utimesSync } from 'node:fs';
-import { cleanupMedia, ingestInboundImage, mediaSettings } from './media-store.mjs';
+import { linkSync, lstatSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
+import { cleanupMedia, ingestInboundImage, mediaSettings, previewLimit, publishOutboxImage } from './media-store.mjs';
 import { projectRead, taskRead } from '../../coordinator/src/cli-projection.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -315,7 +315,11 @@ test('Windows DryRun 拒绝通配网卡、公网地址和带路径的外部地�
 });
 
 test('自启与卸载只预演，不写用户目录，保留隐藏启动和撤销授权选项', t => {
-  const output = dryRun(t, ['-AllowedPeers', 'Mac'], {}, true, 'install-autostart.ps1');
+  const outbox = path.join(fixture(t).dir, 'custom-outbox');
+  const output = dryRun(t, ['-AllowedPeers', 'Mac'], { DOT_MCP_OUTBOX_DIR: outbox }, true, 'install-autostart.ps1');
+  const encoded = output.match(/FromBase64String\('([^']+)'\)/)[1];
+  assert.equal(JSON.parse(Buffer.from(encoded, 'base64').toString()).Outbox, outbox);
+  assert.match(output, /\$env:DOT_MCP_OUTBOX_DIR = \$config\.Outbox/);
   assert.match(output, /AgentBoatDotMcpBridge.*AtLogOn/);
   assert.match(output, /dot-mcp-autostart\.ps1.*dot-mcp-bridge\.log/);
   assert.match(output, /conhost\.exe --headless .*powershell\.exe.*WindowStyle Hidden.*-File .*dot-mcp-autostart\.ps1/i);
@@ -341,7 +345,8 @@ test('macOS 启动和 launchd 安装卸载离线预演，XML 转义，目录不�
   for (const script of scripts) {
     const args = script.startsWith('uninstall') ? [] : ['--port', '0', '--allowed-peers', 'Mac&A'];
     const r = spawnSync(bash, [script + '.sh', '--dry-run', ...args], {
-      cwd: dir, env: { ...process.env, HOME: dir, EXTERNAL_URL: '', DOT_MCP_LISTEN_HOST: '' },
+      cwd: dir, env: { ...process.env, HOME: dir, EXTERNAL_URL: '', DOT_MCP_LISTEN_HOST: '',
+        DOT_MCP_OUTBOX_DIR: path.join(dir, 'custom-outbox') },
       windowsHide: true, encoding: 'utf8', timeout: 10000,
     });
     assert.equal(r.status, 0, r.stderr);
@@ -349,6 +354,7 @@ test('macOS 启动和 launchd 安装卸载离线预演，XML 转义，目录不�
     if (script.startsWith('install')) {
       assert.match(r.stdout, /alayamac-mini\.taila6e9ad\.ts\.net/);
       assert.match(r.stdout, /Mac&amp;A/);
+      assert.match(r.stdout, /DOT_MCP_OUTBOX_DIR.*custom-outbox/);
       assert.match(r.stdout, /RunAtLoad<\/key><true\/>[\s\S]*KeepAlive<\/key><true\/>[\s\S]*agentboat-dot-mcp.log/);
     }
     if (script.startsWith('uninstall')) assert.match(r.stdout, /launchctl bootout .*com.agentboat.dot-mcp/);
@@ -599,6 +605,148 @@ test('Home Chat 仅把发送后时间前进且内容更新的答复作为实时�
   assert.equal(sent.structuredContent.reply.body, '新答复');
   assert.equal(sent.structuredContent.reply.source, 'homeChat');
   assert.deepEqual(cli.map(([args]) => args[1]), ['chats', 'send', 'chats']);
+});
+
+test('自由回复单图、图文及纯图数组在即时等待和稍后查收时都返回可访问的 Markdown 图链', async t => {
+  let payload;
+  const { invoke, dir, media, auditFile } = setup(t, { orca(args, text, home) {
+    if (args[1] !== 'send') return;
+    assert.match(text, /dot-mcp-outbox\/.*"images":\["文件名"\]/);
+    const { replyTo } = JSON.parse(text.match(/\{.*\}/)[0]);
+    writeFileSync(path.join(home, 'dot-mcp-replies.jsonl'), JSON.stringify({ replyTo, ...payload }));
+  } });
+  await cleanupMedia(media);
+  const picture = path.join(media.outboxDir, 'comic.jpg');
+  writeFileSync(picture, jpg);
+  writeFileSync(path.join(media.outboxDir, '封面.png'), png);
+  const base = await serveRelay(t, (_, res) => res.writeHead(502).end(), media);
+  for (payload of [{ image: 'comic.jpg' }, { text: '请看漫画', image: { file: picture, label: '漫画' } },
+    { images: [{ file: '封面.png', label: '封面' }, 'comic.jpg'] }]) {
+    const sent = await invoke('send_to_workspace_agent', { message: '发图', waitSeconds: 1 });
+    const received = await invoke('read_agent_replies', { target: 'workspace' });
+    assert.equal(sent.structuredContent.status, 'replied');
+    for (const response of [sent, received]) {
+      const { reply, workspace, warnings, voiceSummary } = response.structuredContent;
+      const row = reply ?? workspace.replies[0];
+      assert.equal(row.replyTo, sent.structuredContent.requestId);
+      assert.deepEqual(warnings, []);
+      assert.equal(row.images.length, payload.images?.length ?? 1);
+      assert.equal(row.images[0].label, payload.image?.label ?? payload.images?.[0].label ?? 'comic.jpg');
+      if (payload.text) assert.equal(row.body, payload.text);
+      assert.doesNotMatch(voiceSummary, /https:|sig=/);
+      assert.ok(!JSON.stringify(response).includes('dot-mcp-outbox'));
+      for (const image of row.images) {
+        const url = new URL(image.imageUrl);
+        assert.equal(url.origin, media.origin);
+        assert.match(url.pathname, /^\/media\/[a-f0-9]{32}\.(jpg|png)$/);
+        assert.ok(response.content[0].text.includes('![' + image.label + '](' + image.imageUrl + ')'));
+        const ttl = Date.parse(image.expiresAt) - Date.now();
+        assert.ok(ttl > 890_000 && ttl <= 900_000);
+        const fetched = await fetch(base + url.pathname + url.search);
+        assert.equal(fetched.status, 200);
+        assert.equal(fetched.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal(fetched.headers.get('content-type'), image.mimeType);
+        const data = Buffer.from(await fetched.arrayBuffer());
+        assert.equal(data.length, image.bytes);
+        assert.deepEqual(data, image.mimeType === 'image/png' ? png : jpg);
+        assert.ok(!readFileSync(auditFile, 'utf8').includes(url.searchParams.get('sig')));
+      }
+    }
+  }
+  assert.ok(!readFileSync(auditFile, 'utf8').includes(dir));
+});
+
+test('自由回复拒绝越界、链接、伪装、过期和超限文件，坏图不影响同条文字及有效图', async t => {
+  const { invoke, dir, media, auditFile } = setup(t);
+  const box = media.outboxDir;
+  mkdirSync(box);
+  const outside = path.join(dir, 'private.png');
+  writeFileSync(outside, png);
+  writeFileSync(path.join(box, 'ok.png'), png);
+  writeFileSync(path.join(box, 'fake.png'), 'not an image');
+  writeFileSync(path.join(box, 'huge.png'), Buffer.concat([png], previewLimit + 1));
+  writeFileSync(path.join(box, 'old.png'), png);
+  utimesSync(path.join(box, 'old.png'), 0, 0);
+  symlinkSync(dir, path.join(box, 'junction'), 'junction');
+  linkSync(outside, path.join(box, 'hard.png'));
+  const invalid = ['../private.png', '..\\private.png', outside, path.join(box, 'junction', 'private.png'),
+    'junction/private.png', 'hard.png', 'ok.png\0.jpg', 'fake.png', 'huge.png', 'old.png', 'missing.png'];
+  try {
+    symlinkSync(outside, path.join(box, 'link.png'), 'file');
+    invalid.push('link.png');
+  } catch (e) {
+    // Creating a file symlink can require elevation on Windows. The directory junction is mandatory.
+    if (process.platform !== 'win32' || e.code !== 'EPERM') throw e;
+  }
+  for (const file of invalid) await assert.rejects(publishOutboxImage(file, media));
+  await assert.rejects(publishOutboxImage('private.png', { ...media, outboxDir: path.join(box, 'junction') }));
+  assert.equal(existsSync(media.mediaDir), false);
+  const rows = invalid.map((file, i) => ({ replyTo: String(i), text: '保留原文', images: [file, 'ok.png'] }));
+  writeFileSync(path.join(dir, 'dot-mcp-replies.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+  const response = await invoke('read_agent_replies', { target: 'workspace', limit: 20 });
+  assert.ok(response.structuredContent.warnings.length);
+  assert.equal(response.structuredContent.workspace.replies.length, rows.length);
+  for (const row of response.structuredContent.workspace.replies) {
+    assert.equal(row.body, '保留原文');
+    assert.deepEqual(row.images.map(i => i.label), ['ok.png']);
+  }
+  assert.doesNotMatch(JSON.stringify(response), /private\.png|junction|dot-mcp-outbox|fake\.png/);
+  assert.doesNotMatch(readFileSync(auditFile, 'utf8'), /sig=|private|outbox|https:|保留原文|ok\.png/);
+});
+
+test('只为选中的回复签发图链，每条至多四张，标签不能注入额外链接', async t => {
+  const { invoke, dir, media } = setup(t);
+  mkdirSync(media.outboxDir);
+  writeFileSync(path.join(media.outboxDir, 'comic.png'), png);
+  const rows = [{ replyTo: 'old', image: 'comic.png' }, { replyTo: 'new', images: [
+    { file: 'comic.png', label: '标题](https://private.invalid)\n![坏图' }, ...Array(4).fill('comic.png'),
+  ] }];
+  writeFileSync(path.join(dir, 'dot-mcp-replies.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+  const response = await invoke('read_agent_replies', { target: 'workspace', limit: 1 });
+  const row = response.structuredContent.workspace.replies[0];
+  assert.equal(row.replyTo, 'new');
+  assert.equal(row.images.length, 4);
+  assert.match(response.structuredContent.warnings.join(), /四张/);
+  assert.doesNotMatch(response.content[0].text, /private\.invalid/);
+  assert.equal(readdirSync(media.mediaDir).length, 4);
+});
+
+test('自定义发图目录只清理过期和超量的常规图片，保留无关文件和联接', async t => {
+  const { dir } = fixture(t);
+  const box = path.join(dir, 'custom-outbox');
+  const media = mediaSettings({ DOT_MCP_OUTBOX_DIR: box }, dir);
+  await cleanupMedia(media);
+  assert.equal(media.outboxDir, box);
+  const now = Date.now();
+  for (let i = 0; i < 102; i++) {
+    const file = path.join(box, i + '.JPEG');
+    writeFileSync(file, jpg);
+    utimesSync(file, new Date(now - i * 1000), new Date(now - i * 1000));
+  }
+  for (const [name, data] of [['expired.png', png], ['notes.txt', png], ['unrelated.png', 'keep']]) {
+    const file = path.join(box, name);
+    writeFileSync(file, data);
+    utimesSync(file, 0, 0);
+  }
+  await cleanupMedia(media);
+  assert.equal(readdirSync(box).filter(name => name.endsWith('.JPEG')).length, 100);
+  assert.equal(existsSync(path.join(box, '99.JPEG')), true);
+  assert.equal(existsSync(path.join(box, '100.JPEG')), false);
+  utimesSync(path.join(box, '99.JPEG'), 0, 0);
+  const outside = path.join(dir, 'outside');
+  mkdirSync(outside);
+  writeFileSync(path.join(outside, 'old.png'), png);
+  utimesSync(path.join(outside, 'old.png'), 0, 0);
+  const junction = path.join(box, 'archive.png');
+  symlinkSync(outside, junction, 'junction');
+  await cleanupMedia({ ...media, outboxDir: junction + path.sep });
+  await cleanupMedia(media);
+  assert.equal(lstatSync(junction).isSymbolicLink(), true);
+  assert.equal(existsSync(path.join(box, '99.JPEG')), false);
+  assert.equal(existsSync(path.join(outside, 'old.png')), true);
+  assert.equal(existsSync(path.join(box, 'expired.png')), false);
+  assert.equal(existsSync(path.join(box, 'notes.txt')), true);
+  assert.equal(readFileSync(path.join(box, 'unrelated.png'), 'utf8'), 'keep');
 });
 
 test('initialize 按角色和白名单路由，别名支持名称、ID、数组和环境白名单', async t => {

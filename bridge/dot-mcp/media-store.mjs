@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
-import { chmod, lstat, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { get } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import os from 'node:os';
@@ -13,10 +14,13 @@ const inboundLimit = 15 * 1024 ** 2, lifetime = 15 * 60_000;
 const types = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
 const mediaName = /^[a-f0-9]{32}\.(?:png|jpg|webp|gif)$/;
 const inboxName = /^\d{13}-[a-f0-9-]{36}\.(?:png|jpg|webp|gif)$/;
+const outboxName = /^[^/\\:\x00-\x1f]+\.(?:png|jpe?g|webp|gif)$/i;
+const day = 24 * 60 * 60_000;
 export function mediaSettings(env = process.env, home = root) {
   return {
     mediaDir: env.DOT_MCP_MEDIA_DIR || path.join(home, 'dot-mcp-media'),
     inboxDir: path.join(home, 'dot-mcp-inbox'),
+    outboxDir: env.DOT_MCP_OUTBOX_DIR || path.join(home, 'dot-mcp-outbox'),
     origin: env.DOT_MCP_EXTERNAL_URL, key: env.DOT_MCP_MEDIA_KEY,
   };
 }
@@ -49,7 +53,7 @@ async function prepare(dir) {
   if (process.platform !== 'win32') await chmod(dir, 0o700);
 }
 
-async function prune(dir, pattern, age, count = Infinity) {
+async function prune(dir, pattern, age, count = Infinity, verify) {
   const stat = await lstat(dir).catch(e => { if (e.code !== 'ENOENT') throw e; });
   if (!stat?.isDirectory()) return;
   const names = await readdir(dir);
@@ -57,15 +61,44 @@ async function prune(dir, pattern, age, count = Infinity) {
   for (const name of names.filter(n => pattern.test(n))) {
     const file = path.join(dir, name);
     const stat = await lstat(file).catch(() => null);
-    if (stat?.isFile()) entries.push({ file, time: stat.mtimeMs });
+    if (!stat?.isFile() || stat.isSymbolicLink()) continue;
+    if (verify && !await verify(file, stat)) continue;
+    entries.push({ file, time: stat.mtimeMs });
   }
   entries.sort((a, b) => b.time - a.time);
   for (const [i, entry] of entries.entries())
     if (i >= count || entry.time <= Date.now() - age) await rm(entry.file, { force: true });
 }
 
-export async function cleanupMedia({ mediaDir, inboxDir }) {
-  await Promise.all([prune(mediaDir, mediaName, lifetime), prune(inboxDir, inboxName, 86400_000, 100)]);
+async function readOutboxFile(file, stat, headerOnly = false) {
+  check(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && stat.size > 0);
+  if (!headerOnly) check(stat.size <= previewLimit && stat.mtimeMs > Date.now() - day);
+  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const pinned = await handle.stat();
+    check(pinned.isFile() && pinned.dev === stat.dev && pinned.ino === stat.ino &&
+      pinned.size === stat.size && pinned.mtimeMs === stat.mtimeMs && pinned.nlink === 1);
+    const data = Buffer.alloc(headerOnly ? Math.min(12, pinned.size) : pinned.size);
+    const { bytesRead } = await handle.read(data, 0, data.length, 0);
+    check(bytesRead === data.length);
+    return data;
+  } finally { await handle.close(); }
+}
+
+async function pruneOutbox(outboxDir) {
+  if (!outboxDir) return;
+  // Strip trailing separators before lstat so a directory link is never dereferenced.
+  const dir = path.resolve(outboxDir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await prune(dir, outboxName, day, 100, async (file, stat) => {
+    // A filename alone is never enough to delete an unrelated file.
+    try { return !!extension(await readOutboxFile(file, stat, true)); }
+    catch { return false; }
+  });
+}
+
+export async function cleanupMedia({ mediaDir, inboxDir, outboxDir }) {
+  await Promise.all([prune(mediaDir, mediaName, lifetime), prune(inboxDir, inboxName, day, 100), pruneOutbox(outboxDir)]);
 }
 
 const denied = new BlockList();
@@ -133,7 +166,7 @@ export async function ingestInboundImage({ image, imageBase64, imageMimeType }, 
   const ext = extension(data, image ? image.mime_type : imageMimeType);
   const dir = settings.inboxDir;
   await prepare(dir);
-  await prune(dir, inboxName, 86400_000, 99);
+  await prune(dir, inboxName, day, 99);
   const file = path.resolve(dir, Date.now() + '-' + randomUUID() + '.' + ext);
   await writeFile(file, data, { flag: 'wx', mode: 0o600 });
   return file;
@@ -154,6 +187,25 @@ export async function publishImage(data, { type, name }, { mediaDir, origin, key
   await writeFile(path.join(mediaDir, file), data, { flag: 'wx', mode: 0o600 });
   return { imageUrl: origin + '/media/' + file + '?exp=' + exp + '&sig=' + sig,
     expiresAt: new Date(exp).toISOString(), mimeType: types[ext], bytes: data.length, label: name };
+}
+
+export async function publishOutboxImage(entry, settings = mediaSettings()) {
+  const { file, label } = typeof entry === 'string' ? { file: entry } : entry ?? {};
+  check(typeof file === 'string' && !file.includes('..') && !file.includes('\0'));
+  check(label === undefined || typeof label === 'string');
+  const dir = path.resolve(settings.outboxDir);
+  const name = path.basename(file);
+  // Only direct children. Never resolve a caller-supplied subdirectory, junction or alternate stream.
+  check(outboxName.test(name) && (file === name || (path.isAbsolute(file) && path.normalize(file) === path.join(dir, name))));
+  const folder = await lstat(dir);
+  check(folder.isDirectory() && !folder.isSymbolicLink());
+  const source = path.join(dir, name);
+  const stat = await lstat(source);
+  check(stat.isFile() && !stat.isSymbolicLink());
+  const [actualDir, actualFile] = await Promise.all([realpath(dir), realpath(source)]);
+  check(path.dirname(actualFile) === actualDir);
+  const data = await readOutboxFile(actualFile, stat);
+  return publishImage(data, { name: label?.trim().slice(0, 100) || name }, settings);
 }
 
 export async function serveMedia(req, res, { mediaDir, key }) {

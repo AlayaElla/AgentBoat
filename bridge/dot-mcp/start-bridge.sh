@@ -79,7 +79,7 @@ if ((prepare)); then exit 0; fi
 # Do not put the credential on a command line or inherit other proxy/provider settings.
 for var in $(compgen -e); do
   case "$var" in
-    HOME|PATH|TMPDIR|LANG|USER|ORCA_USER_DATA_PATH|ORCA_CLI_COMMAND|DOT_MCP_CONFIG_FILE|DOT_MCP_ALLOWED_PEERS) ;;
+    HOME|PATH|TMPDIR|LANG|USER|ORCA_USER_DATA_PATH|ORCA_CLI_COMMAND|DOT_MCP_CONFIG_FILE|DOT_MCP_ALLOWED_PEERS|DOT_MCP_OUTBOX_DIR) ;;
     *) export -n "$var" ;;
   esac
 done

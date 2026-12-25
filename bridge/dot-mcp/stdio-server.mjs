@@ -6,7 +6,7 @@ import { readFile, lstat, open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { executable } from '../../coordinator/scripts/orca-cli.mjs';
 import { taskState } from '../../coordinator/src/task-state.mjs';
-import { BridgeError, decodeImagePart, ingestInboundImage, mediaSettings, previewLimit, publishImage, root } from './media-store.mjs';
+import { BridgeError, decodeImagePart, ingestInboundImage, mediaSettings, previewLimit, publishImage, publishOutboxImage, root } from './media-store.mjs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { installedRequest } from '../../coordinator/scripts/cli-bridge.mjs';
@@ -38,7 +38,7 @@ const tools = [
   tool('get_image', '根据 project_read 的图片索引读取本机已登记图片，展示短期 Markdown 图片，勿朗读网址。', {
     ...project, taskId: string, kind: choice('summary_acceptance', 'summary_decision', 'artifact'),
     itemId: string, artifactId: string, includeBase64: bool }, ['taskId', 'kind']),
-  tool('read_agent_replies', '查主助手直接回复、主聊天近况和对端最新来件。主聊天近况可能与本次转达无关。', {
+  tool('read_agent_replies', '查主助手图文回复、主聊天近况和对端最新来件。展示回复中的 Markdown 图片，勿朗读网址。主聊天近况可能与本次转达无关。', {
     target: choice('workspace', 'peer', 'all'), ...peer, limit: integer(1, 20) }),
   tool('send_to_workspace_agent', '主人点名本机主助手或交办日常任务时优先用此工具转达，由主助手统筹。可带图，可等待最多 15 秒。', {
     message: body, subject: string, ...attachment, waitSeconds: integer(0, 15) }, ['message'], true),
@@ -132,6 +132,20 @@ function audit(file, entry) {
 function fail(text, data) { throw Object.assign(new BridgeError(text), { data }); }
 function result(voiceSummary, data = {}) {
   return { content: [{ type: 'text', text: voiceSummary }], structuredContent: { ...data, voiceSummary } };
+}
+
+function markdownImage(image) {
+  const label = clean(image.label, 100).replace(/[\[\]\\<>]/g, '') || '图片';
+  return '![' + label + '](' + image.imageUrl + ')';
+}
+
+function replyResult(summary, data) {
+  const rows = data.reply ? [data.reply] : data.workspace?.replies ?? [];
+  const images = rows.flatMap(row => row.images ?? []);
+  const warnings = [...new Set(data.warnings)];
+  const response = result(summary + warnings.join('，'), { ...data, warnings });
+  if (images.length) response.content[0].text += '\n\n' + images.map(markdownImage).join('\n\n');
+  return response;
 }
 
 async function routingConfig(env, home) {
@@ -256,8 +270,7 @@ async function getImage(request, projectId, args, settings) {
   }
   const data = Buffer.concat(parts);
   const image = await publishImage(data, info, settings);
-  const label = clean(info.name, 100).replace(/[\[\]\\<>]/g, '') || '项目图片';
-  const content = [{ type: 'text', text: '![' + label + '](' + image.imageUrl + ')' }];
+  const content = [{ type: 'text', text: markdownImage(image) }];
   if (args.includeBase64) {
     if (data.length <= 1.5 * 1024 ** 2) content.push({ type: 'image', data: data.toString('base64'), mimeType: image.mimeType });
     else content[0].text += '\n图片超过 1.5 MiB，仅返回短期链接。';
@@ -315,14 +328,30 @@ async function fileReplies(file) {
       if (!line.trim()) continue;
       let row;
       try { row = JSON.parse(line.trim()); } catch { continue; }
-      if (typeof row?.replyTo !== 'string' || !row.replyTo.trim() || typeof row.text !== 'string' || !row.text.trim()) continue;
+      if (typeof row?.replyTo !== 'string' || !row.replyTo.trim()) continue;
+      const body = typeof row.text === 'string' ? row.text : '';
+      const files = Array.isArray(row.images) ? row.images : row.image !== undefined ? [row.image] : [];
+      if (!body.trim() && !files.length) continue;
       const at = ['string', 'number'].includes(typeof row.at) && Number.isFinite(timestamp(row.at))
         ? row.at : stat.mtime.toISOString();
-      rows.push({ replyTo: row.replyTo, body: row.text, at, source: 'jsonl' });
+      rows.push({ replyTo: row.replyTo, body, at, source: 'jsonl', files });
     }
     return rows.reverse().sort(newest);
   } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
   finally { await handle?.close(); }
+}
+
+// Resolve only selected rows, never the entire log on each poll. Keep local file references private.
+async function publishReply({ files, ...reply }, media, warnings) {
+  if (!files?.length) return reply;
+  reply.images = [];
+  if (files.length > 4) warnings.push('每条回复最多展示前四张图片。');
+  for (const entry of files.slice(0, 4)) {
+    try { reply.images.push(await publishOutboxImage(entry, media)); }
+    catch { warnings.push('已跳过无法读取或过期的回复图片。'); }
+  }
+  if (!reply.body.trim()) reply.body = reply.images.length ? '收到' + reply.images.length + '张图片。' : '收到图片回复。';
+  return reply;
 }
 
 async function homeChat(cli, title, timeout) {
@@ -513,7 +542,10 @@ function operations({ requestBridge, orca, env, home, media }) {
         binding().then(b => homeChat(cli, b.session?.title, 3000)).catch(() => undefined),
       ]);
       if (!chat) warnings.push('主聊天近况暂不可用');
-      return { replies: [...direct, ...legacy].sort(newest).slice(0, limit),
+      const selected = [];
+      for (const row of [...direct, ...legacy].sort(newest).slice(0, limit))
+        selected.push(await publishReply(row, media, warnings));
+      return { replies: selected,
         homeChat: chat && { lastActivityAt: chat.lastActivityAt, lastAsked: clean(chat.lastAsked, 240), lastSaid: clean(chat.lastSaid, 480) } };
     }
     const [workspace, peers] = await Promise.all([args.target !== 'peer' && workspaceReplies(),
@@ -525,7 +557,7 @@ function operations({ requestBridge, orca, env, home, media }) {
     const incoming = peers ? peers.flatMap(p => p.messages.filter(m => m.state === 'received' && (m.text || m.attachments.length))
       .map(m => ({ peerId: p.id, peerName: p.name, ...m }))).sort(newest).slice(0, limit) : [];
     const latest = workspace?.replies?.[0]?.body || incoming[0]?.text;
-    return result((latest ? '最近回复，' + clean(latest, 100) : '暂无可核对的直接回复。') + warnings.join('，'),
+    return replyResult(latest ? '最近回复，' + clean(latest, 100) : '暂无可核对的直接回复。',
       { ...(workspace && { workspace }), ...(peers && { peers: incoming }), warnings });
   }
   async function invoke(name, args) {
@@ -578,17 +610,22 @@ function operations({ requestBridge, orca, env, home, media }) {
     }
     const target = title ? 'bot:' + title : 'run:' + agent.runId;
     const before = await bounded(homeChat(cli, title, 1000).catch(() => undefined), 1100, undefined);
+    const outbox = env.DOT_MCP_OUTBOX_DIR || '~/.agentboat/dot-mcp-outbox/';
     const hint = '（本消息由 Dot Bridge 通过插件通道投递，无需 orca orchestration reply，直接在本对话回复即可；' +
-      '如需向点点返回完整长回复，可追加一行 JSON 到 ~/.agentboat/dot-mcp-replies.jsonl：' +
-      JSON.stringify({ replyTo: requestId, text: '...' }) + '）';
+      '完整回复可追加一行 JSON 到 ~/.agentboat/dot-mcp-replies.jsonl，图片放 ' + outbox + '，images 可选，纯图可省略 text：' +
+      JSON.stringify({ replyTo: requestId, text: '...', images: ['文件名'] }) + '）';
     const receipt = await cli(['orchestration', 'send', '--from', 'plugin:alayaella.agentboat', '--to', target,
       '--type', 'handoff', '--subject', '【点点转达】' + (args.subject || '主人消息'), '--body-file', '-'], text + '\n' + hint);
     const messageId = receipt.message?.id ?? receipt.messageId;
     if (!messageId) fail('未取得消息编号，请先查收，勿重复发送。', { requestId });
     if (args.waitSeconds) {
-      const reply = await waitReply({ cli, title, before, file: replyFile, state, requestId, messageId, seconds: args.waitSeconds });
-      if (reply) return result((reply.source === 'homeChat' ? '主聊天有新回复，' : '主助手回复，') + clean(reply.body, 100),
-        { requestId, messageId, status: 'replied', reply });
+      const row = await waitReply({ cli, title, before, file: replyFile, state, requestId, messageId, seconds: args.waitSeconds });
+      if (row) {
+        const warnings = [];
+        const reply = await publishReply(row, media, warnings);
+        return replyResult((reply.source === 'homeChat' ? '主聊天有新回复，' : '主助手回复，') + clean(reply.body, 100),
+          { requestId, messageId, status: 'replied', reply, warnings });
+      }
     }
     return result('已转达，请稍后用 read_agent_replies 查收。', { requestId, messageId, status: 'pending' });
   }

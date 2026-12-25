@@ -123,9 +123,23 @@ bash uninstall-autostart-macos.sh
 
 **反馈**　先查当前任务和事项，传入 `taskId`、`itemId`、`kind` 和主人原话。决定用 `answer`，验收用 `result: "passed"` 或 `"changes_requested"` 并在 `note` 说明修改，受阻项编号用任务编号并填 `note`。丢弃用 `result: "discarded"`。建议传看到的 `itemRevision`，省略时按当前待处理版本补齐。遇到原 Orca 业务决定要求用户消息来源，改用 `send_to_workspace_agent` 让小二核对真实来源和版本，不伪造来源。
 
+### 自由对话中给点点回图
+
+本机主助手可直接回复漫画或截图。先把图片**复制**到本机 `~/.agentboat/dot-mcp-outbox/`，使用唯一文件名，再向 `~/.agentboat/dot-mcp-replies.jsonl` 追加一行 UTF-8 JSON。以下两种写法任选其一，把 `replyTo` 换成转达正文末尾的实际请求编号。
+
+```jsonl
+{"replyTo":"本次请求编号","image":"comic.jpg"}
+{"replyTo":"本次请求编号","text":"漫画和分镜都在这里。","images":[{"file":"comic.jpg","label":"漫画"},"storyboard.png"]}
+```
+
+- 单张用 `image`，多张用 `images`，每条最多四张。单张和数组里的每项都可用文件名或 `{"file":"comic.jpg","label":"漫画"}`。可以只发图，省略 `text`。
+- `send_to_workspace_agent` 等到匹配回复时在 `reply.images` 返回图链。超时后用 `read_agent_replies` 查 `workspace.replies[].images`。点点可直接展示正文中的 Markdown 图片。每次读取选中的回复都会重新签发 15 分钟有效的同域 HTTPS 链接。图片缺失、过期或无效时跳过并返回 `warnings`，保留文字和其他有效图。
+- 只接受发图目录直属文件名或该目录中的绝对路径。拒绝子目录、路径穿越、符号链接、目录联接和硬链接。仅支持 PNG、JPEG、WebP、GIF，校验文件头，单张最多 10 MiB。图链持有人在有效期内可以读取图片。
+- 服务启动时准备发图目录，运行期间按修改时间清理，最多保留最新 100 张，最长 24 小时。不要在此目录保留唯一原件，也不要复用文件名，以免旧回复再次读取时发出新图片。可在启动或安装自启前设置 `DOT_MCP_OUTBOX_DIR` 指向专用临时目录的绝对路径，切勿指向相册或项目目录。
+
 ## 图片和数据边界
 
-- **发给 Dot**　仅从 `project.summaryImagePreview` 和 `project.artifactPreview` 读取本机登记图片。先取得 `name/type/size/key`，再带键按字节偏移拉取 Base64 分片。仅允许 PNG、JPEG、WebP、GIF，校验文件头，单张最多 10 MiB。结果包含 Markdown 图片和 `imageUrl`、`expiresAt`、`mimeType`、`bytes`、`label`。显式 `includeBase64: true` 时，最多 1.5 MiB 的图另附 MCP 图片块。
+- **项目图片**　`get_image` 仅从 `project.summaryImagePreview` 和 `project.artifactPreview` 读取本机登记图片。先取得 `name/type/size/key`，再带键按字节偏移拉取 Base64 分片。仅允许 PNG、JPEG、WebP、GIF，校验文件头，单张最多 10 MiB。结果包含 Markdown 图片和 `imageUrl`、`expiresAt`、`mimeType`、`bytes`、`label`。显式 `includeBase64: true` 时，最多 1.5 MiB 的图另附 MCP 图片块。
 - **短期链接**　图片存入 `~/.agentboat/dot-mcp-media`，使用同域 HTTPS 和 HMAC-SHA256 签名。持有链接即可读图，15 分钟失效，重启后旧签名也失效。浏览器可私有缓存 300 秒。过期不删除已保存的副本。
 - **从 Dot 转达**　三项发送工具按 [OpenAI 文件参数说明](https://developers.openai.com/plugins/reference) 声明 `_meta["openai/fileParams"] = ["image"]`。客户端提供 `image.download_url` 和可选文件信息，或提供纯 `imageBase64` 与可选 `imageMimeType`、`imageFileName`，每次一张，不能混用。只接受 HTTPS，逐跳检查全部 DNS 地址并固定连接地址，最多重定向三次。限制 15 MiB，校验相同四种图片文件头。原文件名不参与落盘。
 - **收件目录**　`~/.agentboat/dot-mcp-inbox` 使用时间戳和随机 UUID，保留最多 100 张、最长 24 小时。主助手和本机项目收到本地路径，对端收到原生文件传输。服务运行期间定时清理，停机期间积压文件下次启动清理。POSIX 目录和文件使用 0700 和 0600，Windows 依赖用户目录 ACL。

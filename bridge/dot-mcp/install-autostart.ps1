@@ -20,7 +20,7 @@ if ($PSBoundParameters.ContainsKey('AllowedPeers') -or $null -ne $env:DOT_MCP_AL
 $values = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject @{
     Script = $script; Options = $opts; Log = $log; Profile = $env:USERPROFILE
     NodeDir = Split-Path -Parent (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
-    OrcaData = $env:ORCA_USER_DATA_PATH; Config = $env:DOT_MCP_CONFIG_FILE
+    OrcaData = $env:ORCA_USER_DATA_PATH; Config = $env:DOT_MCP_CONFIG_FILE; Outbox = $env:DOT_MCP_OUTBOX_DIR
 })))
 $command = @'
 $config = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('CONFIG_DATA')) | ConvertFrom-Json
@@ -29,6 +29,7 @@ $env:USERPROFILE = $config.Profile
 $env:PATH = $config.NodeDir + ';' + $env:PATH
 if ($config.OrcaData) { $env:ORCA_USER_DATA_PATH = $config.OrcaData }
 if ($config.Config) { $env:DOT_MCP_CONFIG_FILE = $config.Config }
+if ($config.Outbox) { $env:DOT_MCP_OUTBOX_DIR = $config.Outbox }
 $opts = @{}
 foreach ($prop in $config.Options.psobject.Properties) { $opts[$prop.Name] = $prop.Value }
 $log = $config.Log
