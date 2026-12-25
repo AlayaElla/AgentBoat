@@ -1,4 +1,6 @@
 import { createHmac } from 'node:crypto';
+import dns from 'node:dns';
+import https from 'node:https';
 import { Readable } from 'node:stream';
 import { request as httpRequest } from 'node:http';
 import { linkSync, lstatSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
@@ -82,6 +84,13 @@ test('真实 stdio 帧协商版本，通知静默，ping 和九项工具清单',
   for (const [i, tool] of tools.entries()) {
     assert.deepEqual(tool.annotations, { readOnlyHint: i < 5, destructiveHint: false, idempotentHint: i < 5, openWorldHint: false });
     assert.deepEqual(tool._meta, i >= 5 && i < 8 ? { 'openai/fileParams': ['image'] } : undefined);
+    if (tool._meta) {
+      const fields = tool.inputSchema.properties;
+      assert.match(fields.image.description, /download_url.*无需.*imageBase64/);
+      assert.match(fields.imageBase64.description, /纯 Base64.*不可与 image 同时传/);
+      assert.match(fields.imageMimeType.description, /可选.*imageBase64/);
+      assert.match(fields.imageFileName.description, /不参与落盘路径.*imageBase64/);
+    }
     assert.equal(tool.inputSchema.additionalProperties, false);
   }
   assert.deepEqual(tools[0].annotations, {
@@ -916,25 +925,162 @@ test('MCP 图片块必须显式打开且最多 1.5 MiB，超大或断片预览�
 });
 
 
-const hydrated = { image: { download_url: 'https://files.invalid/tmp?sig=private-signature', file_name: '../disk.exe' } };
+const upload = host => ({ image: { download_url: 'https://' + host + '/tmp?sig=private-signature', file_name: '../disk.exe' } });
+const hydrated = upload('files.example.com');
+const cdn = upload('files.oaiusercontent.com');
 const publicIP = { family: 4, address: '8.8.8.8' };
+const fakeIP = { family: 4, address: '198.18.0.154' };
 function httpImage(data, statusCode = 200, headers = {}) {
   return Object.assign(Readable.from([data]), { statusCode, headers });
 }
+
+test('三项工具接收公网水合、Fake-IP 水合和 Base64，投递编号与回执一致，审计不含图片信息', async t => {
+  const { invoke, cli, calls, media, auditFile } = setup(t);
+  const downloads = [];
+  media.detectFakeIp = () => true;
+  media.resolve = async host => [host === 'files.example.com' ? publicIP : fakeIP];
+  media.request = async (url, pinned) => {
+    downloads.push([url.hostname, pinned]);
+    return httpImage(png);
+  };
+  const info = { imageFileName: '../private-name.jpg', imageMimeType: 'image/png' };
+  const workspace = await invoke('send_to_workspace_agent', { message: '看图', ...cdn, ...info });
+  const text = cli.at(-1)[1];
+  assert.equal(JSON.parse(text.match(/\{.*\}/)[0]).replyTo, workspace.structuredContent.requestId);
+  assert.deepEqual(readFileSync(text.split('\n')[1].split('：')[1]), png);
+  const project = await invoke('send_to_project', { projectId: 'p1', message: '看图', ...hydrated });
+  assert.equal(calls.at(-1)[1].requestId, project.structuredContent.requestId);
+  assert.deepEqual(readFileSync(calls.at(-1)[1].text.split('：').at(-1)), png);
+  const peer = await invoke('send_to_peer', { peerId: 'mac', imageBase64, ...info });
+  assert.equal(calls.at(-1)[1].requestId, peer.structuredContent.requestId);
+  assert.deepEqual(readFileSync(calls.at(-1)[1].files[0]), png);
+  const ids = [workspace, project, peer].map(r => r.structuredContent.requestId);
+  assert.equal(new Set(ids).size, 3);
+  for (const id of ids) assert.match(id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(downloads, [['files.oaiusercontent.com', fakeIP], ['files.example.com', publicIP]]);
+  assert.equal(readdirSync(media.inboxDir).length, 3);
+  for (const name of readdirSync(media.inboxDir)) assert.match(name, /^\d{13}-[0-9a-f-]{36}\.png$/);
+  const log = readFileSync(auditFile, 'utf8');
+  assert.doesNotMatch(log, /https:|sig=|private-|oaiusercontent|example\.com|disk\.exe/);
+  assert.ok(!log.includes(imageBase64));
+});
+
+test('传图参数错误给出可操作提示，下载前拦下冲突，缺失内层 MIME 时仍按外层校验文件头', async t => {
+  const { invoke, media, cli, calls, auditFile } = setup(t);
+  let lookups = 0;
+  media.resolve = async () => { lookups++; return [publicIP]; };
+  media.request = async () => httpImage(png);
+  const send = args => invoke('send_to_workspace_agent', { message: '看图', ...args });
+  const image = { ...cdn.image, mime_type: 'image/png' };
+  for (const [args, expected] of [
+    [{ image, imageBase64 }, '请只传 image 或 imageBase64 之一，不要同时提供两种图片来源。'],
+    [{ image, imageMimeType: 'image/jpeg' }, 'image.mime_type 与 imageMimeType 不一致。'],
+    [{ imageFileName: 'a.png' }, '缺少图片内容，请提供 image 或 imageBase64。'],
+    [{ imageMimeType: 'image/png' }, '缺少图片内容，请提供 image 或 imageBase64。'],
+  ]) {
+    const error = await send(args);
+    assert.equal(error.isError, true);
+    assert.equal(error.content[0].text, expected);
+  }
+  const raw = await send({ image: '/mnt/data/test.jpg' });
+  assert.equal(raw.code, -32602);
+  assert.match(raw.message, /自动水合.*download_url.*不直接读取本地路径.*imageBase64 与 imageMimeType/);
+  assert.equal(lookups, 0);
+  assert.deepEqual(calls, []);
+  const mismatch = await send({ ...cdn, imageMimeType: 'image/jpeg' });
+  assert.equal(mismatch.isError, true);
+  assert.equal(lookups, 1);
+  assert.deepEqual(cli, []);
+  assert.equal(existsSync(media.inboxDir), false);
+  media.resolve = async () => [fakeIP];
+  media.detectFakeIp = () => false;
+  const unavailable = await send(cdn);
+  assert.equal(unavailable.isError, true);
+  assert.match(unavailable.content[0].text, /未检测到.*Fake-IP.*imageBase64/);
+  assert.doesNotMatch(JSON.stringify(unavailable), /https:|sig=|private-|oaiusercontent/);
+  media.detectFakeIp = () => true;
+  assert.equal((await send({ image, imageMimeType: 'IMAGE/PNG' })).structuredContent.status, 'pending');
+  const log = readFileSync(auditFile, 'utf8');
+  assert.doesNotMatch(log, /mnt|test\.jpg|https:|sig=|private-|oaiusercontent/);
+  assert.ok(!log.includes(imageBase64));
+});
+
+test('Fake-IP 只接受指定附件 CDN，环境关闭时拒绝，每一跳重查域名和环境', async t => {
+  const { media } = setup(t);
+  let downloads = 0;
+  media.resolve = async () => [{ family: 4, address: '198.18.0.50' }];
+  media.request = async () => { downloads++; return httpImage(png); };
+  media.detectFakeIp = () => false;
+  await assert.rejects(ingestInboundImage(cdn, media), /未检测到.*Fake-IP.*imageBase64/);
+  media.detectFakeIp = () => true;
+  for (const host of ['evil.com', 'attacker.blob.core.windows.net', 'oaidalleapiprod.evil.blob.core.windows.net',
+    'eviloaiusercontent.com', 'files.oaiusercontent.com.evil.com', 'other.openai.com', 'other.files.openai.com'])
+    await assert.rejects(ingestInboundImage(upload(host), media), /受信任.*CDN.*imageBase64/);
+  for (const host of ['198.18.0.1', '8.8.8.8', '[::1]', '[::ffff:198.18.0.1]', 'nas', 'nas.local', 'nas.lan',
+    'nas.internal', 'nas.arpa', 'nas.ts.net', 'nas.invalid', '-bad.oaiusercontent.com', 'bad..oaiusercontent.com'])
+    await assert.rejects(ingestInboundImage(upload(host), media), /公网图片域名/);
+  assert.equal(downloads, 0);
+  for (const host of ['oaiusercontent.com', 'files.oaiusercontent.com', 'a.b.oaiusercontent.com',
+    'files.openai.com', 'cdn.openai.com', 'oaidalleapiprodscus.blob.core.windows.net'])
+    assert.deepEqual(readFileSync(await ingestInboundImage(upload(host), media)), png);
+  for (const [location, error] of [['https://127.0.0.1/', /公网图片域名/], ['https://evil.com/', /受信任/],
+    ['https://cdn.openai.com/', /未检测到/]]) {
+    let hops = 0;
+    media.detectFakeIp = () => location !== 'https://cdn.openai.com/' || hops === 0;
+    media.request = async () => { hops++; return httpImage(png, 302, { location }); };
+    await assert.rejects(ingestInboundImage(cdn, media), error);
+    assert.equal(hops, 1);
+  }
+});
+
+test('本机 DNS 或非内部网卡可识别 Fake-IP，HTTPS 保留原域名校验证书并固定已核验地址', async t => {
+  const { media } = setup(t);
+  let servers = ['192.168.50.1'], internal = true;
+  t.mock.method(dns, 'getServers', () => servers);
+  t.mock.method(os, 'networkInterfaces', () => ({ tun: [{ internal, family: 'IPv4', address: '198.19.0.1' }] }));
+  const get = t.mock.method(https, 'get', (url, options, respond) => {
+    const response = httpImage(png);
+    respond(response);
+    return response;
+  });
+  media.resolve = async () => [fakeIP, publicIP];
+  await assert.rejects(ingestInboundImage(cdn, media), /未检测到/);
+  assert.equal(get.mock.callCount(), 0);
+  servers = ['198.18.0.2'];
+  await ingestInboundImage(cdn, media);
+  servers = [];
+  internal = false;
+  await ingestInboundImage(cdn, media);
+  assert.equal(get.mock.callCount(), 2);
+  for (const { arguments: [url, options] } of get.mock.calls) {
+    assert.equal(url.hostname, 'files.oaiusercontent.com');
+    assert.equal(options.servername, url.hostname);
+    assert.equal(options.rejectUnauthorized, true);
+    assert.equal(options.agent, false);
+    assert.equal(options.autoSelectFamily, false);
+    assert.deepEqual(await new Promise(resolve => options.lookup(url.hostname, {}, (...args) => resolve(args))),
+      [null, fakeIP.address, 4]);
+  }
+});
+
 test('水合地址仅接受 HTTPS，全地址检查和逐跳复核，拒绝私网、混合解析与超跳', async t => {
   const { media } = setup(t);
   let downloads = 0;
   const request = async () => { downloads++; return httpImage(png); };
   for (const address of ['127.2.3.4', '10.0.0.1', '172.31.255.255', '192.168.0.1', '100.64.0.1', '100.127.1.1', '169.254.1.1',
-    '0.0.0.0', '::1', '::', 'fe80::1', 'febf::1', 'fc00::1', 'fd00::1', '::ffff:8.8.8.8', '::ffff:7f00:1']) {
-    const resolve = async () => [publicIP, { family: address.includes(':') ? 6 : 4, address }];
-    await assert.rejects(ingestInboundImage(hydrated, { ...media, resolve, request }), /公网/);
+    '0.0.0.0', '0.1.2.3', '192.0.0.1', '224.0.0.1', '255.255.255.255', '::1', '::', 'fe80::1', 'febf::1',
+    'fc00::1', 'fd00::1', '::ffff:8.8.8.8', '::ffff:7f00:1', '::ffff:198.18.0.154']) {
+    const denied = { family: address.includes(':') ? 6 : 4, address };
+    for (const addresses of [[denied], [publicIP, denied], [fakeIP, denied]]) {
+      const resolve = async () => addresses;
+      await assert.rejects(ingestInboundImage(cdn, { ...media, resolve, request, detectFakeIp: () => true }), /私网/);
+    }
   }
   for (const url of ['http://example.invalid', 'file:///tmp/x', 'https://user:password@files.invalid'])
     await assert.rejects(ingestInboundImage({ image: { download_url: url } }, { ...media, request }), /HTTPS/);
   assert.equal(downloads, 0);
-  const resolve = async host => [host === 'files.invalid' ? publicIP : { address: '::1', family: 6 }];
-  for (const location of ['http://files.invalid', 'https://private.invalid', '/redirect']) {
+  const resolve = async host => [host === 'files.example.com' ? publicIP : { address: '::1', family: 6 }];
+  for (const location of ['http://files.example.com', 'https://private.example.com', '/redirect']) {
     let n = 0;
     await assert.rejects(ingestInboundImage(hydrated, { ...media, resolve, request: async () => {
       n++; return httpImage(png, 302, { location });
@@ -947,7 +1093,7 @@ test('水合地址仅接受 HTTPS，全地址检查和逐跳复核，拒绝私�
 test('下载 PNG/JPEG 和 Base64 使用魔数与随机文件名，拦截伪装和超限内容', async t => {
   const { media } = setup(t);
   const resolve = async (host, options) => {
-    assert.equal(host, 'files.invalid');
+    assert.equal(host, 'files.example.com');
     assert.deepEqual(options, { all: true });
     return [publicIP];
   };
@@ -962,7 +1108,9 @@ test('下载 PNG/JPEG 和 Base64 使用魔数与随机文件名，拦截伪装�
     assert.deepEqual(readFileSync(file), data);
   }
   assert.deepEqual(readFileSync(await ingestInboundImage({ imageBase64 }, media)), png);
-  for (const data of [Buffer.from('<svg>'), Buffer.alloc(15 * 1024 ** 2 + 1)]) {
+  const oversized = Buffer.alloc(15 * 1024 ** 2 + 1);
+  png.copy(oversized);
+  for (const data of [Buffer.from('<svg>'), oversized]) {
     await assert.rejects(download(data));
     await assert.rejects(ingestInboundImage({ imageBase64: data.toString('base64') }, media));
   }

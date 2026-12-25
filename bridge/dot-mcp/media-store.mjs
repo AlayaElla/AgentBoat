@@ -1,8 +1,9 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import dns from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { get } from 'node:https';
+import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -104,35 +105,69 @@ export async function cleanupMedia({ mediaDir, inboxDir, outboxDir }) {
 const denied = new BlockList();
 for (const [ip, bits] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
   ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['192.0.0.0', 24],
-  ['198.18.0.0', 15], ['224.0.0.0', 3]]) denied.addSubnet(ip, bits);
+  ['224.0.0.0', 3]]) denied.addSubnet(ip, bits);
 const publicV6 = new BlockList();
 publicV6.addSubnet('2000::', 3, 'ipv6'); // excludes ULA, mapped IPv4, link-local, NAT64 and loopback
 denied.addSubnet('2002::', 16, 'ipv6');
 denied.addSubnet('2001::', 32, 'ipv6');
-function publicAddress({ address, family }) {
-  return isIP(address) === family && (family === 4 ? !denied.check(address) :
-    family === 6 && publicV6.check(address, 'ipv6') && !denied.check(address, 'ipv6'));
+const fakeRange = new BlockList();
+fakeRange.addSubnet('198.18.0.0', 15);
+const fakeIPv4 = address => isIP(address) === 4 && fakeRange.check(address);
+
+function localFakeIp() {
+  return dns.getServers().some(server => fakeIPv4(server.replace(/:\d+$/, ''))) ||
+    Object.values(os.networkInterfaces()).some(entries => entries?.some(ip => ip.internal === false && fakeIPv4(ip.address)));
+}
+
+function trustedCdn(host) {
+  return host === 'oaiusercontent.com' || host.endsWith('.oaiusercontent.com') ||
+    host === 'files.openai.com' || host === 'cdn.openai.com' ||
+    /^oaidalleapiprod[a-z0-9]*\.blob\.core\.windows\.net$/.test(host);
+}
+
+async function checkAddresses(host, addresses, detectFakeIp) {
+  let fake = false;
+  const error = '图片地址须解析至公网，不能包含私网、回环或未授权的保留地址。请重新附图。';
+  check(addresses.length, error);
+  for (const { address, family } of addresses) {
+    check(isIP(address) === family, error);
+    if (family === 4) {
+      check(!denied.check(address), error);
+      if (fakeRange.check(address)) fake = true;
+    } else {
+      check(family === 6 && publicV6.check(address, 'ipv6') && !denied.check(address, 'ipv6'), error);
+    }
+  }
+  if (fake) {
+    check(trustedCdn(host), 'Fake-IP 仅允许受信任的 OpenAI 附件 CDN。若客户端支持，请改传 imageBase64。');
+    check(await detectFakeIp() === true, '未检测到本机 Fake-IP TUN，请检查代理设置。若客户端支持，请改传 imageBase64。');
+  }
 }
 
 function pinnedGet(url, address, signal) {
   // Keep the original hostname for TLS and Host, bind this connection to the verified IP.
   return new Promise((resolve, reject) => {
-    get(url, { agent: false, signal, autoSelectFamily: false, family: address.family,
+    https.get(url, { agent: false, signal, autoSelectFamily: false, family: address.family,
+      rejectUnauthorized: true, servername: url.hostname,
       lookup: (_name, _opts, done) => done(null, address.address, address.family),
     }, resolve).once('error', reject);
   });
 }
 
-async function download(input, { resolve = lookup, request = pinnedGet }) {
+async function download(input, { resolve = lookup, request = pinnedGet, detectFakeIp = localFakeIp }) {
   const signal = AbortSignal.timeout(20_000);
   let url = new URL(input);
   for (let hop = 0; hop <= 3; hop++) {
     check(url.protocol === 'https:' && !url.username && !url.password, '仅接受无凭据的 HTTPS 图片地址。');
     const host = url.hostname.replace(/^\[|\]$/g, '');
+    check(!isIP(host) && host.length <= 253 && host.includes('.') &&
+      host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
+      !/(?:^|\.)(?:local|lan|internal|arpa|ts\.net|invalid)$/.test(host),
+      '请使用有效的公网图片域名，不接受 IP 地址或内部域名。');
     signal.throwIfAborted();
     const addresses = await Promise.race([resolve(host, { all: true }),
       new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))]);
-    check(addresses.length && addresses.every(publicAddress), '图片地址必须全部解析至公网。');
+    await checkAddresses(host, addresses, detectFakeIp);
     const res = await request(url, addresses[0], signal);
     try {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
@@ -154,8 +189,18 @@ async function download(input, { resolve = lookup, request = pinnedGet }) {
   throw new BridgeError('图片重定向过多。');
 }
 
-export async function ingestInboundImage({ image, imageBase64, imageMimeType }, settings = mediaSettings()) {
-  check((image !== undefined) !== (imageBase64 !== undefined), '请只提供一种图片来源。');
+export function validateAttachment({ image, imageBase64, imageMimeType, imageFileName }) {
+  check(image === undefined || imageBase64 === undefined, '请只传 image 或 imageBase64 之一，不要同时提供两种图片来源。');
+  const hasImage = image !== undefined || imageBase64 !== undefined;
+  check(hasImage || (imageMimeType === undefined && imageFileName === undefined), '缺少图片内容，请提供 image 或 imageBase64。');
+  check(!image?.mime_type || !imageMimeType || image.mime_type.toLowerCase() === imageMimeType.toLowerCase(),
+    'image.mime_type 与 imageMimeType 不一致。');
+  return hasImage;
+}
+
+export async function ingestInboundImage(args, settings = mediaSettings()) {
+  check(validateAttachment(args), '缺少图片内容，请提供 image 或 imageBase64。');
+  const { image, imageBase64, imageMimeType } = args;
   let data;
   try {
     data = image ? await download(image.download_url, settings) : decodeImagePart(imageBase64, inboundLimit);
@@ -163,7 +208,7 @@ export async function ingestInboundImage({ image, imageBase64, imageMimeType }, 
     if (e instanceof BridgeError) throw e;
     throw new BridgeError('图片下载失败，请检查 HTTPS 地址或重新附图。');
   }
-  const ext = extension(data, image ? image.mime_type : imageMimeType);
+  const ext = extension(data, image?.mime_type ?? imageMimeType);
   const dir = settings.inboxDir;
   await prepare(dir);
   await prune(dir, inboxName, day, 99);

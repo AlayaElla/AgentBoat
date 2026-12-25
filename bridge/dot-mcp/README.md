@@ -141,7 +141,13 @@ bash uninstall-autostart-macos.sh
 
 - **项目图片**　`get_image` 仅从 `project.summaryImagePreview` 和 `project.artifactPreview` 读取本机登记图片。先取得 `name/type/size/key`，再带键按字节偏移拉取 Base64 分片。仅允许 PNG、JPEG、WebP、GIF，校验文件头，单张最多 10 MiB。结果包含 Markdown 图片和 `imageUrl`、`expiresAt`、`mimeType`、`bytes`、`label`。显式 `includeBase64: true` 时，最多 1.5 MiB 的图另附 MCP 图片块。
 - **短期链接**　图片存入 `~/.agentboat/dot-mcp-media`，使用同域 HTTPS 和 HMAC-SHA256 签名。持有链接即可读图，15 分钟失效，重启后旧签名也失效。浏览器可私有缓存 300 秒。过期不删除已保存的副本。
-- **从 Dot 转达**　三项发送工具按 [OpenAI 文件参数说明](https://developers.openai.com/plugins/reference) 声明 `_meta["openai/fileParams"] = ["image"]`。客户端提供 `image.download_url` 和可选文件信息，或提供纯 `imageBase64` 与可选 `imageMimeType`、`imageFileName`，每次一张，不能混用。只接受 HTTPS，逐跳检查全部 DNS 地址并固定连接地址，最多重定向三次。限制 15 MiB，校验相同四种图片文件头。原文件名不参与落盘。
+- **从 Dot 转达**　`send_to_workspace_agent`、`send_to_project` 和 `send_to_peer` 按 [OpenAI 文件参数说明](https://developers.openai.com/plugins/reference) 声明 `_meta["openai/fileParams"] = ["image"]`。每次最多一张，限制 15 MiB，按文件头识别 PNG、JPEG、WebP、GIF 并核对声明的 MIME。以下三种情况均支持。
+  1. **客户端上传**　优先传 `image`。客户端将上传文件转换为含 `download_url` 的对象，Bridge 通过公网 HTTPS 下载。不能把本地路径字符串直接传给 `image`。
+  2. **客户端上传并使用 Fake-IP TUN**　仍传同一 `image` 对象，无需额外参数。下载仅在满足下方条件时允许使用 Fake-IP。
+  3. **直接传图片内容**　若客户端无法转换附件且支持 Base64，传纯 `imageBase64`（去掉 Data URL 前缀），可附 `imageMimeType` 和 `imageFileName`。
+- **参数组合**　`image` 和 `imageBase64` 只能选一个。随 `image` 附带文件名或 MIME 也可接收。缺少 `image.mime_type` 时用 `imageMimeType` 校验，两者同时提供时须一致。文件名不参与落盘路径。仅提供文件名或 MIME 会报缺少图片内容。
+- **下载边界**　只接受无凭据的 HTTPS 公网域名，拒绝 IP 字面量、单段名及内部或保留域名。最多重定向三次，每一跳重新检查域名和全部解析结果，固定连接到已核验的 IP，用该跳原域名发送 SNI 并严格验证 TLS 证书。任一结果涉及回环、私网、CGNAT、链路本地、IPv6 ULA、IPv4 映射的 IPv6 或其他禁用地址，整次下载即被拒绝。
+- **Fake-IP 例外**　仅当本机 DNS 服务器或非内部网卡的 IPv4 位于 `198.18.0.0/15` 时，才允许以下附件 CDN 解析到该段：`oaiusercontent.com` 及其子域、`files.openai.com`、`cdn.openai.com` 和 `oaidalleapiprod*.blob.core.windows.net`（星号仅匹配同一账户名内的小写字母和数字）。其他 Azure Blob 域名不享受例外。仍检查每一跳的所有地址和证书，禁止混入私网地址。
 - **收件目录**　`~/.agentboat/dot-mcp-inbox` 使用时间戳和随机 UUID，保留最多 100 张、最长 24 小时。主助手和本机项目收到本地路径，对端收到原生文件传输。服务运行期间定时清理，停机期间积压文件下次启动清理。POSIX 目录和文件使用 0700 和 0600，Windows 依赖用户目录 ACL。
 - **真机限制**　客户端能否水合上传、展示 Markdown 图片、显示 MCP 图片块、在语音会话中调用写工具，仍需在目标 ChatGPT 和 Dot 版本逐项核对。若未收到图片参数，请使用支持上传的客户端。没有 Shell、任意文件读写、项目删除或断连工具。工具返回的文本和图片均作为数据处理。
 

@@ -6,7 +6,8 @@ import { readFile, lstat, open } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { executable } from '../../coordinator/scripts/orca-cli.mjs';
 import { taskState } from '../../coordinator/src/task-state.mjs';
-import { BridgeError, decodeImagePart, ingestInboundImage, mediaSettings, previewLimit, publishImage, publishOutboxImage, root } from './media-store.mjs';
+import { BridgeError, decodeImagePart, ingestInboundImage, mediaSettings, previewLimit, publishImage, publishOutboxImage,
+  root, validateAttachment } from './media-store.mjs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { installedRequest } from '../../coordinator/scripts/cli-bridge.mjs';
@@ -22,9 +23,13 @@ const project = { projectId: string, projectName: string };
 const peer = { peerId: string, peerName: string };
 const body = { ...string, maxLength: 8000 };
 const attachment = {
-  image: schema({ file_id: string, download_url: { ...string, maxLength: 16384 }, mime_type: string,
+  image: { ...schema({ file_id: string, download_url: { ...string, maxLength: 16384 }, mime_type: string,
     file_name: { ...string, maxLength: 512 } }, ['download_url']),
-  imageBase64: { ...string, maxLength: 20 * 1024 ** 2 }, imageMimeType: string, imageFileName: string,
+    description: 'ChatGPT 自动上传的图片对象（含 download_url）。传此项时无需再填 imageBase64、imageMimeType 或 imageFileName。' },
+  imageBase64: { ...string, maxLength: 20 * 1024 ** 2,
+    description: '纯 Base64 图片内容（仅在无法使用 image 时传入，不可与 image 同时传）。' },
+  imageMimeType: { ...string, description: '可选，图片 MIME（如 image/jpeg、image/png），主要配合 imageBase64 使用。' },
+  imageFileName: { ...string, description: '可选，图片文件名（不参与落盘路径），主要配合 imageBase64 使用。' },
 };
 function tool(name, description, properties, required, write = false) {
   return { name, description, inputSchema: schema(properties, required),
@@ -584,9 +589,7 @@ function operations({ requestBridge, orca, env, home, media }) {
       return feedback(request, args, null, await local(args));
     }
 
-    const hasImage = !!(args.image || args.imageBase64);
-    if ((args.image && args.imageBase64) || (!args.imageBase64 && (args.imageMimeType || args.imageFileName)))
-      fail('请只使用一种图片来源和相应的文件信息。');
+    const hasImage = validateAttachment(args);
     if (!args.message && !hasImage) fail('请提供文字或图片。');
     const peer = name === 'send_to_peer' && selectPeers((await visible()).peers, args, true)[0];
     const projectId = name === 'send_to_project' && await local(args);
@@ -679,6 +682,8 @@ export function createHandler({
           if (!selected) return reject(-32602, '不支持此工具');
           log.tool = selected.name;
           const args = params.arguments === undefined ? {} : params.arguments;
+          if (selected.inputSchema.properties.image && typeof args?.image === 'string')
+            return reject(-32602, 'image 参数需为客户端自动水合的图片对象（含 download_url），不直接读取本地路径；若当前客户端未水合，请改传 imageBase64 与 imageMimeType。');
           if (!valid(args, selected.inputSchema)) return reject(-32602, '参数缺失、类型或范围不正确');
           try { result = await invoke(log.tool, args); }
           catch (e) {
