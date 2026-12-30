@@ -11,8 +11,10 @@ import { BridgeError, decodeImagePart, ingestInboundImage, mediaSettings, previe
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { installedRequest } from '../../coordinator/scripts/cli-bridge.mjs';
+import { CallbackError } from './webhook.mjs';
+import { InvalidParams } from './event-schema.mjs';
 
-const versions = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const versions = ['2026-07-28', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 const string = { type: 'string', minLength: 1, maxLength: 200 };
 const bool = { type: 'boolean' };
@@ -124,7 +126,7 @@ export function formatWorkspaceOverviewForVoice(overview, links, peersFailed = f
   return { voiceSummary, structuredContent };
 }
 
-function audit(file, entry) {
+export function audit(file, entry) {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n';
   if ((statSync(file, { throwIfNoEntry: false })?.size ?? 0) + Buffer.byteLength(line) > 5 * 1024 * 1024)
@@ -153,7 +155,7 @@ function replyResult(summary, data) {
   return response;
 }
 
-async function routingConfig(env, home) {
+export async function routingConfig(env, home) {
   const override = env.DOT_MCP_ALLOWED_PEERS?.split(',').map(s => s.trim()).filter(Boolean);
   const alias = s => typeof s === 'string' && !!s.trim() && s.length <= 200 && !/[\x00-\x1f\x7f]/.test(s);
   let config = {};
@@ -640,7 +642,7 @@ const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, me
 
 export function createHandler({
   requestBridge = installedRequest, orca = runOrca, env = process.env, home = root, media = mediaSettings(env, home),
-  auditFile = env.DOT_MCP_AUDIT_FILE || path.join(home, 'dot-mcp-audit.jsonl'),
+  events, auditFile = env.DOT_MCP_AUDIT_FILE || path.join(home, 'dot-mcp-audit.jsonl'),
 } = {}) {
   const { instructions, invoke } = operations({ requestBridge, orca, env, home, media });
   return async function handle(message) {
@@ -659,14 +661,26 @@ export function createHandler({
       if (!isObject(params)) return reject(-32602, 'Invalid params');
       let result;
       switch (method) {
-        case 'initialize':
-          log.event = 'initialize';
+        case 'server/discover':
+        case 'initialize': {
+          const discover = method === 'server/discover';
+          if (discover && !events) return reject(-32601, 'Method not found');
+          log.event = discover ? 'server_discover' : 'initialize';
           result = {
-            protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
-            capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: 'agentboat-dot-mcp', version: '1.0.0' },
+            ...(discover ? { resultType: 'complete', supportedVersions: versions.slice(0, 3) } :
+              { protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : '2025-06-18' }),
+            capabilities: { tools: { listChanged: false }, ...(events && { events: {} }) },
+            serverInfo: { name: 'agentboat-dot-mcp', version: events ? '0.4.0' : '1.0.0' },
             instructions: await instructions(),
           };
+          break;
+        }
+        case 'events/list':
+        case 'events/subscribe':
+        case 'events/unsubscribe':
+          if (!events) return reject(-32601, 'Method not found');
+          log.event = method.replace('/', '_');
+          result = await events.handle(method, params);
           break;
         case 'ping':
           log.event = 'ping';
@@ -685,8 +699,11 @@ export function createHandler({
           if (selected.inputSchema.properties.image && typeof args?.image === 'string')
             return reject(-32602, 'image 参数需为客户端自动水合的图片对象（含 download_url），不直接读取本地路径；若当前客户端未水合，请改传 imageBase64 与 imageMimeType。');
           if (!valid(args, selected.inputSchema)) return reject(-32602, '参数缺失、类型或范围不正确');
-          try { result = await invoke(log.tool, args); }
-          catch (e) {
+          try {
+            result = await invoke(log.tool, args);
+            if (log.tool === 'submit_feedback' && args.scope !== 'peer')
+              events?.feedback(result.structuredContent.projectId, args.taskId, args.itemId);
+          } catch (e) {
             log.errorCode = log.tool === 'workspace_overview' ? 'overview_unavailable' :
               (e instanceof BridgeError && e.auditCode) || 'tool_failed';
             const text = e instanceof BridgeError ? e.message : '请求未取得有效回执，请检查面板和连接，先核对原记录再重试。';
@@ -698,10 +715,17 @@ export function createHandler({
       }
       log.ok = !result.isError;
       return { jsonrpc: '2.0', id, result };
-    } catch {
+    } catch (e) {
+      if (e instanceof InvalidParams) return reject(-32602, 'Invalid params');
+      if (e instanceof CallbackError) {
+        const reply = reject(-32015, e.message);
+        reply.error.data = { reason: e.reason };
+        return reply;
+      }
       return reject(-32603, '无法处理请求');
     } finally {
       // Do not log user-supplied names, arguments, request IDs, results or exceptions.
+      if (events) delete log.tool;
       try { audit(auditFile, { ...log, durationMs: Date.now() - started }); }
       catch { console.error('AgentBoat 审计日志写入失败，请检查文件权限和磁盘空间。'); }
     }

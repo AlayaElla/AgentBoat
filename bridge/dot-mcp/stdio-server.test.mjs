@@ -298,7 +298,8 @@ test('Windows DryRun 默认只绑定回环，兼容 PublicUrl，安装预览不�
   assert.match(output, /v2\.11\.5\/mcp-auth-proxy-windows-amd64\.exe/);
   assert.match(output, /Node listener 127\.0\.0\.1:0 -> mcp-auth-proxy --listen 127\.0\.0\.1:<auto>/);
   assert.match(output, /no-buffer-proxy\.mjs" 127\.0\.0\.1 0 .*--no-auto-tls --external-url https:\/\/funnel\.invalid /);
-  assert.match(output, / -- ".*node\.exe" ".*stdio-server\.mjs"/i);
+  assert.match(output, / -- http:\/\/127\.0\.0\.1:<backend> \(http-server\.mjs\)/);
+  assert.doesNotMatch(output, /stdio-server|PROXY_BEARER_TOKEN/);
   assert.doesNotMatch(output, /0\.0\.0\.0|tailscale funnel|supergateway|--no-tls/);
 });
 
@@ -325,9 +326,10 @@ test('Windows DryRun 拒绝通配网卡、公网地址和带路径的外部地�
 
 test('自启与卸载只预演，不写用户目录，保留隐藏启动和撤销授权选项', t => {
   const outbox = path.join(fixture(t).dir, 'custom-outbox');
-  const output = dryRun(t, ['-AllowedPeers', 'Mac'], { DOT_MCP_OUTBOX_DIR: outbox }, true, 'install-autostart.ps1');
+  const output = dryRun(t, ['-AllowedPeers', 'Mac'], { DOT_MCP_OUTBOX_DIR: outbox, DOT_MCP_EVENTS_POLL_MS: '3234' }, true, 'install-autostart.ps1');
   const encoded = output.match(/FromBase64String\('([^']+)'\)/)[1];
   assert.equal(JSON.parse(Buffer.from(encoded, 'base64').toString()).Outbox, outbox);
+  assert.equal(JSON.parse(Buffer.from(encoded, 'base64').toString()).DOT_MCP_EVENTS_POLL_MS, '3234');
   assert.match(output, /\$env:DOT_MCP_OUTBOX_DIR = \$config\.Outbox/);
   assert.match(output, /AgentBoatDotMcpBridge.*AtLogOn/);
   assert.match(output, /dot-mcp-autostart\.ps1.*dot-mcp-bridge\.log/);
@@ -355,7 +357,7 @@ test('macOS 启动和 launchd 安装卸载离线预演，XML 转义，目录不�
     const args = script.startsWith('uninstall') ? [] : ['--port', '0', '--allowed-peers', 'Mac&A'];
     const r = spawnSync(bash, [script + '.sh', '--dry-run', ...args], {
       cwd: dir, env: { ...process.env, HOME: dir, EXTERNAL_URL: '', DOT_MCP_LISTEN_HOST: '',
-        DOT_MCP_OUTBOX_DIR: path.join(dir, 'custom-outbox') },
+        DOT_MCP_EVENTS_POLL_MS: '3234', DOT_MCP_OUTBOX_DIR: path.join(dir, 'custom-outbox') },
       windowsHide: true, encoding: 'utf8', timeout: 10000,
     });
     assert.equal(r.status, 0, r.stderr);
@@ -363,6 +365,8 @@ test('macOS 启动和 launchd 安装卸载离线预演，XML 转义，目录不�
     if (script.startsWith('install')) {
       assert.match(r.stdout, /alayamac-mini\.taila6e9ad\.ts\.net/);
       assert.match(r.stdout, /Mac&amp;A/);
+      assert.match(r.stdout, /DOT_MCP_EVENTS_POLL_MS.*3234/);
+      assert.match(r.stdout, /http-server\.mjs/);
       assert.match(r.stdout, /DOT_MCP_OUTBOX_DIR.*custom-outbox/);
       assert.match(r.stdout, /RunAtLoad<\/key><true\/>[\s\S]*KeepAlive<\/key><true\/>[\s\S]*agentboat-dot-mcp.log/);
     }

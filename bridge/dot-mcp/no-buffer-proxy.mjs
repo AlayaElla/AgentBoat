@@ -1,3 +1,4 @@
+import { createHttpServer } from './http-server.mjs';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { cleanupMedia, mediaSettings, serveMedia } from './media-store.mjs';
@@ -51,6 +52,15 @@ export function createNoBufferProxy(upstreamPort, media = mediaSettings()) {
 }
 
 async function run(host, port, executable, ...args) {
+  const origin = args.indexOf('--external-url');
+  if (origin < 0) throw Error('Missing --external-url');
+  const media = { ...mediaSettings(), origin: args[origin + 1], key: randomBytes(32).toString('hex') };
+  const password = process.env.PASSWORD;
+  delete process.env.PASSWORD;
+  const internalToken = randomBytes(32).toString('hex');
+  const backend = await createHttpServer({ internalToken, media });
+  backend.listen(0, loopback);
+  await once(backend, 'listening');
   // Release the OS-selected loopback port just before starting the pinned proxy.
   const reservation = createPortReservation();
   reservation.listen(0, loopback);
@@ -58,20 +68,16 @@ async function run(host, port, executable, ...args) {
   const inner = reservation.address().port;
   await new Promise(resolve => reservation.close(resolve));
 
-  const origin = args.indexOf('--external-url');
-  if (origin < 0) throw Error('Missing --external-url');
-  const media = { ...mediaSettings(), origin: args[origin + 1], key: randomBytes(32).toString('hex') };
   const server = createNoBufferProxy(inner, media);
   const sweep = () => cleanupMedia(media).catch(() => console.error('Media cleanup failed.'));
   void sweep();
-  setInterval(sweep, 60_000).unref();
-  const child = spawn(executable, ['--listen', loopback + ':' + inner, ...args], {
-    stdio: process.env.DOT_MCP_BACKGROUND === '1' ? 'ignore' : ['ignore', 'inherit', 'inherit'], windowsHide: true,
-    env: { ...process.env, DOT_MCP_MEDIA_DIR: media.mediaDir, DOT_MCP_EXTERNAL_URL: media.origin,
-      DOT_MCP_MEDIA_KEY: media.key },
+  const cleanup = setInterval(sweep, 60_000).unref();
+  const child = spawn(executable, ['--listen', loopback + ':' + inner, ...args,
+    '--', 'http://' + loopback + ':' + backend.address().port], {
+    stdio: 'ignore', windowsHide: true,
+    env: { ...process.env, PASSWORD: password, PROXY_BEARER_TOKEN: internalToken },
     detached: process.platform !== 'win32',
   });
-  delete process.env.PASSWORD;
   let stopping = false;
   function stop(code) {
     if (stopping) return;
@@ -80,7 +86,9 @@ async function run(host, port, executable, ...args) {
     process.stdin.destroy();
     server.close();
     server.closeAllConnections();
-    // The proxy owns both ends of the stdio child's pipes; its exit also sends EOF to Node.
+    backend.close();
+    backend.closeAllConnections();
+    clearInterval(cleanup);
     if (child.pid && child.exitCode === null && !child.signalCode) {
       if (process.platform === 'win32') {
         const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
@@ -114,5 +122,10 @@ async function run(host, port, executable, ...args) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  await run(...process.argv.slice(2));
+  try { await run(...process.argv.slice(2)); }
+  catch {
+    // Parse errors from persisted state can include a snippet of the original secret.
+    console.error('Bridge startup failed. Check event settings, storage permissions and listener availability.');
+    process.exitCode = 1;
+  }
 }

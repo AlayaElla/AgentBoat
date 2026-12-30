@@ -47,9 +47,10 @@ origin=$("$node" -e '
   console.log(url.origin)' -- "$origin" "$host" "$port" "$dry")
 args=("$here/no-buffer-proxy.mjs" "$host" "$port" "$proxy" --no-auto-tls --external-url "$origin"
   --data-path "$data" --refresh-token-grace-period 0s --consent-title AgentBoat
-  --consent-description "Read projects, exchange messages and images, submit feedback" -- "$node" "$here/stdio-server.mjs")
+  --consent-description "Read projects, exchange messages and images, submit feedback and subscribe to events")
 if ((dry)); then
   printf 'DryRun %s sha256 %s install=%s rotate=%s reset=%s\n' "$url" "$digest" "$install" "$rotate" "$reset"
+  echo 'mcp-auth-proxy --listen 127.0.0.1:<auto> -- http://127.0.0.1:<backend> (http-server.mjs)'
   printf '%q ' "$node" "${args[@]}"; echo
   exit 0
 fi
@@ -79,7 +80,7 @@ if ((prepare)); then exit 0; fi
 # Do not put the credential on a command line or inherit other proxy/provider settings.
 for var in $(compgen -e); do
   case "$var" in
-    HOME|PATH|TMPDIR|LANG|USER|ORCA_USER_DATA_PATH|ORCA_CLI_COMMAND|DOT_MCP_CONFIG_FILE|DOT_MCP_ALLOWED_PEERS|DOT_MCP_OUTBOX_DIR) ;;
+    HOME|PATH|TMPDIR|LANG|USER|ORCA_USER_DATA_PATH|ORCA_CLI_COMMAND|DOT_MCP_CONFIG_FILE|DOT_MCP_ALLOWED_PEERS|DOT_MCP_OUTBOX_DIR|DOT_MCP_WEBHOOK_ALLOW_HOSTS|DOT_MCP_EVENTS_POLL_MS|DOT_MCP_PUSH_EVENTS_FILE|DOT_MCP_SUBSCRIPTIONS_FILE) ;;
     *) export -n "$var" ;;
   esac
 done

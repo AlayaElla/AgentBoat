@@ -24,13 +24,13 @@ $proxy = Join-Path $bin 'mcp-auth-proxy.exe'
 $data = Join-Path $root 'dot-mcp-proxy'
 $secretFile = Join-Path $root 'dot-mcp-password'
 $pidFile = Join-Path $root 'dot-mcp-background.pid'
-$server = Join-Path $PSScriptRoot 'stdio-server.mjs'
+$server = Join-Path $PSScriptRoot 'http-server.mjs'
 $relay = Join-Path $PSScriptRoot 'no-buffer-proxy.mjs'
 $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 if ([version](& $node -p 'process.versions.node') -lt [version]'22.0') {
     throw 'Node.js 22+ required.'
 }
-if (-not (Test-Path -LiteralPath $server -PathType Leaf)) { throw 'Missing stdio-server.mjs' }
+if (-not (Test-Path -LiteralPath $server -PathType Leaf)) { throw 'Missing http-server.mjs' }
 if (-not (Test-Path -LiteralPath $relay -PathType Leaf)) { throw 'Missing no-buffer-proxy.mjs' }
 $address = $ListenHost -as [ipaddress]
 if (-not $address -or $address.ToString() -cne $ListenHost -or $address.AddressFamily -ne 'InterNetwork') {
@@ -54,11 +54,11 @@ if ($Password -and ([string]::IsNullOrWhiteSpace($Password) -or [Text.Encoding]:
 }
 $origin = $uri.GetLeftPart([UriPartial]::Authority)
 $arguments = """$relay"" $ListenHost $Port ""$proxy"" --no-auto-tls --external-url $origin --data-path ""$data"" " +
-    "--refresh-token-grace-period 0s --consent-title AgentBoat --consent-description ""Read projects, exchange messages and images, submit feedback"" -- ""$node"" ""$server"""
+    "--refresh-token-grace-period 0s --consent-title AgentBoat --consent-description ""Read projects, exchange messages and images, submit feedback and subscribe to events"""
 if ($DryRun) {
     Write-Output "DryRun $version (PASSWORD via child environment only)"
     if ($InstallProxy) { Write-Output "Download $download and verify SHA256 $digest" }
-    Write-Output "Node listener ${ListenHost}:$Port -> mcp-auth-proxy --listen 127.0.0.1:<auto>"
+    Write-Output "Node listener ${ListenHost}:$Port -> mcp-auth-proxy --listen 127.0.0.1:<auto> -- http://127.0.0.1:<backend> (http-server.mjs)"
     Write-Output """$node"" $arguments"
     if ($ResetAuth) { Write-Output "Archive $data and reset OAuth" }
     if ($RotatePassword -or $ResetAuth) { Write-Output 'Rotate login credential' }
@@ -97,7 +97,8 @@ $info.UseShellExecute = $false
 $info.RedirectStandardInput = $true
 $info.Arguments = $arguments
 $info.EnvironmentVariables.Clear()
-foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH','ORCA_CLI_COMMAND','DOT_MCP_CONFIG_FILE','DOT_MCP_OUTBOX_DIR') {
+foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH','ORCA_CLI_COMMAND','DOT_MCP_CONFIG_FILE','DOT_MCP_OUTBOX_DIR',
+    'DOT_MCP_WEBHOOK_ALLOW_HOSTS','DOT_MCP_EVENTS_POLL_MS','DOT_MCP_PUSH_EVENTS_FILE','DOT_MCP_SUBSCRIPTIONS_FILE') {
     $value = [Environment]::GetEnvironmentVariable($key)
     if ($value) { $info.EnvironmentVariables[$key] = $value }
 }

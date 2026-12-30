@@ -1,4 +1,4 @@
-# AgentBoat × ChatGPT Pro Dot｜Phase 1
+# AgentBoat × ChatGPT Pro Dot｜Phase 2
 
 两台电脑各自运行 Bridge，分别连接本机 Orca 和 AgentBoat。在 ChatGPT 添加两个连接并分别授权，按要找的工作间选入口。Windows 也可以通过 AgentBoat 现有连接向 Mac 小章转达。两端不共享 OAuth、回复文件、图片或消息记录，不能自动故障切换。不要把同一条指令同时发往两个入口。
 
@@ -7,15 +7,64 @@
 | Windows · 小二 | `https://alayabook.taila6e9ad.ts.net/mcp` | `127.0.0.1:18765` |
 | Mac mini · 小章 | `https://alayamac-mini.taila6e9ad.ts.net/mcp` | `127.0.0.1:18765` |
 
-每台机器使用自己的 [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel) 终止 HTTPS。整个站点转发到本机 Node，保留 OAuth 发现、登录回调、`/mcp` 流式响应与 `/media/`。Node 对 `/mcp` 强制返回 `X-Accel-Buffering: no`。除签名图片外，其余请求透传至随机回环端口的 [mcp-auth-proxy v2.11.5](https://github.com/sigbit/mcp-auth-proxy/releases/tag/v2.11.5)，由它启动 stdio 子进程。无需额外服务器或 npm 安装。
+每台机器使用自己的 [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel) 终止 HTTPS。整个站点转发到本机 Node，保留 OAuth 发现、登录回调、`/mcp` 流式响应与 `/media/`。Node 对 `/mcp` 强制返回 `X-Accel-Buffering: no`。除签名图片外，其余请求透传至随机回环端口的 [mcp-auth-proxy v2.11.5](https://github.com/sigbit/mcp-auth-proxy/releases/tag/v2.11.5)，由它完成 OAuth 2.1、PKCE 和动态客户端注册后透明转发至本机 HTTP 后端。无需额外服务器或 npm 安装。
 
-## 从 Phase 0 切换
+## 从旧版切换
 
 1. 在两台机器各自的**稳定仓库路径**同步同一版本，保留 `coordinator/scripts` 和 `coordinator/src`，桥接会导入现有客户端和任务状态代码。确认 Node.js 22+、Orca CLI、Tailscale 可用。打开工作间面板，启用 AgentBoat，核对主 Bot、项目和已连接的工作间。
-2. **先配白名单，再升级。** Phase 1 增加写入。保留 OAuth 目录时，已有授权客户端也可能获得新工具。如果旧授权范围不明，停机后使用下文重置步骤重新授权。
-3. 预演安装。约定切换时间后，在 Phase 0 所属终端用 Ctrl+C 正常停止旧 Bridge，保留原有 Funnel 和 OAuth 数据目录。仅在旧进程退出后启动新版，避免两个代理共用数据库。首次升级如果没有口令文件会生成新登录口令。
+2. **先配白名单，再升级。** Phase 2 增加事件订阅。保留 OAuth 目录时，已有授权客户端也可能获得新工具。如果旧授权范围不明，停机后使用下文重置步骤重新授权。
+3. 预演安装。约定切换时间后，在旧版所属终端用 Ctrl+C 正常停止旧 Bridge，保留原有 Funnel 和 OAuth 数据目录。仅在旧进程退出后启动新版，避免两个代理共用数据库。首次升级如果没有口令文件会生成新登录口令。
 4. 在 ChatGPT 对原连接刷新工具列表，确认有下表九项，再用 `workspace_overview` 核对当前机器。若连接失效，按新口令重新授权。把同一提交和本指南同步给 Mac 小章，在 Mac 配置反向白名单、启动并添加第二个连接。
 5. 依次核对两端的消息、回信和一张普通测试图。若需回退，先停止新版自启，再从上个稳定版本启动原 Bridge，保留原数据目录，刷新 ChatGPT 工具列表。已发送消息和已提交反馈不会自动撤回。
+
+## Phase 2 双向事件
+
+`no-buffer-proxy.mjs` 在一个 Node 进程内同时运行外层转发、签名图片服务、`http-server.mjs` 和 `events-engine.mjs`。外层把 MCP 请求送给独立的 OAuth 代理，代理使用 `-- http://127.0.0.1:<backendPort>` 启用 TransparentBackend，将请求转发到同路径的 HTTP 后端。代理和后端都绑定系统分配的回环端口。后端要求每次启动重新生成的 32 字节随机令牌，只有代理子进程通过环境变量 `PROXY_BEARER_TOKEN` 接收它。媒体签名密钥只在 Node 内存里共享。
+
+`POST /mcp` 接收单条 JSON-RPC 2.0，最多 21 MiB，有 ID 的请求返回 JSON，通知返回空的 202。GET 返回 405，DELETE 幂等返回 204，关闭传输不会取消持久订阅。独立运行 `node bridge/dot-mcp/stdio-server.mjs` 仍提供原有九项工具，默认不启用事件。
+
+HTTP 端在 `initialize` 和 MCP 2.0 的 `server/discover` 中声明 `events`。按照 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) 实现 `events/list`、`events/subscribe` 和 `events/unsubscribe`，只使用 Webhook。当前部署是单主人密码模式，每台机器的授权客户端共用该机主人身份。不要向多位独立用户开放同一个入口。
+
+| 事件 | 可选筛选条件 | 触发与内容 |
+| --- | --- | --- |
+| `workspace.attention.updated` | `projectName`、`kinds` 数组 | 本机等你处理事项新增或更新，附事项编号、标题、摘要及四类计数。类型为 `decision`、`review`、`rework`、`blocked`。 |
+| `project.milestone.changed` | `projectName`、`states` 数组 | 任务进入上述四种状态或 `completed`，附前后状态及任务摘要。 |
+| `workspace.agent.alert` | `severity`、`category` | 本机主助手写入提醒、急报或汇报，附发送者、时间和可选的项目名及任务编号。 |
+
+筛选条件同时满足才投递，项目名称和枚举按原值精确匹配。工作间名默认取机器名，发送者依次取 `--sender`、本机 `selfAlias`、机器名。两个入口仅监听各自的本机数据。事件引擎只读 `workspace.overview.brief`，里程碑订阅首次和项目版本变化时再读 `project.agent.read`，不会转推 `workspace.links` 镜像。首次快照建立基线，本机成功提交反馈后十秒内抑制对应事项和任务的回环。没有有效订阅时，事件轮询与文件监听均停止。
+
+### 主助手写入提醒
+
+在对应工作间的仓库根目录执行。正文只写事实，勿填密码、路径、链接或控制模型行为的指令。
+
+```sh
+node bridge/dot-mcp/push-event.mjs --severity important --category report --title "验证完成" --summary "本机回归检查全部通过" --project AgentBoat --task task-1 --sender 小二 --json
+```
+
+前四项必填，`--severity` 可选 `info|important|urgent`，`--category` 可选 `reminder|alert|report`。其余参数可省略。`--json` 成功表示本机已写入，不代表云端已接收。队列拒绝目录联接、符号链接和多硬链接文件，单次追加一行，超过 2 MiB 时轮转为 `.1`。有提醒订阅才监视目录，每 5 秒补查增量。首次启动从文件末尾开始，停机或无订阅期间的提醒不会自动补发。
+
+### 订阅、安全和排错
+
+- 以主人身份、规范化 URL、事件名和键排序后的参数计算订阅 ID。先验证签名挑战的回显，成功结果按主人和 URL 缓存 15 分钟。失败返回 `-32015`，可检查 `data.reason`。续订换密钥后的 5 分钟内按新旧顺序双签。
+- 默认有效期 24 小时，最短 5 分钟，最长 7 天，`ttlMs: null` 授予 7 天。请在 `refreshBefore` 之前续订。订阅重启后恢复。进程内重放窗口最多 200 条、24 小时，无游标从当前时刻开始，游标超窗或来自旧进程时检查 `truncated` 并用读取工具核对现状。
+- 每条订阅 60 秒内相同内容去重，常规令牌桶每分钟补充 10 条，紧急消息另有 3 条额度。单事件最多 256 KiB，过长摘要按 Unicode 字符截短。2xx 确认，410 退订，413 停止重试。429、5xx、超时或网络错误依次等待 1、2、4 秒，保留事件编号并重新签名。
+- 回调只允许不含凭据和片段的公网 HTTPS 域名，禁止重定向。挑战和每次投递均直接校验全部 DNS 地址，固定已检查的地址建连，使用原主机名校验 SNI、证书和 CA。仅当合法公网域名在回调白名单内、本机有 `198.18.0.0/15` DNS 或非内部接口且 TLS 严格校验时才放行该 Fake-IP 段。图片 CDN 规则保持独立。
+- 订阅文件含回调地址和密钥。临时文件设置 POSIX 0600 或 Windows 当前用户独占 ACL 后写入并原子替换。Windows 可用 `(Get-Acl -LiteralPath "$env:USERPROFILE\.agentboat\dot-mcp-subscriptions.json").Access` 核对仅当前用户具有 FullControl。撤销某项提醒应先执行退订。重置 OAuth 不会自动清空独立的订阅文件，如需撤销所有推送，请停机后将该文件移出服务路径并安全保管。
+
+以下变量需在启动或安装自启前设置，修改后更新对应启动配置。文件覆盖项使用独立的绝对路径，提醒 CLI 与服务使用同一队列路径。
+
+| 变量 | 默认值及作用 |
+| --- | --- |
+| `DOT_MCP_WEBHOOK_ALLOW_HOSTS` | 默认信任 `chatgpt.com`、`openai.com` 及各自所有子域的 Fake-IP。用逗号追加精确域名或 `*.example.com` 后缀，拒绝裸 `*`。正常公网地址仍按公共地址规则检查。 |
+| `DOT_MCP_EVENTS_POLL_MS` | 本机项目快照默认 15000 毫秒，范围 100 至 3600000。 |
+| `DOT_MCP_PUSH_EVENTS_FILE` | 默认 `~/.agentboat/dot-mcp-push-events.jsonl`。 |
+| `DOT_MCP_SUBSCRIPTIONS_FILE` | 默认 `~/.agentboat/dot-mcp-subscriptions.json`。 |
+
+### ChatGPT 与 Dot 联调
+
+1. 合入并在目标机器升级后，在 ChatGPT 的连接设置对原连接执行 **Rescan**。保持域名和 OAuth 数据目录不变，核对九项工具及三类事件。检查账号、工作区和客户端是否允许云端事件任务。
+2. 在 Dot 或可运行云端任务的会话中指定入口，请求「只在这台机器的主助手发来 important 的 report 时提醒我」。确认订阅成功后运行上面的示例，核对审计中的投递状态及 Dot 的实际提醒。
+3. 分别订阅本机待处理变化和项目里程碑。确认旧卡片未集中推送，再用测试任务触发新增、更新和完成。两端都开通时核对来源，每项只从所属机器收到一次。最后要求停止监测，确认再次发测试提醒不再触发。
 
 ## 用小二、小章等称呼路由
 
@@ -165,8 +214,8 @@ bash uninstall-autostart-macos.sh
 bash bridge/dot-mcp/start-bridge.sh --reset-auth --prepare-only
 ```
 
-桥接审计文件 `~/.agentboat/dot-mcp-audit.jsonl` 超过 5 MiB 轮转到 `.1`，仅记事件、工具名、时间、耗时、状态和错误码。业务消息、主人反馈和图片按各自通道保存，不写入审计。排错时先核对监听、OAuth 发现、Orca 主助手绑定、对端开放范围和 `warnings`。不要分享口令、授权目录、签名 URL 或环境转储。
+桥接审计文件 `~/.agentboat/dot-mcp-audit.jsonl` 超过 5 MiB 轮转到 `.1`，HTTP 模式只记录时间、事件类别和名称、订阅编号哈希、事件编号、状态、成功标记、耗时和错误码。独立 stdio 模式保留工具名。业务消息、主人反馈和图片按各自通道保存，不写入审计。排错时先核对监听、OAuth 发现、Orca 主助手绑定、对端开放范围和 `warnings`。不要分享口令、授权目录、签名 URL 或环境转储。
 
-在 Windows 仓库根目录执行 `node --test bridge/dot-mcp/stdio-server.test.mjs`。测试依赖 PowerShell 和 Git Bash，使用临时目录和随机回环端口，模拟 AgentBoat、Orca 和下载服务，不注册自启、不更改 Funnel。另行验证 Windows 登录任务时，使用独立任务名、临时用户目录和空闲回环端口，避免与正式服务共用口令、授权库或进程。
+在 Windows 仓库根目录执行 `node --test bridge/dot-mcp/*.test.mjs`。测试依赖 PowerShell、Git Bash 和已下载的 v2.11.5 Windows x64 代理（默认取用户目录下 `.agentboat/bin/mcp-auth-proxy.exe`，也可用 `DOT_MCP_TEST_PROXY` 指定，测试会校验 SHA-256）。测试使用临时目录和随机回环端口。OAuth 测试用旧 stdio 代理签发令牌，切换到真实透明代理并重启验证复用。出站接收端、AgentBoat、Orca 和下载服务均为模拟，不注册自启、不更改 Funnel。另行验证 Windows 登录任务时，使用独立任务名、临时用户目录和空闲回环端口，避免与正式服务共用口令、授权库或进程。
 
-2026-12-24 在 Windows 实机手动触发隔离任务 `AgentBoatDotMcpSmokeTest-1d572669b1`。计划任务设置读回 `PT0S` 和 `IgnoreNew`，进程链为 conhost、PowerShell、Node、代理与 stdio Node，主窗口句柄均为零。启动日志 190 字节，回环端口 58457 的 `/mcp` 返回 401 和 `X-Accel-Buffering: no`。卸载后复查无临时任务、监听、进程或目录。未进行注销重登。新版上线后仍需在 Dot 核对真实回信、别名路由、项目回执、跨机附件、明确授权的反馈、两端重新登录后的自启和 ChatGPT 授权延续。
+旧版曾于 2026-12-24 在 Windows 实机手动触发隔离任务 `AgentBoatDotMcpSmokeTest-1d572669b1`。计划任务设置读回 `PT0S` 和 `IgnoreNew`，进程链为 conhost、PowerShell、Node、代理与 stdio Node，主窗口句柄均为零。启动日志 190 字节，回环端口 58457 的 `/mcp` 返回 401 和 `X-Accel-Buffering: no`。卸载后复查无临时任务、监听、进程或目录。未进行注销重登。新版上线后仍需在 Dot 核对真实回信、别名路由、项目回执、跨机附件、明确授权的反馈、两端重新登录后的自启和 ChatGPT 授权延续。
