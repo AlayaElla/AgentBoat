@@ -9,7 +9,8 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 export const root = path.join(os.homedir(), '.agentboat');
-export const previewLimit = 10 * 1024 ** 2;
+export const previewLimit = 32 * 1024 ** 2;
+export const mediaLimit = 200 * 1024 ** 2;
 const inboundLimit = 15 * 1024 ** 2, lifetime = 15 * 60_000;
 const types = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
 const mediaName = /^[a-f0-9]{32}\.(?:png|jpg|webp|gif)$/;
@@ -38,6 +39,64 @@ function extension(data, declared) {
     /^52494646.{8}57454250/.test(head) ? 'webp' : null;
   check(ext && (!declared || declared.toLowerCase() === types[ext]));
   return ext;
+}
+
+// Header-only probes also accept a bounded prefix. GIF sub-blocks can be skipped
+// without decompressing image data (including animations without a loop block).
+export function imageInfo(b, declared) {
+  const ext = extension(b, declared);
+  let width, height, animated = false;
+  if (ext === 'png' && b.length >= 24 && b.toString('ascii', 12, 16) === 'IHDR') {
+    width = b.readUInt32BE(16);
+    height = b.readUInt32BE(20);
+  } else if (ext === 'gif' && b.length >= 13) {
+    width = b.readUInt16LE(6);
+    height = b.readUInt16LE(8);
+    const palette = flags => flags & 128 ? 6 << (flags & 7) : 0;
+    let frames = 0, p = 13 + palette(b[10]);
+    while (p < b.length) {
+      const tag = b[p++];
+      if (tag === 0x2c) {
+        if (++frames > 1) { animated = true; break; }
+        p += 10 + palette(b[p + 8]);
+      } else if (tag === 0x21) {
+        if (b[p++] === 255 && b.toString('ascii', p + 1, p + 12) === 'NETSCAPE2.0') {
+          animated = true; break;
+        }
+      } else break;
+      while (b[p]) p += b[p] + 1;
+      p++;
+    }
+  } else if (ext === 'webp' && b.length >= 30) {
+    const tag = b.toString('ascii', 12, 16);
+    if (tag === 'VP8X') {
+      animated = !!(b[20] & 2) || b.subarray(30, 96).includes('ANIM');
+      width = 1 + b.readUIntLE(24, 3);
+      height = 1 + b.readUIntLE(27, 3);
+    } else if (tag === 'VP8L') {
+      const bits = b.readUInt32LE(21);
+      width = 1 + (bits & 16383);
+      height = 1 + ((bits >>> 14) & 16383);
+    } else if (tag === 'VP8 ') {
+      width = b.readUInt16LE(26) & 16383;
+      height = b.readUInt16LE(28) & 16383;
+    }
+  } else if (ext === 'jpg') {
+    for (let p = 2; p + 8 < b.length && b[p++] === 255;) {
+      while (b[p] === 255) p++;
+      const tag = b[p++];
+      if (tag === 0xda || tag === 0xd9 || p + 7 > b.length) break;
+      if (tag >= 0xc0 && tag <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(tag)) {
+        height = b.readUInt16BE(p + 3);
+        width = b.readUInt16BE(p + 5);
+        break;
+      }
+      const size = b.readUInt16BE(p);
+      if (size < 2) break;
+      p += size;
+    }
+  }
+  return { mimeType: types[ext], animated, ...(width && height && { width, height }) };
 }
 
 export function decodeImagePart(value, maxBytes) {
@@ -70,10 +129,10 @@ async function prune(dir, pattern, age, count = Infinity, verify) {
     if (i >= count || entry.time <= Date.now() - age) await rm(entry.file, { force: true });
 }
 
-async function readOutboxFile(file, stat, headerOnly = false) {
+async function readOutboxFile(file, stat, headerOnly = false, limit = previewLimit) {
   check(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && stat.size > 0);
-  if (!headerOnly) check(stat.size <= previewLimit && stat.mtimeMs > Date.now() - day);
-  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  if (!headerOnly) check(stat.size <= limit && stat.mtimeMs > Date.now() - day);
+  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const pinned = await handle.stat();
     check(pinned.isFile() && pinned.dev === stat.dev && pinned.ino === stat.ino &&
@@ -189,17 +248,34 @@ export async function publishImage(data, { type, name }, { mediaDir, origin, key
   await prepare(mediaDir);
   await writeFile(path.join(mediaDir, file), data, { flag: 'wx', mode: 0o600 });
   return { imageUrl: origin + '/media/' + file + '?exp=' + exp + '&sig=' + sig,
-    expiresAt: new Date(exp).toISOString(), mimeType: types[ext], bytes: data.length, label: name };
+    expiresAt: new Date(exp).toISOString(), ...imageInfo(data), bytes: data.length, label: name };
 }
 
 export async function publishOutboxImage(entry, settings = mediaSettings()) {
+  const { data, name } = await readOutboxImage(entry, settings, true);
+  return publishImage(data, { name }, settings);
+}
+
+export async function readOutboxImage(entry, settings, allowAbsolute = false) {
   const { file, label } = typeof entry === 'string' ? { file: entry } : entry ?? {};
   check(typeof file === 'string' && !file.includes('..') && !file.includes('\0'));
   check(label === undefined || typeof label === 'string');
+  const data = await readDirectChild(file, settings, outboxName, previewLimit, allowAbsolute);
+  return { data, name: label?.trim().slice(0, 100) || path.basename(file), outboxFile: path.basename(file) };
+}
+
+export async function resolveOutboxMedia(fileName, settings = mediaSettings()) {
+  try {
+    check(typeof fileName === 'string' && !fileName.includes('..'));
+    return await readDirectChild(fileName, settings, /^[^/\\:\x00-\x1f]+\.(?:mp4|webm|mov|mkv|webp|gif)$/i, mediaLimit, false);
+  } catch { throw new BridgeError('请提供发图目录直属的有效媒体文件名，文件须在 24 小时内且不超过 200 MiB。'); }
+}
+
+async function readDirectChild(file, settings, pattern, limit, allowAbsolute) {
   const dir = path.resolve(settings.outboxDir);
   const name = path.basename(file);
   // Only direct children. Never resolve a caller-supplied subdirectory, junction or alternate stream.
-  check(outboxName.test(name) && (file === name || (path.isAbsolute(file) && path.normalize(file) === path.join(dir, name))));
+  check(pattern.test(name) && (file === name || (allowAbsolute && path.isAbsolute(file) && path.normalize(file) === path.join(dir, name))));
   const folder = await lstat(dir);
   check(folder.isDirectory() && !folder.isSymbolicLink());
   const source = path.join(dir, name);
@@ -207,8 +283,7 @@ export async function publishOutboxImage(entry, settings = mediaSettings()) {
   check(stat.isFile() && !stat.isSymbolicLink());
   const [actualDir, actualFile] = await Promise.all([realpath(dir), realpath(source)]);
   check(path.dirname(actualFile) === actualDir);
-  const data = await readOutboxFile(actualFile, stat);
-  return publishImage(data, { name: label?.trim().slice(0, 100) || name }, settings);
+  return readOutboxFile(actualFile, stat, false, limit);
 }
 
 export async function serveMedia(req, res, { mediaDir, key }) {

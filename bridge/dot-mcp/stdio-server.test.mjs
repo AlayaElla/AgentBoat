@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import { request as httpRequest } from 'node:http';
 import { linkSync, lstatSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { cleanupMedia, ingestInboundImage, mediaSettings, previewLimit, publishOutboxImage } from './media-store.mjs';
+import { inlineLimit } from './inline-images.mjs';
 import { projectRead, taskRead } from '../../coordinator/src/cli-projection.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -68,7 +69,7 @@ async function runChild(t, frames, profile, extraEnv = {}) {
   return out.trimEnd().split('\n').map(line => JSON.parse(line));
 }
 
-test('真实 stdio 帧协商版本，通知静默，ping 和九项工具清单', async t => {
+test('真实 stdio 帧协商版本，通知静默，ping 和十一项工具清单', async t => {
   const frames = await runChild(t, [
     rpc(0, 'initialize', { protocolVersion: '2025-06-18' }),
     rpc(undefined, 'notifications/initialized'), rpc(1, 'ping'), rpc('工具', 'tools/list'),
@@ -79,11 +80,11 @@ test('真实 stdio 帧协商版本，通知静默，ping 和九项工具清单',
   assert.deepEqual(frames[0].result.capabilities, { tools: { listChanged: false } });
   assert.deepEqual(frames[1].result, {});
   const { tools } = frames[2].result;
-  assert.deepEqual(tools.map(t => t.name), ['workspace_overview', 'project_read', 'links_read', 'get_image', 'read_agent_replies',
+  assert.deepEqual(tools.map(t => t.name), ['workspace_overview', 'project_read', 'links_read', 'get_image', 'read_artifact', 'inspect_media', 'read_agent_replies',
     'send_to_workspace_agent', 'send_to_project', 'send_to_peer', 'submit_feedback']);
   for (const [i, tool] of tools.entries()) {
-    assert.deepEqual(tool.annotations, { readOnlyHint: i < 5, destructiveHint: false, idempotentHint: i < 5, openWorldHint: false });
-    assert.deepEqual(tool._meta, i >= 5 && i < 8 ? { 'openai/fileParams': ['image'] } : undefined);
+    assert.deepEqual(tool.annotations, { readOnlyHint: i < 7, destructiveHint: false, idempotentHint: i < 7, openWorldHint: false });
+    assert.deepEqual(tool._meta, i >= 7 && i < 10 ? { 'openai/fileParams': ['image'] } : undefined);
     if (tool._meta) {
       const fields = tool.inputSchema.properties;
       assert.match(fields.image.description, /download_url.*无需.*imageBase64/);
@@ -326,8 +327,12 @@ test('Windows DryRun 拒绝通配网卡、公网地址和带路径的外部地�
 
 test('自启与卸载只预演，不写用户目录，保留隐藏启动和撤销授权选项', t => {
   const outbox = path.join(fixture(t).dir, 'custom-outbox');
-  const output = dryRun(t, ['-AllowedPeers', 'Mac'], { DOT_MCP_OUTBOX_DIR: outbox, DOT_MCP_EVENTS_POLL_MS: '3234' }, true, 'install-autostart.ps1');
+  const output = dryRun(t, ['-AllowedPeers', 'Mac'], { DOT_MCP_OUTBOX_DIR: outbox, DOT_MCP_EVENTS_POLL_MS: '3234',
+    DOT_MCP_FFMPEG_BIN: 'tool ffmpeg', DOT_MCP_PYTHON_BIN: 'tool python' }, true, 'install-autostart.ps1');
   const encoded = output.match(/FromBase64String\('([^']+)'\)/)[1];
+  const config = JSON.parse(Buffer.from(encoded, 'base64').toString());
+  assert.equal(config.DOT_MCP_PYTHON_BIN, 'tool python');
+  assert.equal(config.DOT_MCP_FFMPEG_BIN, 'tool ffmpeg');
   assert.equal(JSON.parse(Buffer.from(encoded, 'base64').toString()).Outbox, outbox);
   assert.equal(JSON.parse(Buffer.from(encoded, 'base64').toString()).DOT_MCP_EVENTS_POLL_MS, '3234');
   assert.match(output, /\$env:DOT_MCP_OUTBOX_DIR = \$config\.Outbox/);
@@ -357,7 +362,8 @@ test('macOS 启动和 launchd 安装卸载离线预演，XML 转义，目录不�
     const args = script.startsWith('uninstall') ? [] : ['--port', '0', '--allowed-peers', 'Mac&A'];
     const r = spawnSync(bash, [script + '.sh', '--dry-run', ...args], {
       cwd: dir, env: { ...process.env, HOME: dir, EXTERNAL_URL: '', DOT_MCP_LISTEN_HOST: '',
-        DOT_MCP_EVENTS_POLL_MS: '3234', DOT_MCP_OUTBOX_DIR: path.join(dir, 'custom-outbox') },
+        DOT_MCP_EVENTS_POLL_MS: '3234', DOT_MCP_OUTBOX_DIR: path.join(dir, 'custom-outbox'),
+        DOT_MCP_FFMPEG_BIN: 'tool ffmpeg', DOT_MCP_PYTHON_BIN: 'tool python' },
       windowsHide: true, encoding: 'utf8', timeout: 10000,
     });
     assert.equal(r.status, 0, r.stderr);
@@ -366,6 +372,8 @@ test('macOS 启动和 launchd 安装卸载离线预演，XML 转义，目录不�
       assert.match(r.stdout, /alayamac-mini\.taila6e9ad\.ts\.net/);
       assert.match(r.stdout, /Mac&amp;A/);
       assert.match(r.stdout, /DOT_MCP_EVENTS_POLL_MS.*3234/);
+      assert.match(r.stdout, /DOT_MCP_FFMPEG_BIN.*tool ffmpeg/);
+      assert.match(r.stdout, /DOT_MCP_PYTHON_BIN.*tool python/);
       assert.match(r.stdout, /http-server\.mjs/);
       assert.match(r.stdout, /DOT_MCP_OUTBOX_DIR.*custom-outbox/);
       assert.match(r.stdout, /RunAtLoad<\/key><true\/>[\s\S]*KeepAlive<\/key><true\/>[\s\S]*agentboat-dot-mcp.log/);
@@ -644,6 +652,8 @@ test('自由回复单图、图文及纯图数组在即时等待和稍后查收�
       assert.equal(row.replyTo, sent.structuredContent.requestId);
       assert.deepEqual(warnings, []);
       assert.equal(row.images.length, payload.images?.length ?? 1);
+      assert.equal(response.content.filter(b => b.type === 'image').length, row.images.length);
+      assert.ok(row.images.every(i => i.inlineDelivered && !i.inlineTranscoded && i.outboxFile));
       assert.equal(row.images[0].label, payload.image?.label ?? payload.images?.[0].label ?? 'comic.jpg');
       if (payload.text) assert.equal(row.body, payload.text);
       assert.doesNotMatch(voiceSummary, /https:|sig=/);
@@ -707,21 +717,23 @@ test('自由回复拒绝越界、链接、伪装、过期和超限文件，坏�
   assert.doesNotMatch(readFileSync(auditFile, 'utf8'), /sig=|private|outbox|https:|保留原文|ok\.png/);
 });
 
-test('只为选中的回复签发图链，每条至多四张，标签不能注入额外链接', async t => {
+test('只为选中的回复签发图链，每条至多八张，标签不能注入额外链接', async t => {
   const { invoke, dir, media } = setup(t);
   mkdirSync(media.outboxDir);
   writeFileSync(path.join(media.outboxDir, 'comic.png'), png);
   const rows = [{ replyTo: 'old', image: 'comic.png' }, { replyTo: 'new', images: [
-    { file: 'comic.png', label: '标题](https://private.invalid)\n![坏图' }, ...Array(4).fill('comic.png'),
+    { file: 'comic.png', label: '标题](https://private.invalid)\n![坏图' }, ...Array(8).fill('comic.png'),
   ] }];
   writeFileSync(path.join(dir, 'dot-mcp-replies.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
   const response = await invoke('read_agent_replies', { target: 'workspace', limit: 1 });
   const row = response.structuredContent.workspace.replies[0];
   assert.equal(row.replyTo, 'new');
-  assert.equal(row.images.length, 4);
-  assert.match(response.structuredContent.warnings.join(), /四张/);
+  assert.equal(row.images.length, 8);
+  assert.equal(row.totalImages, 9);
+  assert.equal(row.returnedImages, 8);
+  assert.match(response.structuredContent.warnings.join(), /八张/);
   assert.doesNotMatch(response.content[0].text, /private\.invalid/);
-  assert.equal(readdirSync(media.mediaDir).length, 4);
+  assert.equal(readdirSync(media.mediaDir).length, 8);
 });
 
 test('自定义发图目录只清理过期和超量的常规图片，保留无关文件和联接', async t => {
@@ -913,16 +925,16 @@ test('登记图预检与逐块读取，经真实代理流式取图，拒绝篡�
   assert.equal(forwarded, 0);
 });
 
-test('MCP 图片块必须显式打开且最多 1.5 MiB，超大或断片预览失败', async t => {
+test('点点须能直接看图，默认返回 MCP 本体，可显式关闭，超大或断片预览失败', async t => {
   const args = { projectId: 'p1', taskId: 't', kind: 'artifact', artifactId: 'f' };
-  for (const delta of [0, 1]) {
-    const { invoke } = setup(t, { request: previews(Buffer.concat([png], 1572864 + delta)) });
-    assert.equal((await invoke('get_image', args)).content.length, 1);
-    const response = await invoke('get_image', { ...args, includeBase64: true });
-    assert.equal(response.content.length, delta ? 1 : 2);
-    if (delta) assert.match(response.content[0].text, /1.5 MiB/);
-  }
-  for (const size of [10485761, 42]) {
+  const { invoke } = setup(t, { request: previews(Buffer.concat([png], inlineLimit)) });
+  assert.equal((await invoke('get_image', args)).content[1].type, 'image');
+  assert.equal((await invoke('get_image', { ...args, includeBase64: false })).content.length, 1);
+  const response = await invoke('get_image', { ...args, includeBase64: true });
+  assert.equal(response.content.length, 2);
+  assert.equal(response.structuredContent.inlineBytes, inlineLimit);
+  assert.equal(response.structuredContent.inlineTranscoded, false);
+  for (const size of [previewLimit + 1, 42]) {
     const { invoke } = setup(t, { request: (_, a) => a.offset === undefined ? { size, type: 'image/png', key: 'k' } : '' });
     assert.equal((await invoke('get_image', args)).isError, true);
   }

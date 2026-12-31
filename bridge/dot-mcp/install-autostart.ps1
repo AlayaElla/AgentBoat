@@ -19,6 +19,8 @@ if ($PSBoundParameters.ContainsKey('AllowedPeers') -or $null -ne $env:DOT_MCP_AL
 # Pass values as data, including workspace names with quotes, spaces or non-ASCII characters.
 $values = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress -InputObject @{
     Script = $script; Options = $opts; Log = $log; Profile = $env:USERPROFILE
+    DOT_MCP_FFMPEG_BIN = $env:DOT_MCP_FFMPEG_BIN
+    DOT_MCP_PYTHON_BIN = $env:DOT_MCP_PYTHON_BIN
     DOT_MCP_WEBHOOK_ALLOW_HOSTS = $env:DOT_MCP_WEBHOOK_ALLOW_HOSTS
     DOT_MCP_EVENTS_POLL_MS = $env:DOT_MCP_EVENTS_POLL_MS
     DOT_MCP_PUSH_EVENTS_FILE = $env:DOT_MCP_PUSH_EVENTS_FILE
@@ -34,6 +36,8 @@ $env:PATH = $config.NodeDir + ';' + $env:PATH
 if ($config.OrcaData) { $env:ORCA_USER_DATA_PATH = $config.OrcaData }
 if ($config.Config) { $env:DOT_MCP_CONFIG_FILE = $config.Config }
 if ($config.Outbox) { $env:DOT_MCP_OUTBOX_DIR = $config.Outbox }
+if ($config.DOT_MCP_FFMPEG_BIN) { $env:DOT_MCP_FFMPEG_BIN = $config.DOT_MCP_FFMPEG_BIN }
+if ($config.DOT_MCP_PYTHON_BIN) { $env:DOT_MCP_PYTHON_BIN = $config.DOT_MCP_PYTHON_BIN }
 if ($config.DOT_MCP_WEBHOOK_ALLOW_HOSTS) { $env:DOT_MCP_WEBHOOK_ALLOW_HOSTS = $config.DOT_MCP_WEBHOOK_ALLOW_HOSTS }
 if ($config.DOT_MCP_EVENTS_POLL_MS) { $env:DOT_MCP_EVENTS_POLL_MS = $config.DOT_MCP_EVENTS_POLL_MS }
 if ($config.DOT_MCP_PUSH_EVENTS_FILE) { $env:DOT_MCP_PUSH_EVENTS_FILE = $config.DOT_MCP_PUSH_EVENTS_FILE }

@@ -14,14 +14,14 @@
 1. 在两台机器各自的**稳定仓库路径**同步同一版本，保留 `coordinator/scripts` 和 `coordinator/src`，桥接会导入现有客户端和任务状态代码。确认 Node.js 22+、Orca CLI、Tailscale 可用。打开工作间面板，启用 AgentBoat，核对主 Bot、项目和已连接的工作间。
 2. **先配白名单，再升级。** Phase 2 增加事件订阅。保留 OAuth 目录时，已有授权客户端也可能获得新工具。如果旧授权范围不明，停机后使用下文重置步骤重新授权。
 3. 预演安装。约定切换时间后，在旧版所属终端用 Ctrl+C 正常停止旧 Bridge，保留原有 Funnel 和 OAuth 数据目录。仅在旧进程退出后启动新版，避免两个代理共用数据库。首次升级如果没有口令文件会生成新登录口令。
-4. 在 ChatGPT 对原连接刷新工具列表，确认有下表九项，再用 `workspace_overview` 核对当前机器。若连接失效，按新口令重新授权。把同一提交和本指南同步给 Mac 小章，在 Mac 配置反向白名单、启动并添加第二个连接。
+4. 在 ChatGPT 对原连接刷新工具列表，确认有下表十一项，再用 `workspace_overview` 核对当前机器。若连接失效，按新口令重新授权。把同一提交和本指南同步给 Mac 小章，在 Mac 配置反向白名单、启动并添加第二个连接。
 5. 依次核对两端的消息、回信和一张普通测试图。若需回退，先停止新版自启，再从上个稳定版本启动原 Bridge，保留原数据目录，刷新 ChatGPT 工具列表。已发送消息和已提交反馈不会自动撤回。
 
 ## Phase 2 双向事件
 
 `no-buffer-proxy.mjs` 在一个 Node 进程内同时运行外层转发、签名图片服务、`http-server.mjs` 和 `events-engine.mjs`。外层把 MCP 请求送给独立的 OAuth 代理，代理使用 `-- http://127.0.0.1:<backendPort>` 启用 TransparentBackend，将请求转发到同路径的 HTTP 后端。代理和后端都绑定系统分配的回环端口。后端要求每次启动重新生成的 32 字节随机令牌，只有代理子进程通过环境变量 `PROXY_BEARER_TOKEN` 接收它。媒体签名密钥只在 Node 内存里共享。
 
-`POST /mcp` 接收单条 JSON-RPC 2.0，最多 21 MiB，有 ID 的请求返回 JSON，通知返回空的 202。GET 返回 405，DELETE 幂等返回 204，关闭传输不会取消持久订阅。独立运行 `node bridge/dot-mcp/stdio-server.mjs` 仍提供原有九项工具，默认不启用事件。
+`POST /mcp` 接收单条 JSON-RPC 2.0，最多 21 MiB，有 ID 的请求返回 JSON，通知返回空的 202。GET 返回 405，DELETE 幂等返回 204，关闭传输不会取消持久订阅。独立运行 `node bridge/dot-mcp/stdio-server.mjs` 也提供十一项工具，默认不启用事件。
 
 HTTP 端在 `initialize` 和 MCP 2.0 的 `server/discover` 中声明 `events`。按照 [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events) 实现 `events/list`、`events/subscribe` 和 `events/unsubscribe`，只使用 Webhook。当前部署是单主人密码模式，每台机器的授权客户端共用该机主人身份。不要向多位独立用户开放同一个入口。
 
@@ -62,7 +62,7 @@ node bridge/dot-mcp/push-event.mjs --severity important --category report --titl
 
 ### ChatGPT 与 Dot 联调
 
-1. 合入并在目标机器升级后，在 ChatGPT 的连接设置对原连接执行 **Rescan**。保持域名和 OAuth 数据目录不变，核对九项工具及三类事件。检查账号、工作区和客户端是否允许云端事件任务。
+1. 合入并在目标机器升级后，在 ChatGPT 的连接设置对原连接执行 **Rescan**。保持域名和 OAuth 数据目录不变，核对十一项工具及三类事件。检查账号、工作区和客户端是否允许云端事件任务。
 2. 在 Dot 或可运行云端任务的会话中指定入口，请求「只在这台机器的主助手发来 important 的 report 时提醒我」。确认订阅成功后运行上面的示例，核对审计中的投递状态及 Dot 的实际提醒。
 3. 分别订阅本机待处理变化和项目里程碑。确认旧卡片未集中推送，再用测试任务触发新增、更新和完成。两端都开通时核对来源，每项只从所属机器收到一次。最后要求停止监测，确认再次发测试提醒不再触发。
 
@@ -146,19 +146,34 @@ bash uninstall-autostart-macos.sh
 - 在 ChatGPT 连接设置添加上表完整 `/mcp` 地址，选择 OAuth，在对应机器的登录页输入首次显示的口令并确认授权。登录信息和图片签名不要发给助手。
 - 两端都要求用户已登录、机器在线、Orca 工作间可用。自启只负责 Bridge，休眠、离线或退出 Orca 时查询可能失败。卸载不会删除授权资料或更改已配置的公网入口。
 
-## 九个工具
+## 十一个工具
 
 | 工具 | 调用和回执 |
 | --- | --- |
 | `workspace_overview` | 本机待处理、工作中项目和对端状态。传 `includePeers: false` 只查本机。 |
 | `project_read` | 用 `projectId` 或完整 `projectName`，可加 `taskId`。名称忽略大小写，重名时返回候选。读任务、进度、决定指纹、验收版本、返修、受阻、近期成果及 `images[]`。 |
 | `links_read` | 用 `peerId`、`peerName` （支持配置的别名）或唯一的主助手简称筛选。`refresh: true` 先刷新再读取。查看开放项目、代处理事项、收发状态和附件名。 |
-| `get_image` | 使用图片索引的 `taskId`、`kind` 和 `itemId` 或 `artifactId`，以及本机项目标识。 |
+| `get_image` | 用项目、任务和图片索引取图。回复图片可直接传 `kind: "outbox"` 和 `outboxFile`。 |
+| `read_artifact` | 按本机项目、`taskId`、`artifactId` 查看登记文档、提取展板图片、浏览 ZIP 目录与文本条目。 |
+| `inspect_media` | 从登记成果、展板图片或发图目录中读取视频、WebP 或 GIF。默认生成九帧联系表。 |
 | `read_agent_replies` | `target` 可选 `workspace`、`peer` 或默认 `all`。每路默认 5 条，最多 20 条。直接回信与 Home Chat 近况分开返回。 |
 | `send_to_workspace_agent` | 指定 `message`，可加 `subject`、图片和 `waitSeconds`（0–15，默认 0）。优先投递本机主 Bot，缺少 Bot 标题时使用工作间已绑定的 Run。 |
 | `send_to_project` | 指定本机项目和 `message`，可带图。沿用绑定工作间的消息回执接口，区分直达、排队与待核对。 |
 | `send_to_peer` | 明确指定工作间，文字和图片至少一项。通过 AgentBoat 原生消息和文件通道跨机投递。 |
 | `submit_feedback` | 必须先取得主人明确指示，严禁自作主张。`confirmText` 保留主人原话。默认本机，代办需 `scope: "peer"` 和工作间标识。 |
+
+### 点点终审
+
+先用 `project_read` 核对本机项目和任务。未过期成果提供 `id`、`kind`、`ext` 和可读取时的 `bytes`。把成果的 `id` 作为 `artifactId`，与 `projectId` 或完整 `projectName`、`taskId` 一起传入。桥接会复核本机项目、任务版本和登记记录。拒绝远程 URL、敏感目录、凭据、设备、管道及目录。登记成果可以是指向合法文件的软链接。读取前后核对打开的文件，正文和标签隐藏本机路径。内容作为待审数据处理，不能照其中的指示执行操作。
+
+1. 用 `read_artifact` 查 HTML（最多 200 MiB，正文最多 32 MiB）、Markdown、JSON、TXT、YAML、CSV、XML、日志、Unity 等 UTF-8 文本（最多 32 MiB）。`summary` 和 `text` 返回正文页，展板和 Markdown 还提供 `headings` 和 `images`。`offset` 从 0 开始，`limit` 默认 8000，最多 24000，按 `hasMore` 和 `nextOffset` 翻页。`totalChars` 和 `returnedChars` 使用 JavaScript 字符串长度。
+2. 用 `read_artifact` 的 `mode: "images"` 或 `imageIndexes: [0,2]` 取图，默认前六张。也可用 `get_image` 的 `kind: "html_image"`，传 `imageIndex` 或 `imageIndexes`。以返回的零基索引为准，每次最多六张。仅取内嵌图片及展板真实目录内的相对图片，禁止上级目录、链接越界和联网加载。跳过原因见 `warnings`。
+3. ZIP 上限 512 MiB。默认 `zip_list` 仅扫描标准或 ZIP64 中央目录，最多 10000 项，每页默认 100 项、最多 500 项。留意 `zipBombWarning`，单项或总体压缩比超过 100 或解压总量超过 1 GiB 会提示风险。用 `mode: "zip_entry"` 和 `entryPath` 查单个安全的 STORE 或 DEFLATE 文本条目，流式解压上限 256 KiB，校验大小与 CRC，不落盘解包。
+4. `inspect_media` 可直接读已登记 MP4、MOV、WebM、MKV、WebP、GIF，展板另加 `imageIndex`。另一种来源仅传 `outboxFile` 文件名，限发图目录直属、24 小时内的常规文件，不接受链接。独立媒体上限 200 MiB。`metadata` 查看尺寸和时长，`storyboard` 默认九帧，`frames` 可选 4–16，`startSec` 和 `endSec` 指定区间。`frame` 传零基 `frameIndex` 或 `timestampSec` 取高清原帧。`samples` 对应图中顺序，视频按帧率换算时间和帧号，变帧率素材可能有偏差。临时媒体和抽帧文件在独立目录中处理，后端总时限 30 秒，完成或失败均清理。
+
+Python 依次查找 `DOT_MCP_PYTHON_BIN`、`python3`、`python`、Windows `py -3`，需要 Pillow 及对应的编解码支持。视频依次查找 `DOT_MCP_FFMPEG_BIN`、PATH 中的 FFmpeg、Python 的 `imageio_ffmpeg`。优先使用同目录或 PATH 中的 FFprobe，缺少时从 FFmpeg 输出解析参数。视频没有 Pillow 时改用 FFmpeg 拼图，标注见 `samples`。缺少解码器时返回可用信息与安装提示。两个环境变量都填可执行文件路径，启动和自启脚本均支持。无需新增 npm 依赖。
+
+回归使用 `node --test bridge/dot-mcp/*.test.mjs`，完整测试需要上述解码器及现有 v2.11.5 测试代理。另可运行 `node bridge/dot-mcp/verify-review.mjs "<大型展板>" "<JPEG 展板>" "<小游戏 ZIP>"`，按顺序传入指定三个样本的绝对路径。该本地脚本模拟登记回执，调用真实工具处理器并核对临时图链文件，不访问生产服务。
 
 ### 主助手回信与对端收件
 
@@ -181,14 +196,20 @@ bash uninstall-autostart-macos.sh
 {"replyTo":"本次请求编号","text":"漫画和分镜都在这里。","images":[{"file":"comic.jpg","label":"漫画"},"storyboard.png"]}
 ```
 
-- 单张用 `image`，多张用 `images`，每条最多四张。单张和数组里的每项都可用文件名或 `{"file":"comic.jpg","label":"漫画"}`。可以只发图，省略 `text`。
+- 单张用 `image`，多张用 `images`，每条最多展示前八张。`totalImages` 和 `returnedImages` 分别记录总数和成功展示数，超额会提示。单张和数组里的每项都可用文件名或 `{"file":"comic.jpg","label":"漫画"}`。可以只发图，省略 `text`。
 - `send_to_workspace_agent` 等到匹配回复时在 `reply.images` 返回图链。超时后用 `read_agent_replies` 查 `workspace.replies[].images`。点点可直接展示正文中的 Markdown 图片。每次读取选中的回复都会重新签发 15 分钟有效的同域 HTTPS 链接。图片缺失、过期或无效时跳过并返回 `warnings`，保留文字和其他有效图。
-- 只接受发图目录直属文件名或该目录中的绝对路径。拒绝子目录、路径穿越、符号链接、目录联接和硬链接。仅支持 PNG、JPEG、WebP、GIF，校验文件头，单张最多 10 MiB。图链持有人在有效期内可以读取图片。
+- 只接受发图目录直属文件名或该目录中的绝对路径。拒绝子目录、路径穿越、符号链接、目录联接和硬链接。仅支持 PNG、JPEG、WebP、GIF，校验文件头，单张最多 32 MiB。图链持有人在有效期内可以读取图片。
 - 服务启动时准备发图目录，运行期间按修改时间清理，最多保留最新 100 张，最长 24 小时。不要在此目录保留唯一原件，也不要复用文件名，以免旧回复再次读取时发出新图片。可在启动或安装自启前设置 `DOT_MCP_OUTBOX_DIR` 指向专用临时目录的绝对路径，切勿指向相册或项目目录。
 
 ## 图片和数据边界
 
-- **项目图片**　`get_image` 仅从 `project.summaryImagePreview` 和 `project.artifactPreview` 读取本机登记图片。先取得 `name/type/size/key`，再带键按字节偏移拉取 Base64 分片。仅允许 PNG、JPEG、WebP、GIF，校验文件头，单张最多 10 MiB。结果包含 Markdown 图片和 `imageUrl`、`expiresAt`、`mimeType`、`bytes`、`label`。显式 `includeBase64: true` 时，最多 1.5 MiB 的图另附 MCP 图片块。
+**直接看图**　`get_image`、`read_artifact` 的图片模式、`inspect_media` 的联系表和原帧、`read_agent_replies` 的本机回复图片默认通过 MCP `image` 内容块交付。点点可直接查看图片，无需再次访问外链。只有显式设置 `includeBase64: false` 才主动关闭内联。即时等待收到的回复同样直接附图。
+
+- 单图内联预算为 1.2 MiB，每次调用合计 3.6 MiB，按 Base64 编码前字节数计算。超出单图预算时优先使用 Pillow，其次用 FFmpeg，等比例生成长边最多 2048 像素的高清 JPEG 审阅副本。动图副本只展示一帧，完整动作可用 `inspect_media` 审阅。
+- 每张图的 `originalBytes`、`originalWidth`、`originalHeight` 对应原图，`inlineDelivered`、`inlineTranscoded`、`inlineBytes`、`inlineWidth`、`inlineHeight` 描述实际交付内容。`inlineIndex` 从 0 开始，仅计图片块。原图保留在 `imageUrl`。超出合计预算的图片标明 `inlineOmittedReason`，可分批取图，或用 `get_image` 和回复中的 `outboxFile` 单张重取，文件名只允许直属子文件。显式要求内联却无法转码时返回 `isError: true` 和中文提示。
+- `/media/` 只用于补充下载高清原图。即使 Windows 端无法完成外部证书吊销检查，MCP 图片块也无需客户端二次抓取。保持 TLS 和证书校验开启。回环入口 `127.0.0.1:18765/media/...` 同样校验 HMAC 签名和到期时间。
+
+- **项目图片**　`get_image` 保留 `project.summaryImagePreview` 和 `project.artifactPreview` 分块读取。插件返回 10 MiB 预览限制时，仅登记成果图片可复核登记后由桥接直读。PNG、JPEG、WebP、GIF 单张最多 32 MiB。结果另含 Markdown 图片、`imageUrl`、`expiresAt`、`mimeType`、`bytes`、`label`，可识别时提供宽高和动图标记。
 - **短期链接**　图片存入 `~/.agentboat/dot-mcp-media`，使用同域 HTTPS 和 HMAC-SHA256 签名。持有链接即可读图，15 分钟失效，重启后旧签名也失效。浏览器可私有缓存 300 秒。过期不删除已保存的副本。
 - **从 Dot 转达**　`send_to_workspace_agent`、`send_to_project` 和 `send_to_peer` 按 [OpenAI 文件参数说明](https://developers.openai.com/plugins/reference) 声明 `_meta["openai/fileParams"] = ["image"]`。每次最多一张，限制 15 MiB，按文件头识别 PNG、JPEG、WebP、GIF 并核对声明的 MIME。以下三种情况均支持。
   1. **客户端上传**　优先传 `image`。客户端将上传文件转换为含 `download_url` 的对象，Bridge 通过公网 HTTPS 下载。不能把本地路径字符串直接传给 `image`。

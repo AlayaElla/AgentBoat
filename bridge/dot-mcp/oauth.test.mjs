@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -167,6 +167,22 @@ test('v2.11.5 TransparentBackend 实际回环 OAuth、DCR、PKCE、发现与订�
     await app.stop();
     app = undefined;
     app = await start(dir, password);
+    const { tools } = await app.rpc('tools/list', {}, token);
+    assert.equal(tools.length, 11);
+    for (const name of ['read_artifact', 'inspect_media'])
+      assert.equal(tools.find(t => t.name === name).annotations.readOnlyHint, true);
+    const box = path.join(dir, '.agentboat', 'dot-mcp-outbox');
+    mkdirSync(box, { recursive: true });
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    writeFileSync(path.join(box, 'preview.png'), Buffer.from(png, 'base64'));
+    const image = await app.rpc('tools/call', { name: 'get_image', arguments: { kind: 'outbox', outboxFile: 'preview.png' } }, token);
+    assert.deepEqual(image.content[1], { type: 'image', mimeType: 'image/png', data: png });
+    assert.equal(image.structuredContent.inlineDelivered, true);
+    const signed = new URL(image.structuredContent.imageUrl);
+    const original = await fetch(app.base + signed.pathname + signed.search);
+    assert.equal(original.status, 200);
+    assert.equal(Buffer.from(await original.arrayBuffer()).toString('base64'), png);
+    assert.equal((await fetch(app.base + signed.pathname)).status, 403);
     assert.deepEqual(await app.rpc('events/unsubscribe', { name, delivery }, token), {});
     assert.deepEqual(JSON.parse(readFileSync(path.join(dir, '.agentboat/dot-mcp-subscriptions.json'))), []);
   } finally {

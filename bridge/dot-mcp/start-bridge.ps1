@@ -98,7 +98,7 @@ $info.RedirectStandardInput = $true
 $info.Arguments = $arguments
 $info.EnvironmentVariables.Clear()
 foreach ($key in 'SystemRoot','WINDIR','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ORCA_USER_DATA_PATH','ORCA_CLI_COMMAND','DOT_MCP_CONFIG_FILE','DOT_MCP_OUTBOX_DIR',
-    'DOT_MCP_WEBHOOK_ALLOW_HOSTS','DOT_MCP_EVENTS_POLL_MS','DOT_MCP_PUSH_EVENTS_FILE','DOT_MCP_SUBSCRIPTIONS_FILE') {
+    'DOT_MCP_FFMPEG_BIN','DOT_MCP_PYTHON_BIN','DOT_MCP_WEBHOOK_ALLOW_HOSTS','DOT_MCP_EVENTS_POLL_MS','DOT_MCP_PUSH_EVENTS_FILE','DOT_MCP_SUBSCRIPTIONS_FILE') {
     $value = [Environment]::GetEnvironmentVariable($key)
     if ($value) { $info.EnvironmentVariables[$key] = $value }
 }
